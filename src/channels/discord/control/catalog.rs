@@ -1526,7 +1526,7 @@ pub fn sections() -> Vec<Section> {
             id: "roast",
             title: "Ship",
             icon: "💘",
-            about: "One joke command. /ship @a @b gives a \
+            about: "/pair picks a random pair from the server for a quick joke. /ship @a @b gives a \
                     pair a percentage, a mashed-up name and a short verdict on how they really behave around each \
                     other, from their replies, shared channels and any fights the bot has detected. \
                     The percentage is not a random roll and it is not a count of anything. Each pair has a number of \
@@ -1564,21 +1564,20 @@ pub fn sections() -> Vec<Section> {
                     #safe-corner never reaches the AI, and every answer is checked before it is posted - no slurs and \
                     nothing about family, death, looks or body, mental health, gender or sexuality, religion or caste, \
                     even when the member jokes about those themselves. A answer that fails is asked for once more and \
-                    then given up on, and the person is told plainly. There is no cooldown.",
+                    then given up on, and the person is told plainly. There is no /ship cooldown.",
             settings: vec![
-                toggle("VIZIER_SHIP", "/ship on", "Off: /ship says it is switched off and nothing is sent to the AI."),
+                toggle("VIZIER_SHIP", "/ship and /pair on", "Switches off both commands. No /ship requests are sent to the AI while this is off."),
                 setting(
                     "VIZIER_ROAST_CHANNEL",
                     "Ship channel",
-                    "The one channel /ship posts in. Run anywhere else, the card still lands here and the other \
-                     channel gets a link to it.",
+                    "The one channel /ship and /pair post in. Use either in another channel to get a link to the result.",
                     Kind::Channel,
                     "1516534303968858312",
                 ),
                 setting(
                     "VIZIER_ROAST_OPTOUTS",
-                    "Opted out of ships",
-                    "Members who can't be shipped, and whose record is never sent to the AI for one. \
+                    "Opted out of /ship and /pair",
+                    "Members who stay out of both commands. Their records are never sent to the AI for a ship. \
                      Members add and remove themselves with /noroast. You can edit the list here.",
                     Kind::Users,
                     "",
@@ -1639,7 +1638,15 @@ pub fn sections() -> Vec<Section> {
                      sample barely moves it, and it only moves in steps of 3 - so it changes when something real \
                      changed, never at random. Nothing else is read into it.",
                 ),
-                command("noroast", EVERYONE, "/noroast", "Keeps you out of /ship. Run it again to come back in."),
+                command(
+                    "pair",
+                    EVERYONE,
+                    "/pair",
+                    "Picks a random pair from members who posted in tracked chat in the last 7 days. Sometimes a third or fourth joins in. \
+                     The joke goes in the ship channel without pinging anyone. Use /noroast to stay out. \
+                     Once per minute per member. Unavailable in Safe Corner or while the bot is paused.",
+                ),
+                command("noroast", EVERYONE, "/noroast", "Keeps you out of /ship and /pair. Run it again to come back in."),
             ],
         },
         Section {

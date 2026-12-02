@@ -66,6 +66,7 @@ mod roast_card;
 mod roast_store;
 mod ship_score;
 mod ship_sheet;
+mod pair;
 // The sign-up button: /signup, the two buttons, and the sheet they fill.
 mod signup;
 mod signup_store;
@@ -1899,6 +1900,7 @@ impl EventHandler for Handler {
         commands.push(admin_command(daily::command()));
         commands.push(standings::mypoints_builder());
         commands.push(roast::ship_builder());
+        commands.push(pair::builder());
         commands.push(roast::noroast_builder());
         commands.push(standings::today_builder());
         commands.push(standings::housetop_builder());
@@ -2821,6 +2823,10 @@ if let Err(e) = Command::set_global_commands(&ctx.http, commands).await {
             }
             if command.data.name == "ship" {
                 roast::ship_command(&ctx, &self.1.storage, &command).await;
+                return;
+            }
+            if command.data.name == "pair" {
+                pair::command(&ctx, &self.1.storage, &agent_id, &command).await;
                 return;
             }
             if command.data.name == "noroast" {

@@ -82,7 +82,7 @@ pub fn channel() -> u64 {
     control::id("VIZIER_ROAST_CHANNEL").unwrap_or(DEFAULT_CHANNEL)
 }
 
-/// Members who have put themselves out of reach of `/ship`.
+/// Members who have put themselves out of reach of `/ship` and `/pair`.
 pub fn optouts() -> Vec<u64> {
     control::ids("VIZIER_ROAST_OPTOUTS")
 }
@@ -610,12 +610,12 @@ pub async fn ship_command(ctx: &Context, storage: &std::sync::Arc<crate::storage
 // --- /noroast ---------------------------------------------------------------------------------------
 
 pub fn noroast_builder() -> CreateCommand {
-    CreateCommand::new("noroast").description("keep yourself out of /ship - run it again to come back in")
+    CreateCommand::new("noroast").description("Keep yourself out of /ship and /pair. Run it again to come back in.")
 }
 
-const OUT: &str = "Done - nobody can `/ship` you while you're out, and nothing of yours goes to the AI for it. \
+const OUT: &str = "Done. You've opted out of `/ship` and `/pair`. `/ship` won't send anything of yours to the AI. \
     Run `/noroast` again to come back in.";
-const IN: &str = "You're back in - `/ship` can name you again. Brace yourself.";
+const IN: &str = "You're back in. `/ship` and `/pair` can name you again.";
 
 /// Flips a member's opt-out on the panel's list; true when they are now out.
 pub fn toggle_optout(user: u64) -> anyhow::Result<bool> {
@@ -639,7 +639,7 @@ pub async fn noroast_command(ctx: &Context, command: &CommandInteraction) {
         Ok(false) => IN,
         Err(err) => {
             tracing::warn!("roast: /noroast for {} failed: {}", user, err);
-            "That didn't work - try again in a minute."
+            "I couldn't update your opt-out for `/ship` and `/pair`. Try again in a minute."
         }
     };
     let _ = command.create_response(&ctx.http, whisper(text)).await;
@@ -659,17 +659,20 @@ mod tests {
     }
 
     #[test]
-    fn ship_and_its_opt_out_have_the_expected_commands_and_copy() {
-        assert_eq!(serde_json::to_value(noroast_builder()).unwrap()["name"], "noroast");
+    fn ship_and_the_shared_opt_out_have_the_expected_commands_and_copy() {
+        let noroast = serde_json::to_value(noroast_builder()).unwrap();
+        assert_eq!(noroast["name"], "noroast");
+        let description = noroast["description"].as_str().unwrap();
+        assert!(description.contains("/ship") && description.contains("/pair"), "{description}");
         let ship = serde_json::to_value(ship_builder()).unwrap();
         assert_eq!(ship["name"], "ship");
         assert_eq!(ship["options"][0]["name"], "member");
         assert_eq!(ship["options"][0]["required"], true);
         assert_eq!(ship["options"][1]["name"], "with");
         assert_eq!(ship["options"][1]["required"], false, "the second member is optional: it's the caller when left out");
-        // /noroast now keeps you out of /ship, and says so.
-        assert!(OUT.contains("`/ship`") && !OUT.contains("`/roast`"), "{OUT}");
-        assert!(IN.contains("`/ship`") && !IN.contains("`/roast`"), "{IN}");
+        for reply in [OUT, IN] {
+            assert!(reply.contains("`/ship`") && reply.contains("`/pair`") && !reply.contains("`/roast`"), "{reply}");
+        }
         assert!(optouts().is_empty(), "nothing saved, nobody out");
     }
 

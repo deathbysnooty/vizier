@@ -561,6 +561,10 @@ pub struct News {
 const TEMPVC_NEWS_ID: &str = "tempvc-2026-11";
 
 pub const NEWS: &[News] = &[News {
+    id: "pair-2026-12",
+    title: "🎲 Try /pair",
+    body: "Run `/pair` for a joke about a random pair from the server. Active chatters come up more often. Sometimes a third or fourth member joins in. Nobody gets pinged. Use `/noroast` to stay out of both `/pair` and `/ship`.",
+}, News {
     id: "dragme-2026-11",
     title: "🎙️ Ask to join or invite someone to your VC",
     body: "Join any voice channel and use `/dragme member:@someone` to send a request to their VC's chat. Anyone in that VC can press **Approve** or **Deny** within 10 minutes.\n\n\
