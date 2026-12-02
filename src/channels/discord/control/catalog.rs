@@ -1642,7 +1642,7 @@ pub fn sections() -> Vec<Section> {
                     "pair",
                     EVERYONE,
                     "/pair",
-                    "Picks a random pair from members who posted in tracked chat in the last 7 days. Sometimes a third or fourth joins in. \
+                    "Picks a random pair from the whole server; recent chatters come up more often. Sometimes a third or fourth joins in. \
                      The joke goes in the ship channel without pinging anyone. Use /noroast to stay out. \
                      Once per minute per member. Unavailable in Safe Corner or while the bot is paused.",
                 ),
