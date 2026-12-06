@@ -1524,9 +1524,11 @@ pub fn sections() -> Vec<Section> {
         },
         Section {
             id: "roast",
-            title: "Ship",
+            title: "Ship & rumors",
             icon: "💘",
-            about: "/pair picks a random pair from the server for a quick joke. /ship @a @b gives a \
+            about: "/rumor posts a made-up story about a member. The member gets three guesses to catch the author \
+                    and can take the post down. Staff can see the author in the rumor log. \
+                    /pair picks a random pair from the server for a quick joke. /ship @a @b gives a \
                     pair a percentage, a mashed-up name and a short verdict on how they really behave around each \
                     other, from their replies, shared channels and any fights the bot has detected. \
                     The percentage is not a random roll and it is not a count of anything. Each pair has a number of \
@@ -1576,8 +1578,8 @@ pub fn sections() -> Vec<Section> {
                 ),
                 setting(
                     "VIZIER_ROAST_OPTOUTS",
-                    "Opted out of /ship and /pair",
-                    "Members who stay out of both commands. Their records are never sent to the AI for a ship. \
+                    "Opted out of /ship, /pair, and /rumor",
+                    "Members who stay out of all three commands. /ship also keeps their records out of its AI requests. \
                      Members add and remove themselves with /noroast. You can edit the list here.",
                     Kind::Users,
                     "",
@@ -1624,6 +1626,35 @@ pub fn sections() -> Vec<Section> {
                     number(0, 5_000, "members"),
                     "120",
                 ),
+                toggle("VIZIER_RUMOR", "/rumor on", "Let members post made-up rumors about each other."),
+                setting(
+                    "VIZIER_RUMOR_CHANNEL",
+                    "Rumor channel",
+                    "Where the bot posts rumors with reactions and buttons.",
+                    Kind::Channel,
+                    "1578949318780387378",
+                ),
+                setting(
+                    "VIZIER_RUMOR_ANNOUNCE_CHANNEL",
+                    "Rumor announcement channel",
+                    "Where the bot shares a short link to each new rumor.",
+                    Kind::Channel,
+                    "1516492867642593443",
+                ),
+                setting(
+                    "VIZIER_RUMOR_LOG_CHANNEL",
+                    "Rumor log channel",
+                    "Pick a staff-only channel. This log includes the author, target, text, and post link, as well as catches and take-downs.",
+                    Kind::Channel,
+                    "1527320955763036180",
+                ),
+                setting(
+                    "VIZIER_RUMOR_COOLDOWN_MINS",
+                    "Rumor cooldown",
+                    "How long each author waits after posting a rumor. Set to 0 to let authors post again right away.",
+                    number(0, 1440, "minutes"),
+                    "10",
+                ),
             ],
             commands: vec![
                 command(
@@ -1646,7 +1677,14 @@ pub fn sections() -> Vec<Section> {
                      The joke goes in the ship channel without pinging anyone. Use /noroast to stay out. \
                      Once per minute per member. Unavailable in Safe Corner or while the bot is paused.",
                 ),
-                command("noroast", EVERYONE, "/noroast", "Keeps you out of /ship and /pair. Run it again to come back in."),
+                command(
+                    "rumor",
+                    EVERYONE,
+                    "/rumor member:",
+                    "Post a made-up rumor in 200 characters or fewer. The member named gets three guesses to catch the author. \
+                     That member and staff can take the post down. Use /noroast to stay out. Unavailable in Safe Corner or while the bot is paused.",
+                ),
+                command("noroast", EVERYONE, "/noroast", "Keeps you out of /ship, /pair, and /rumor. Run it again to come back in."),
             ],
         },
         Section {

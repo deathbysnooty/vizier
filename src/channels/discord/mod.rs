@@ -67,6 +67,8 @@ mod roast_store;
 mod ship_score;
 mod ship_sheet;
 mod pair;
+mod rumor;
+mod rumor_store;
 // The sign-up button: /signup, the two buttons, and the sheet they fill.
 mod signup;
 mod signup_store;
@@ -264,6 +266,9 @@ impl VizierChannel for DiscordChannelReader {
         // the card can't say which way the number has moved.
         if let Err(err) = roast_store::open(&self.deps.config.workspace) {
             tracing::warn!("roast: store not opened: {}", err);
+        }
+        if let Err(err) = rumor_store::open(&self.deps.config.workspace) {
+            tracing::error!("rumor: store not opened: {}", err);
         }
         // The nightly sheets /ship works its shares out from. Not opening only
         // means every pair reads as their own number and nothing else: the
@@ -1901,6 +1906,7 @@ impl EventHandler for Handler {
         commands.push(standings::mypoints_builder());
         commands.push(roast::ship_builder());
         commands.push(pair::builder());
+        commands.push(rumor::command_builder());
         commands.push(roast::noroast_builder());
         commands.push(standings::today_builder());
         commands.push(standings::housetop_builder());
@@ -2070,6 +2076,9 @@ if let Err(e) = Command::set_global_commands(&ctx.http, commands).await {
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
         // Letter buttons: open, and the reply box.
         if let Interaction::Component(ref component) = interaction {
+            if rumor::handle_component(&ctx, component, &self.1.storage, &self.0).await {
+                return;
+            }
             let id = component.data.custom_id.clone();
             if id.starts_with(tempvc_panel::PREFIX) {
                 return tempvc_panel::on_component(&ctx, component).await;
@@ -2349,6 +2358,9 @@ if let Err(e) = Command::set_global_commands(&ctx.http, commands).await {
 
         // Reply modal submitted: send it back the way it came.
         if let Interaction::Modal(ref modal) = interaction {
+            if rumor::handle_modal(&ctx, modal, &self.1.storage, &self.0).await {
+                return;
+            }
             if modal.data.custom_id.starts_with(tempvc_panel::PREFIX) {
                 return tempvc_panel::on_modal(&ctx, modal).await;
             }
@@ -2827,6 +2839,10 @@ if let Err(e) = Command::set_global_commands(&ctx.http, commands).await {
             }
             if command.data.name == "pair" {
                 pair::command(&ctx, &self.1.storage, &agent_id, &command).await;
+                return;
+            }
+            if command.data.name == "rumor" {
+                rumor::command(&ctx, &command, &self.1.storage, &agent_id).await;
                 return;
             }
             if command.data.name == "noroast" {
