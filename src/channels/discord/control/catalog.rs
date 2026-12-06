@@ -1526,7 +1526,7 @@ pub fn sections() -> Vec<Section> {
             id: "roast",
             title: "Ship & rumors",
             icon: "💘",
-            about: "/rumor posts a made-up story with an optional member tag that sends no ping. The tagged member gets three guesses, \
+            about: "/rumor posts a made-up story with an optional member tag that pings them once. The tagged member gets three guesses, \
                     other members get one, and authors sit out their own rumors. The first correct guess names the catcher and the author on the post. \
                     Staff and the tagged member can take it down. Staff can see the author in the rumor log. \
                     Use /rumoroptout or /noroast to block future rumor tags. \

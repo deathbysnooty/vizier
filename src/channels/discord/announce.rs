@@ -563,7 +563,7 @@ const TEMPVC_NEWS_ID: &str = "tempvc-2026-11";
 pub const NEWS: &[News] = &[News {
     id: "rumor-2026-12",
     title: "🤫 Try /rumor",
-    body: "Use `/rumor` to write a short, made-up rumor. Add a member if you want to tag them without a ping. You'll get a private link when it goes up. \
+    body: "Use `/rumor` to write a short, made-up rumor. Add a member if you want to tag them; they get one ping. You'll get a private link when it goes up. \
            React ✅ for truth or 🧢 for cap. Press **🕵️ Guess who** to try to catch the author. The tagged member gets three guesses and everyone else gets one, except the author. \
            The first correct guess reveals who caught the author and who wrote the rumor. The tagged member and staff can press **🗑️ Take it down**. When nobody is tagged, only staff can take it down. \
            Staff can see who wrote it in the log. Use `/rumoroptout` to stay out of future rumor tags. `/noroast` also blocks them.",

@@ -488,7 +488,9 @@ async fn submit(
         .post
         .send_message(
             &ctx.http,
-            message(post_text(target, &text, None)).components(vec![buttons(false)]),
+            message(post_text(target, &text, None)).components(vec![buttons(false)])
+                // The one ping: the tagged member, who has not opted out (checked above).
+                .allowed_mentions(CreateAllowedMentions::new().users(target.map(UserId::new))),
         )
         .await
     {
