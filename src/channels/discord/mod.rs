@@ -1907,6 +1907,7 @@ impl EventHandler for Handler {
         commands.push(roast::ship_builder());
         commands.push(pair::builder());
         commands.push(rumor::command_builder());
+        commands.push(rumor::optout_command_builder());
         commands.push(roast::noroast_builder());
         commands.push(standings::today_builder());
         commands.push(standings::housetop_builder());
@@ -2843,6 +2844,10 @@ if let Err(e) = Command::set_global_commands(&ctx.http, commands).await {
             }
             if command.data.name == "rumor" {
                 rumor::command(&ctx, &command, &self.1.storage, &agent_id).await;
+                return;
+            }
+            if command.data.name == "rumoroptout" {
+                rumor::optout_command(&ctx, &command).await;
                 return;
             }
             if command.data.name == "noroast" {

@@ -1,4 +1,4 @@
-//! Private rumor records, cooldown history, and guesses in `.runtime/rumor.db`.
+//! Private rumor records, guesses, cooldowns, and opt-outs in `.runtime/rumor.db`.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -7,14 +7,15 @@ use std::sync::OnceLock;
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-pub const GUESS_LIMIT: u8 = 3;
+const TAGGED_GUESS_LIMIT: u8 = 3;
+const OTHER_GUESS_LIMIT: u8 = 1;
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS rumors (
         post_message_id INTEGER PRIMARY KEY,
         guild_id INTEGER NOT NULL,
         author_id INTEGER NOT NULL,
-        target_id INTEGER NOT NULL,
+        target_id INTEGER,
         text TEXT NOT NULL,
         post_channel_id INTEGER NOT NULL,
         announce_channel_id INTEGER NOT NULL,
@@ -22,15 +23,17 @@ const SCHEMA: &str = "
         log_channel_id INTEGER NOT NULL,
         log_message_id INTEGER NOT NULL,
         created_ts INTEGER NOT NULL,
-        guesses_left INTEGER NOT NULL CHECK(guesses_left BETWEEN 0 AND 3),
-        revealed INTEGER NOT NULL,
+        winner_id INTEGER,
         taking_down INTEGER NOT NULL DEFAULT 0,
         removed INTEGER NOT NULL DEFAULT 0);
     CREATE INDEX IF NOT EXISTS rumors_by_author ON rumors (author_id, created_ts);
     CREATE TABLE IF NOT EXISTS rumor_guesses (
         post_message_id INTEGER NOT NULL REFERENCES rumors (post_message_id),
+        guesser_id INTEGER NOT NULL,
         picker_id INTEGER NOT NULL,
         PRIMARY KEY (post_message_id, picker_id)) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS rumor_guesses_by_guesser ON rumor_guesses (post_message_id, guesser_id);
+    CREATE TABLE IF NOT EXISTS rumor_optouts (user_id INTEGER PRIMARY KEY);
 ";
 
 static STORE: OnceLock<Store> = OnceLock::new();
@@ -73,11 +76,36 @@ pub fn db() -> Option<&'static Mutex<Connection>> {
     STORE.get().map(|store| &store.db)
 }
 
+pub fn opted_out(conn: &Connection, user_id: u64) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM rumor_optouts WHERE user_id = ?1)",
+        [user_id as i64],
+        |row| row.get(0),
+    )
+}
+
+pub fn toggle_optout(conn: &mut Connection, user_id: u64) -> rusqlite::Result<bool> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let deleted = tx.execute(
+        "DELETE FROM rumor_optouts WHERE user_id = ?1",
+        [user_id as i64],
+    )?;
+    let is_opted_out = deleted == 0;
+    if is_opted_out {
+        tx.execute(
+            "INSERT INTO rumor_optouts (user_id) VALUES (?1)",
+            [user_id as i64],
+        )?;
+    }
+    tx.commit()?;
+    Ok(is_opted_out)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rumor {
     pub guild_id: u64,
     pub author_id: u64,
-    pub target_id: u64,
+    pub target_id: Option<u64>,
     pub text: String,
     pub post_channel_id: u64,
     pub post_message_id: u64,
@@ -86,8 +114,7 @@ pub struct Rumor {
     pub log_channel_id: u64,
     pub log_message_id: u64,
     pub created_ts: i64,
-    pub guesses_left: u8,
-    pub revealed: bool,
+    pub winner_id: Option<u64>,
 }
 
 fn active_row(
@@ -97,7 +124,7 @@ fn active_row(
 ) -> rusqlite::Result<Option<(Rumor, bool)>> {
     conn.query_row(
         "SELECT author_id, target_id, text, post_channel_id, announce_channel_id, announce_message_id,
-                log_channel_id, log_message_id, created_ts, guesses_left, revealed, taking_down
+                log_channel_id, log_message_id, created_ts, winner_id, taking_down
          FROM rumors WHERE guild_id = ?1 AND post_message_id = ?2 AND removed = 0",
         params![guild_id as i64, post_message_id as i64],
         |row| {
@@ -106,7 +133,7 @@ fn active_row(
                     guild_id,
                     post_message_id,
                     author_id: row.get::<_, i64>(0)? as u64,
-                    target_id: row.get::<_, i64>(1)? as u64,
+                    target_id: row.get::<_, Option<i64>>(1)?.map(|id| id as u64),
                     text: row.get(2)?,
                     post_channel_id: row.get::<_, i64>(3)? as u64,
                     announce_channel_id: row.get::<_, i64>(4)? as u64,
@@ -114,10 +141,9 @@ fn active_row(
                     log_channel_id: row.get::<_, i64>(6)? as u64,
                     log_message_id: row.get::<_, i64>(7)? as u64,
                     created_ts: row.get(8)?,
-                    guesses_left: row.get(9)?,
-                    revealed: row.get(10)?,
+                    winner_id: row.get::<_, Option<i64>>(9)?.map(|id| id as u64),
                 },
-                row.get(11)?,
+                row.get(10)?,
             ))
         },
     )
@@ -194,13 +220,13 @@ impl Submission<'_> {
         let conn = self.store.db.lock();
         conn.execute(
             "INSERT INTO rumors (post_message_id, guild_id, author_id, target_id, text, post_channel_id,
-                announce_channel_id, announce_message_id, log_channel_id, log_message_id, created_ts, guesses_left, revealed)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0)",
+                announce_channel_id, announce_message_id, log_channel_id, log_message_id, created_ts)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 rumor.post_message_id as i64,
                 rumor.guild_id as i64,
                 self.author_id as i64,
-                rumor.target_id as i64,
+                rumor.target_id.map(|id| id as i64),
                 rumor.text,
                 rumor.post_channel_id as i64,
                 rumor.announce_channel_id as i64,
@@ -208,7 +234,6 @@ impl Submission<'_> {
                 rumor.log_channel_id as i64,
                 rumor.log_message_id as i64,
                 rumor.created_ts,
-                GUESS_LIMIT,
             ],
         )?;
         Ok(())
@@ -232,6 +257,20 @@ pub enum GuessOutcome {
     Correct(Rumor),
 }
 
+pub fn guesses_left(conn: &Connection, rumor: &Rumor, actor_id: u64) -> rusqlite::Result<u8> {
+    let limit = if rumor.target_id == Some(actor_id) {
+        TAGGED_GUESS_LIMIT
+    } else {
+        OTHER_GUESS_LIMIT
+    };
+    let used = conn.query_row(
+        "SELECT COUNT(*) FROM rumor_guesses WHERE post_message_id = ?1 AND guesser_id = ?2",
+        params![rumor.post_message_id as i64, actor_id as i64],
+        |row| row.get(0),
+    )?;
+    Ok(limit.saturating_sub(used))
+}
+
 pub fn guess(
     conn: &mut Connection,
     guild_id: u64,
@@ -244,37 +283,38 @@ pub fn guess(
     let Some((mut rumor, false)) = active_row(&tx, guild_id, post_message_id)? else {
         return Ok(GuessOutcome::Missing);
     };
-    if actor_id != rumor.target_id {
+    if actor_id == rumor.author_id {
         return Ok(GuessOutcome::Forbidden);
     }
-    if rumor.revealed {
+    if rumor.winner_id.is_some() {
         return Ok(GuessOutcome::Revealed);
     }
-    if rumor.guesses_left == 0 {
+    let remaining = guesses_left(&tx, &rumor, actor_id)?;
+    if remaining == 0 {
         return Ok(GuessOutcome::Exhausted);
     }
     let inserted = tx.execute(
-        "INSERT INTO rumor_guesses (post_message_id, picker_id) VALUES (?1, ?2)
+        "INSERT INTO rumor_guesses (post_message_id, guesser_id, picker_id) VALUES (?1, ?2, ?3)
          ON CONFLICT(post_message_id, picker_id) DO NOTHING",
-        params![post_message_id as i64, picker_id as i64],
+        params![post_message_id as i64, actor_id as i64, picker_id as i64],
     )?;
     if inserted == 0 {
         return Ok(GuessOutcome::Duplicate);
     }
-    rumor.guesses_left -= 1;
-    rumor.revealed = guessed_id == rumor.author_id;
-    tx.execute(
-        "UPDATE rumors SET guesses_left = ?1, revealed = ?2 WHERE post_message_id = ?3",
-        params![rumor.guesses_left, rumor.revealed, post_message_id as i64],
-    )?;
-    tx.commit()?;
-    Ok(if rumor.revealed {
+    let outcome = if guessed_id == rumor.author_id {
+        rumor.winner_id = Some(actor_id);
+        tx.execute(
+            "UPDATE rumors SET winner_id = ?1 WHERE post_message_id = ?2",
+            params![actor_id as i64, post_message_id as i64],
+        )?;
         GuessOutcome::Correct(rumor)
     } else {
         GuessOutcome::Wrong {
-            remaining: rumor.guesses_left,
+            remaining: remaining - 1,
         }
-    })
+    };
+    tx.commit()?;
+    Ok(outcome)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -296,7 +336,7 @@ pub fn claim_take_down(
     let Some((rumor, taking_down)) = active_row(&tx, guild_id, post_message_id)? else {
         return Ok(TakeDownOutcome::Missing);
     };
-    if actor_id != rumor.target_id && !is_staff {
+    if rumor.target_id != Some(actor_id) && !is_staff {
         return Ok(TakeDownOutcome::Forbidden);
     }
     if taking_down {
@@ -342,7 +382,7 @@ mod tests {
         Rumor {
             guild_id: 1,
             author_id: 2,
-            target_id: 3,
+            target_id: Some(3),
             text: "Apparently has a secret medal for napping. 💤".to_owned(),
             post_channel_id: 4,
             post_message_id: 5,
@@ -351,8 +391,7 @@ mod tests {
             log_channel_id: 8,
             log_message_id: 9,
             created_ts: 1_000,
-            guesses_left: GUESS_LIMIT,
-            revealed: false,
+            winner_id: None,
         }
     }
 
@@ -386,13 +425,9 @@ mod tests {
             );
         }
         let mut conn = open_connection(&path).unwrap();
-        assert_eq!(
-            get(&conn, 1, 5).unwrap(),
-            Some(Rumor {
-                guesses_left: 2,
-                ..rumor
-            })
-        );
+        assert_eq!(get(&conn, 1, 5).unwrap(), Some(rumor.clone()));
+        assert_eq!(guesses_left(&conn, &rumor, 3).unwrap(), 2);
+        assert_eq!(guesses_left(&conn, &rumor, 4).unwrap(), 1);
         assert_eq!(
             guess(&mut conn, 1, 5, 3, 2, 50).unwrap(),
             GuessOutcome::Duplicate
@@ -400,15 +435,29 @@ mod tests {
     }
 
     #[test]
-    fn three_wrong_guesses_keep_the_author_secret() {
+    fn each_user_has_a_separate_limit_for_each_rumor() {
         let store = store(Connection::open_in_memory().unwrap());
-        record(&store, &rumor());
+        let rumor = rumor();
+        record(&store, &rumor);
+        record(
+            &store,
+            &Rumor {
+                author_id: 20,
+                post_message_id: 15,
+                ..rumor.clone()
+            },
+        );
         let mut conn = store.db.lock();
 
         assert_eq!(
-            guess(&mut conn, 1, 5, 4, 2, 50).unwrap(),
-            GuessOutcome::Forbidden
+            guess(&mut conn, 1, 5, 4, 99, 40).unwrap(),
+            GuessOutcome::Wrong { remaining: 0 }
         );
+        assert_eq!(
+            guess(&mut conn, 1, 5, 4, 2, 41).unwrap(),
+            GuessOutcome::Exhausted
+        );
+        assert_eq!(guesses_left(&conn, &rumor, 3).unwrap(), 3);
         for (picker, remaining) in [(50, 2), (51, 1), (52, 0)] {
             assert_eq!(
                 guess(&mut conn, 1, 5, 3, 99, picker).unwrap(),
@@ -419,7 +468,31 @@ mod tests {
             guess(&mut conn, 1, 5, 3, 2, 53).unwrap(),
             GuessOutcome::Exhausted
         );
-        assert!(!get(&conn, 1, 5).unwrap().unwrap().revealed);
+        assert_eq!(
+            guess(&mut conn, 1, 5, 6, 99, 54).unwrap(),
+            GuessOutcome::Wrong { remaining: 0 }
+        );
+        assert_eq!(get(&conn, 1, 5).unwrap(), Some(rumor));
+        assert_eq!(
+            guess(&mut conn, 1, 15, 4, 99, 55).unwrap(),
+            GuessOutcome::Wrong { remaining: 0 }
+        );
+    }
+
+    #[test]
+    fn an_author_cannot_guess_even_if_tagged() {
+        let store = store(Connection::open_in_memory().unwrap());
+        let rumor = Rumor {
+            target_id: Some(2),
+            ..rumor()
+        };
+        record(&store, &rumor);
+        let mut conn = store.db.lock();
+        assert_eq!(
+            guess(&mut conn, 1, 5, 2, 2, 50).unwrap(),
+            GuessOutcome::Forbidden
+        );
+        assert_eq!(get(&conn, 1, 5).unwrap(), Some(rumor));
     }
 
     #[test]
@@ -435,8 +508,7 @@ mod tests {
             );
         }
         let revealed = Rumor {
-            guesses_left: 0,
-            revealed: true,
+            winner_id: Some(3),
             ..rumor
         };
         assert_eq!(
@@ -444,7 +516,7 @@ mod tests {
             GuessOutcome::Correct(revealed.clone())
         );
         assert_eq!(
-            guess(&mut conn, 1, 5, 3, 2, 53).unwrap(),
+            guess(&mut conn, 1, 5, 4, 2, 53).unwrap(),
             GuessOutcome::Revealed
         );
         assert_eq!(get(&conn, 1, 5).unwrap(), Some(revealed));
@@ -455,7 +527,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rumor.db");
         let store = store(open_connection(&path).unwrap());
-        record(&store, &rumor());
+        let rumor = rumor();
+        record(&store, &rumor);
         let first = open_connection(&path).unwrap();
         let second = open_connection(&path).unwrap();
         let ready = Barrier::new(2);
@@ -470,10 +543,98 @@ mod tests {
         });
         assert!(results.contains(&GuessOutcome::Wrong { remaining: 2 }));
         assert!(results.contains(&GuessOutcome::Duplicate));
+        assert_eq!(guesses_left(&store.db.lock(), &rumor, 3).unwrap(), 2);
+    }
+
+    #[test]
+    fn simultaneous_correct_guesses_have_one_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rumor.db");
+        let store = store(open_connection(&path).unwrap());
+        record(&store, &rumor());
+        let first = open_connection(&path).unwrap();
+        let second = open_connection(&path).unwrap();
+        let ready = Barrier::new(2);
+        let (first, second) = std::thread::scope(|scope| {
+            let submit = |mut conn, actor_id, picker_id| {
+                ready.wait();
+                guess(&mut conn, 1, 5, actor_id, 2, picker_id).unwrap()
+            };
+            let first = scope.spawn(move || submit(first, 3, 50));
+            let second = scope.spawn(move || submit(second, 4, 51));
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        let (stored, expected_winner) = match (first, second) {
+            (GuessOutcome::Correct(rumor), GuessOutcome::Revealed) => (rumor, 3),
+            (GuessOutcome::Revealed, GuessOutcome::Correct(rumor)) => (rumor, 4),
+            outcomes => panic!("expected one winner, got {outcomes:?}"),
+        };
+        assert_eq!(stored.winner_id, Some(expected_winner));
+        assert_eq!(get(&store.db.lock(), 1, 5).unwrap(), Some(stored));
+    }
+
+    #[test]
+    fn untagged_rumors_allow_one_guess_each_and_staff_takedown() {
+        let store = store(Connection::open_in_memory().unwrap());
+        let rumor = Rumor {
+            target_id: None,
+            ..rumor()
+        };
+        record(&store, &rumor);
+        let mut conn = store.db.lock();
+        assert_eq!(get(&conn, 1, 5).unwrap(), Some(rumor.clone()));
         assert_eq!(
-            get(&store.db.lock(), 1, 5).unwrap().unwrap().guesses_left,
-            2
+            guess(&mut conn, 1, 5, 3, 99, 50).unwrap(),
+            GuessOutcome::Wrong { remaining: 0 }
         );
+        assert_eq!(
+            guess(&mut conn, 1, 5, 3, 2, 51).unwrap(),
+            GuessOutcome::Exhausted
+        );
+        let caught = Rumor {
+            winner_id: Some(4),
+            ..rumor
+        };
+        assert_eq!(
+            guess(&mut conn, 1, 5, 4, 2, 52).unwrap(),
+            GuessOutcome::Correct(caught.clone())
+        );
+        assert_eq!(
+            claim_take_down(&mut conn, 1, 5, 4, false).unwrap(),
+            TakeDownOutcome::Forbidden
+        );
+        assert_eq!(
+            claim_take_down(&mut conn, 1, 5, 2, false).unwrap(),
+            TakeDownOutcome::Forbidden
+        );
+        assert_eq!(
+            claim_take_down(&mut conn, 1, 5, 10, true).unwrap(),
+            TakeDownOutcome::Claimed(caught)
+        );
+    }
+
+    #[test]
+    fn optout_toggles_persist_and_leave_existing_rumors_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rumor.db");
+        let rumor = rumor();
+        {
+            let store = store(open_connection(&path).unwrap());
+            record(&store, &rumor);
+            let mut conn = store.db.lock();
+            assert!(!opted_out(&conn, 3).unwrap());
+            assert!(toggle_optout(&mut conn, 3).unwrap());
+        }
+        let mut conn = open_connection(&path).unwrap();
+        assert!(opted_out(&conn, 3).unwrap());
+        assert!(!opted_out(&conn, 4).unwrap());
+        assert_eq!(get(&conn, 1, 5).unwrap(), Some(rumor));
+        assert_eq!(
+            guess(&mut conn, 1, 5, 3, 99, 50).unwrap(),
+            GuessOutcome::Wrong { remaining: 2 }
+        );
+        assert!(!toggle_optout(&mut conn, 3).unwrap());
+        assert!(!opted_out(&conn, 3).unwrap());
     }
 
     #[test]

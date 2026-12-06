@@ -82,7 +82,7 @@ pub fn channel() -> u64 {
     control::id("VIZIER_ROAST_CHANNEL").unwrap_or(DEFAULT_CHANNEL)
 }
 
-/// Members who have put themselves out of reach of `/ship`, `/pair`, and `/rumor`.
+/// Members excluded from `/ship` and `/pair` results and new `/rumor` tags.
 pub fn optouts() -> Vec<u64> {
     control::ids("VIZIER_ROAST_OPTOUTS")
 }
@@ -610,12 +610,12 @@ pub async fn ship_command(ctx: &Context, storage: &std::sync::Arc<crate::storage
 // --- /noroast ---------------------------------------------------------------------------------------
 
 pub fn noroast_builder() -> CreateCommand {
-    CreateCommand::new("noroast").description("Stay out of /ship, /pair, and /rumor. Run it again to come back in.")
+    CreateCommand::new("noroast").description("Toggle your opt-out for /ship, /pair, and new /rumor tags")
 }
 
-const OUT: &str = "Done. You've opted out of `/ship`, `/pair`, and `/rumor`. `/ship` also keeps your records out of its AI requests. \
-    Run `/noroast` again to come back in.";
-const IN: &str = "You're back in. `/ship`, `/pair`, and `/rumor` can name you again.";
+const OUT: &str = "You've opted out of `/ship`, `/pair`, and new `/rumor` tags. `/ship` also keeps your records out of its AI requests. \
+    Run `/noroast` again to clear this opt-out.";
+const IN: &str = "Cleared your `/noroast` opt-out for `/ship`, `/pair`, and `/rumor`. If you opted out with `/rumoroptout`, new rumor tags are still blocked.";
 const OPT_OUT_ERROR: &str = "I couldn't update your opt-out for `/ship`, `/pair`, and `/rumor`. Try again in a minute.";
 
 /// Flips a member's opt-out on the panel's list; true when they are now out.
@@ -679,6 +679,7 @@ mod tests {
             }
             assert!(!reply.contains("`/roast`"), "{reply}");
         }
+        assert!(IN.contains("`/rumoroptout`"));
         assert!(optouts().is_empty(), "nothing saved, nobody out");
     }
 

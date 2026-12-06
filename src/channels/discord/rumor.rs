@@ -1,4 +1,4 @@
-//! Anonymous, made-up rumors and their target-only guessing game.
+//! Anonymous, made-up rumors and their guessing game.
 
 mod text;
 
@@ -32,7 +32,9 @@ const PICK: &str = "rumor:pick:";
 const FIELD: &str = "rumor-text";
 const TRUTH: &str = "✅";
 const CAP: &str = "🧢";
-const NO_GUESSES: &str = "🕵️ You're out of guesses. The author stays secret.";
+const NO_GUESSES: &str = "🕵️ You're out of guesses for this rumor.";
+const OWN_RUMOR: &str = "🕵️ You can't guess on your own rumor.";
+const GUESSING_CLOSED: &str = "🕵️ Someone already caught the author. Guessing is closed.";
 const NO_RUMOR: &str = "🗑️ This rumor isn't available anymore.";
 const SAFE_CORNER: &str = "🤫 `/rumor` is off in Safe Corner.";
 const UNAVAILABLE: &str = "⚠️ `/rumor` is unavailable right now. Try again in a bit.";
@@ -87,6 +89,18 @@ fn nonzero_id(value: u64) -> Option<u64> {
 
 fn parse_id(value: &str) -> Option<u64> {
     nonzero_id(value.parse().ok()?)
+}
+
+fn submission_target(ids: &str, actor: u64) -> Result<Option<u64>, &'static str> {
+    let (author, target) = ids.split_once(':').ok_or(UNAVAILABLE)?;
+    if parse_id(author) != Some(actor) {
+        return Err(UNAVAILABLE);
+    }
+    if target.is_empty() {
+        Ok(None)
+    } else {
+        parse_id(target).map(Some).ok_or(NOT_A_MEMBER)
+    }
 }
 
 fn is_thread(kind: ChannelType) -> bool {
@@ -196,13 +210,21 @@ async fn off_reason(storage: &Arc<VizierStorage>, agent_id: &str) -> Option<&'st
     }
 }
 
-fn target_refusal(target: UserId, bot: bool) -> Option<&'static str> {
+fn check_target(target: u64, bot: bool) -> Result<(), &'static str> {
     if bot {
-        Some("🤖 Pick a person, please. Bots are out of this one.")
-    } else if roast::optouts().contains(&target.get()) {
-        Some("🛑 That member has opted out with `/noroast`.")
-    } else {
-        None
+        return Err("🤖 Pick a person, please. Bots are out of this one.");
+    }
+    if roast::optouts().contains(&target) {
+        return Err("🛑 That member has opted out with `/noroast`.");
+    }
+    let db = store::db().ok_or(UNAVAILABLE)?;
+    match store::opted_out(&db.lock(), target) {
+        Ok(true) => Err("🛑 That member has opted out with `/rumoroptout`."),
+        Ok(false) => Ok(()),
+        Err(error) => {
+            tracing::warn!(%error, "rumor: couldn't check the opt-out");
+            Err(UNAVAILABLE)
+        }
     }
 }
 
@@ -248,12 +270,52 @@ fn log_edit(content: String) -> EditMessage {
 
 pub(super) fn command_builder() -> CreateCommand {
     CreateCommand::new("rumor")
-        .description("Post a made-up rumor about a member without showing your name")
-        .add_option(
-            CreateCommandOption::new(CommandOptionType::User, "member", "Who the rumor is about")
-                .required(true),
-        )
+        .description("Post a made-up rumor anonymously, with an optional member tag")
+        .add_option(CreateCommandOption::new(
+            CommandOptionType::User,
+            "member",
+            "Who the rumor is about, if anyone",
+        ))
         .contexts(vec![InteractionContext::Guild])
+}
+
+pub(super) fn optout_command_builder() -> CreateCommand {
+    CreateCommand::new("rumoroptout")
+        .description("Block new /rumor tags for you. Run it again to allow them.")
+        .contexts(vec![InteractionContext::Guild])
+}
+
+pub(super) async fn optout_command(ctx: &Context, command: &CommandInteraction) {
+    let reply = toggle_optout(command.user.id.get());
+    if let Err(error) = command
+        .create_response(
+            &ctx.http,
+            CreateInteractionResponse::Message(whisper(reply)),
+        )
+        .await
+    {
+        tracing::warn!(%error, "rumor: couldn't reply to the opt-out privately");
+    }
+}
+
+fn toggle_optout(user_id: u64) -> &'static str {
+    const ERROR: &str = "⚠️ I couldn't update your rumor opt-out. Try again in a bit.";
+    let Some(db) = store::db() else {
+        return ERROR;
+    };
+    match store::toggle_optout(&mut db.lock(), user_id) {
+        Ok(true) => {
+            "🛑 You've opted out of new `/rumor` tags. Run `/rumoroptout` again to opt back in."
+        }
+        Ok(false) if roast::optouts().contains(&user_id) => {
+            "🤫 You turned off `/rumoroptout`. Your `/noroast` preference still blocks rumor tags."
+        }
+        Ok(false) => "🤫 You're back in. New `/rumor` posts can tag you again.",
+        Err(error) => {
+            tracing::warn!(%error, "rumor: couldn't update the opt-out");
+            ERROR
+        }
+    }
 }
 
 pub(super) async fn command(
@@ -291,41 +353,37 @@ async fn submission_form(
     if store::db().is_none() {
         return Err(UNAVAILABLE);
     }
-    let target = command
-        .data
-        .options
-        .iter()
-        .find_map(|option| match option.value {
-            CommandDataOptionValue::User(id) if option.name == "member" => Some(id),
-            _ => None,
-        })
-        .ok_or(NOT_A_MEMBER)?;
-    let user = command
-        .data
-        .resolved
-        .users
-        .get(&target)
-        .ok_or(NOT_A_MEMBER)?;
-    if let Some(reason) = target_refusal(target, user.bot) {
-        return Err(reason);
-    }
-    if target != command.user.id && !command.data.resolved.members.contains_key(&target) {
-        return Err(NOT_A_MEMBER);
-    }
-    Ok(CreateModal::new(
-        format!("{MODAL}{}:{target}", command.user.id),
-        "🤫 Make up a rumor",
-    )
-    .components(vec![CreateActionRow::InputText(
-        CreateInputText::new(
-            InputTextStyle::Paragraph,
-            "They get 3 guesses to catch you!",
-            FIELD,
-        )
-        .placeholder("Write something silly and 100% made up.")
-        .max_length(text::MAX_LENGTH)
-        .required(true),
-    )]))
+    let target = if let Some(option) = command.data.options.iter().find(|o| o.name == "member") {
+        let CommandDataOptionValue::User(target) = option.value else {
+            return Err(NOT_A_MEMBER);
+        };
+        let resolved = &command.data.resolved;
+        let user = resolved.users.get(&target).ok_or(NOT_A_MEMBER)?;
+        check_target(target.get(), user.bot)?;
+        if target != command.user.id && !resolved.members.contains_key(&target) {
+            return Err(NOT_A_MEMBER);
+        }
+        Some(target.get())
+    } else {
+        None
+    };
+    Ok(rumor_modal(command.user.id.get(), target))
+}
+
+fn rumor_modal(author: u64, target: Option<u64>) -> CreateModal {
+    let target = target.map_or_else(String::new, |id| id.to_string());
+    CreateModal::new(format!("{MODAL}{author}:{target}"), "🤫 Make up a rumor").components(vec![
+        CreateActionRow::InputText(
+            CreateInputText::new(
+                InputTextStyle::Paragraph,
+                "Anyone can guess and catch you!",
+                FIELD,
+            )
+            .placeholder("Write something silly and 100% made up.")
+            .max_length(text::MAX_LENGTH)
+            .required(true),
+        ),
+    ])
 }
 
 pub(super) async fn handle_modal(
@@ -359,11 +417,8 @@ async fn submit(
     agent_id: &str,
 ) -> Result<String, String> {
     let guild = modal.guild_id.ok_or("👤 Use `/rumor` in a server.")?;
-    let (author, target) = ids.split_once(':').ok_or(UNAVAILABLE)?;
-    let author = parse_id(author)
-        .filter(|author| *author == modal.user.id.get())
-        .ok_or(UNAVAILABLE)?;
-    let target = UserId::new(parse_id(target).ok_or(NOT_A_MEMBER)?);
+    let author = modal.user.id.get();
+    let target = submission_target(ids, author)?;
     if let Some(reason) = off_reason(storage, agent_id).await {
         return Err(reason.into());
     }
@@ -390,21 +445,22 @@ async fn submit(
             return Err(UNAVAILABLE.into());
         }
     };
-    let (rooms, member) = tokio::join!(
-        Rooms::resolve(ctx, guild),
-        ctx.http.get_member(guild, target)
-    );
-    let member = match member {
-        Ok(member) => member,
-        Err(error) if discord_code(&error) == Some(10007) => return Err(NOT_A_MEMBER.into()),
-        Err(error) => {
-            tracing::warn!(%error, "rumor: couldn't check the target's membership");
-            return Err(UNAVAILABLE.into());
+    let check_member = async {
+        if let Some(target) = target {
+            let member = match ctx.http.get_member(guild, UserId::new(target)).await {
+                Ok(member) => member,
+                Err(error) if discord_code(&error) == Some(10007) => return Err(NOT_A_MEMBER),
+                Err(error) => {
+                    tracing::warn!(%error, "rumor: couldn't check the target's membership");
+                    return Err(UNAVAILABLE);
+                }
+            };
+            check_target(target, member.user.bot)?;
         }
+        Ok(())
     };
-    if let Some(reason) = target_refusal(target, member.user.bot) {
-        return Err(reason.into());
-    }
+    let (rooms, member) = tokio::join!(Rooms::resolve(ctx, guild), check_member);
+    member?;
     let rooms = rooms?;
     if let Some(reason) = off_reason(storage, agent_id).await {
         return Err(reason.into());
@@ -414,22 +470,25 @@ async fn submit(
         .log
         .send_message(
             &ctx.http,
-            log_message(log_text(author, target.get(), &text, None)),
+            log_message(log_text(author, target, &text, None)),
         )
         .await
         .map_err(|error| {
             tracing::warn!(%error, "rumor: could not write the private log before posting");
             LOG_UNAVAILABLE
         })?;
-    if let Some(reason) = target_refusal(target, member.user.bot) {
-        undo_message(ctx, rooms.log, log.id).await;
-        return Err(reason.into());
+    // Preferences can change while the Discord requests are in flight.
+    if let Some(target) = target {
+        if let Err(reason) = check_target(target, false) {
+            undo_message(ctx, rooms.log, log.id).await;
+            return Err(reason.into());
+        }
     }
     let post = match rooms
         .post
         .send_message(
             &ctx.http,
-            message(post_text(target.get(), &text, None)).components(vec![buttons(false)]),
+            message(post_text(target, &text, None)).components(vec![buttons(false)]),
         )
         .await
     {
@@ -448,7 +507,7 @@ async fn submit(
             .edit_message(
                 &ctx.http,
                 log.id,
-                log_edit(log_text(author, target.get(), &text, Some(&link))),
+                log_edit(log_text(author, target, &text, Some(&link))),
             )
             .await
             .context("could not put the post link in the log")?;
@@ -472,7 +531,7 @@ async fn submit(
             .record(&Rumor {
                 guild_id: guild.get(),
                 author_id: author,
-                target_id: target.get(),
+                target_id: target,
                 text,
                 post_channel_id: rooms.post.get(),
                 post_message_id: post.id.get(),
@@ -481,8 +540,7 @@ async fn submit(
                 log_channel_id: rooms.log.get(),
                 log_message_id: log.id.get(),
                 created_ts: Utc::now().timestamp(),
-                guesses_left: store::GUESS_LIMIT,
-                revealed: false,
+                winner_id: None,
             })
             .context("could not save the rumor")
     }
@@ -500,24 +558,35 @@ async fn submit(
     Ok(link)
 }
 
-fn post_text(target: u64, text: &str, caught: Option<u64>) -> String {
+fn post_text(target: Option<u64>, text: &str, caught: Option<(u64, u64)>) -> String {
+    let about = target.map_or_else(String::new, |target| format!(" about <@{target}>"));
     let mut post = format!(
-        "🤫 **Rumor has it…** about <@{target}>\n“{text}”\n\n*100% made up!* React {TRUTH} for truth or {CAP} for cap."
+        "🤫 **Rumor has it…**{about}\n“{text}”\n\n*100% made up!* React {TRUTH} for truth or {CAP} for cap."
     );
-    if let Some(author) = caught {
+    if let Some((winner, author)) = caught {
         post.push_str(&format!(
-            "\n\n🕵️ <@{target}> caught them! <@{author}> wrote this rumor."
+            "\n\n🕵️ <@{winner}> caught them! <@{author}> wrote this rumor."
         ));
     }
     post
 }
 
-fn log_text(author: u64, target: u64, text: &str, link: Option<&str>) -> String {
+fn log_target(target: Option<u64>) -> String {
+    target.map_or_else(
+        || "(no one tagged)".into(),
+        |target| format!("about <@{target}>"),
+    )
+}
+
+fn log_text(author: u64, target: Option<u64>, text: &str, link: Option<&str>) -> String {
     let status = link.map_or_else(
         || "⏳ Waiting for the rumor post.".into(),
         |link| format!("<{link}>"),
     );
-    format!("🤫 Rumor by <@{author}> about <@{target}>\n“{text}”\n{status}")
+    format!(
+        "🤫 Rumor by <@{author}> {}\n“{text}”\n{status}",
+        log_target(target)
+    )
 }
 
 fn buttons(caught: bool) -> CreateActionRow {
@@ -619,15 +688,28 @@ async fn open_picker(ctx: &Context, component: &ComponentInteraction) -> EditInt
         Ok(rumor) => rumor,
         Err(reason) => return whisper_edit(reason),
     };
-    if rumor.target_id != component.user.id.get() {
-        return whisper_edit("🕵️ Only the member named in the rumor can guess.");
+    let actor = component.user.id.get();
+    if actor == rumor.author_id {
+        return whisper_edit(OWN_RUMOR);
     }
-    if rumor.revealed {
-        return whisper_edit(reveal(ctx, &rumor).await);
+    if let Some(winner) = rumor.winner_id {
+        return if winner == actor {
+            whisper_edit(reveal(ctx, &rumor, winner).await)
+        } else {
+            whisper_edit(GUESSING_CLOSED)
+        };
     }
-    if rumor.guesses_left == 0 {
-        return whisper_edit(NO_GUESSES);
-    }
+    let Some(db) = store::db() else {
+        return whisper_edit(UNAVAILABLE);
+    };
+    let remaining = match store::guesses_left(&db.lock(), &rumor, actor) {
+        Ok(0) => return whisper_edit(NO_GUESSES),
+        Ok(remaining) => remaining,
+        Err(error) => {
+            tracing::warn!(%error, "rumor: couldn't look up the remaining guesses");
+            return whisper_edit(UNAVAILABLE);
+        }
+    };
     let picker = CreateSelectMenu::new(
         format!("{PICK}{post_id}:{}", component.id),
         CreateSelectMenuKind::User {
@@ -637,14 +719,9 @@ async fn open_picker(ctx: &Context, component: &ComponentInteraction) -> EditInt
     .placeholder("Choose a member")
     .min_values(1)
     .max_values(1);
-    let guesses = if rumor.guesses_left == 1 {
-        "guess"
-    } else {
-        "guesses"
-    };
+    let guesses = if remaining == 1 { "guess" } else { "guesses" };
     whisper_edit(format!(
-        "🕵️ Who wrote it? You have {} {guesses} left.",
-        rumor.guesses_left
+        "🕵️ Who wrote it? You have {remaining} {guesses} left."
     ))
     .components(vec![CreateActionRow::SelectMenu(picker)])
 }
@@ -673,23 +750,27 @@ async fn guess(
     let Some(db) = store::db() else {
         return whisper_edit(UNAVAILABLE);
     };
+    let actor = component.user.id.get();
     let outcome = store::guess(
         &mut db.lock(),
         rumor.guild_id,
         post,
-        component.user.id.get(),
+        actor,
         guessed.get(),
         picker,
     );
     let reply = match outcome {
-        Ok(GuessOutcome::Correct(rumor)) => reveal(ctx, &rumor).await.into(),
-        Ok(GuessOutcome::Wrong { remaining: 0 }) | Ok(GuessOutcome::Exhausted) => NO_GUESSES.into(),
+        Ok(GuessOutcome::Correct(rumor)) => reveal(ctx, &rumor, actor).await.into(),
+        Ok(GuessOutcome::Wrong { remaining: 0 }) => {
+            "🧢 Wrong guess. You're out of guesses for this rumor.".into()
+        }
+        Ok(GuessOutcome::Exhausted) => NO_GUESSES.into(),
         Ok(GuessOutcome::Wrong { remaining }) => format!(
             "🧢 Wrong guess. You have {remaining} {} left. Press **Guess who** to try again.",
             if remaining == 1 { "guess" } else { "guesses" }
         ),
-        Ok(GuessOutcome::Forbidden) => "🕵️ Only the member named in the rumor can guess.".into(),
-        Ok(GuessOutcome::Revealed) => "🕵️ You already caught the author.".into(),
+        Ok(GuessOutcome::Forbidden) => OWN_RUMOR.into(),
+        Ok(GuessOutcome::Revealed) => GUESSING_CLOSED.into(),
         Ok(GuessOutcome::Duplicate) => {
             "🕵️ That guess was already counted. Use **Guess who** for another try.".into()
         }
@@ -702,13 +783,13 @@ async fn guess(
     whisper_edit(reply)
 }
 
-async fn reveal(ctx: &Context, rumor: &Rumor) -> &'static str {
+async fn reveal(ctx: &Context, rumor: &Rumor, winner: u64) -> &'static str {
     let guild = GuildId::new(rumor.guild_id);
     let channel = ChannelId::new(rumor.post_channel_id);
     let post = MessageId::new(rumor.post_message_id);
     let log = ChannelId::new(rumor.log_channel_id);
     let link = post.link(channel, Some(guild));
-    // Update the audit before disabling the button. If either edit fails, the target can retry.
+    // Update the audit before disabling the button so the winner can retry either edit.
     if !private_log(ctx, guild, log).await {
         return "🕵️ You got it! I couldn't reach the private log. Press **Guess who** to try revealing it again.";
     }
@@ -717,10 +798,7 @@ async fn reveal(ctx: &Context, rumor: &Rumor) -> &'static str {
         .edit_message(
             &ctx.http,
             MessageId::new(rumor.log_message_id),
-            log_edit(format!(
-                "{audit}\n🕵️ <@{}> guessed the author.",
-                rumor.target_id
-            )),
+            log_edit(format!("{audit}\n🕵️ <@{winner}> guessed the author.")),
         )
         .await
     {
@@ -734,7 +812,7 @@ async fn reveal(ctx: &Context, rumor: &Rumor) -> &'static str {
             message_edit(post_text(
                 rumor.target_id,
                 &rumor.text,
-                Some(rumor.author_id),
+                Some((winner, rumor.author_id)),
             ))
             .components(vec![buttons(true)]),
         )
@@ -757,7 +835,7 @@ async fn take_down(ctx: &Context, component: &ComponentInteraction) -> EditInter
     };
     let guild = GuildId::new(rumor.guild_id);
     let actor = component.user.id.get();
-    let is_staff = if actor == rumor.target_id {
+    let is_staff = if Some(actor) == rumor.target_id {
         false
     } else if let Some(member) = component.member.as_ref() {
         super::admin_ids().contains(&actor)
@@ -774,9 +852,11 @@ async fn take_down(ctx: &Context, component: &ComponentInteraction) -> EditInter
         Ok(TakeDownOutcome::Claimed(rumor)) => rumor,
         Ok(TakeDownOutcome::Missing) => return whisper_edit(NO_RUMOR),
         Ok(TakeDownOutcome::Forbidden) => {
-            return whisper_edit(
-                "🛑 Only the member named in the rumor or staff can take it down.",
-            );
+            return whisper_edit(if rumor.target_id.is_some() {
+                "🛑 Only the member named in the rumor or staff can take it down."
+            } else {
+                "🛑 Only staff can take down an untagged rumor."
+            });
         }
         Ok(TakeDownOutcome::InProgress) => {
             return whisper_edit("⏳ This rumor is already being taken down.");
@@ -815,8 +895,8 @@ async fn take_down(ctx: &Context, component: &ComponentInteraction) -> EditInter
         );
     }
     let audit = log_message(format!(
-        "🗑️ <@{actor}> took down the rumor about <@{}>. <{link}>",
-        rumor.target_id
+        "🗑️ <@{actor}> took down the rumor {}. <{link}>",
+        log_target(rumor.target_id)
     ));
     if let Err(error) = log.send_message(&ctx.http, audit).await {
         tracing::warn!(%error, %post, "rumor: couldn't log the takedown");
@@ -832,23 +912,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_member_option_can_be_left_empty_and_the_modal_warns_about_guesses() {
+        let command = serde_json::to_value(command_builder()).unwrap();
+        assert_eq!(command["options"][0]["name"], "member");
+        assert_ne!(command["options"][0]["required"], true);
+
+        for target in [None, Some(10)] {
+            let modal = serde_json::to_value(rumor_modal(11, target)).unwrap();
+            let ids = modal["custom_id"]
+                .as_str()
+                .unwrap()
+                .strip_prefix(MODAL)
+                .unwrap();
+            assert_eq!(submission_target(ids, 11), Ok(target));
+            assert!(submission_target(ids, 12).is_err());
+            let label = modal["components"][0]["components"][0]["label"]
+                .as_str()
+                .unwrap();
+            assert!(label.starts_with("Anyone can guess") && label.chars().count() <= 45);
+        }
+        assert!(submission_target("11:0", 11).is_err());
+        assert!(submission_target("11:bogus", 11).is_err());
+    }
+
+    #[test]
     fn public_post_starts_anonymous_and_names_the_author_only_after_a_catch() {
-        let anonymous = post_text(10, "ate six pizzas", None);
+        let anonymous = post_text(Some(10), "ate six pizzas", None);
         assert!(anonymous.contains("<@10>") && anonymous.contains("100% made up"));
         assert!(anonymous.contains("✅ for truth") && anonymous.contains("🧢 for cap"));
         assert!(!anonymous.contains("<@11>"));
-        let caught = post_text(10, "ate six pizzas", Some(11));
+        let caught = post_text(Some(10), "ate six pizzas", Some((12, 11)));
         assert!(caught.starts_with(&anonymous));
-        assert!(caught.contains("<@10> caught them! <@11>"));
+        assert!(caught.contains("<@12> caught them! <@11> wrote this rumor."));
+        for public in [
+            serde_json::to_value(message(anonymous)).unwrap(),
+            serde_json::to_value(message_edit(caught)).unwrap(),
+        ] {
+            assert_eq!(public["allowed_mentions"]["parse"], serde_json::json!([]));
+        }
         let components = serde_json::to_value(buttons(true)).unwrap();
         assert_eq!(components["components"][0]["disabled"], true);
         assert_eq!(components["components"][1]["disabled"], false);
     }
 
     #[test]
+    fn untagged_posts_have_the_guess_button_and_the_log_says_no_one_was_tagged() {
+        let rumor = "ate six pizzas";
+        let post = message(post_text(None, rumor, None)).components(vec![buttons(false)]);
+        let post = serde_json::to_value(post).unwrap();
+        let content = post["content"].as_str().unwrap();
+        assert!(content.starts_with("🤫 **Rumor has it…**\n"));
+        assert!(!content.contains("<@"));
+        let guess_button = &post["components"][0]["components"][0];
+        assert_eq!(guess_button["label"], "Guess who");
+        assert_eq!(guess_button["disabled"], false);
+        assert!(log_text(11, None, rumor, None).contains("no one tagged"));
+    }
+
+    #[test]
     fn audit_details_stay_in_the_embed_and_never_ping() {
         let link = "https://discord.com/channels/42/17/23";
-        let details = log_text(11, 10, "ate six pizzas", Some(link));
+        let details = log_text(11, Some(10), "ate six pizzas", Some(link));
         for audit in [
             serde_json::to_value(log_message(details.clone())).unwrap(),
             serde_json::to_value(log_edit(details.clone())).unwrap(),

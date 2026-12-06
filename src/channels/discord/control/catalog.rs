@@ -1526,8 +1526,10 @@ pub fn sections() -> Vec<Section> {
             id: "roast",
             title: "Ship & rumors",
             icon: "💘",
-            about: "/rumor posts a made-up story about a member. The member gets three guesses to catch the author \
-                    and can take the post down. Staff can see the author in the rumor log. \
+            about: "/rumor posts a made-up story with an optional member tag that sends no ping. The tagged member gets three guesses, \
+                    other members get one, and authors sit out their own rumors. The first correct guess names the catcher and the author on the post. \
+                    Staff and the tagged member can take it down. Staff can see the author in the rumor log. \
+                    Use /rumoroptout or /noroast to block future rumor tags. \
                     /pair picks a random pair from the server for a quick joke. /ship @a @b gives a \
                     pair a percentage, a mashed-up name and a short verdict on how they really behave around each \
                     other, from their replies, shared channels and any fights the bot has detected. \
@@ -1579,7 +1581,7 @@ pub fn sections() -> Vec<Section> {
                 setting(
                     "VIZIER_ROAST_OPTOUTS",
                     "Opted out of /ship, /pair, and /rumor",
-                    "Members who stay out of all three commands. /ship also keeps their records out of its AI requests. \
+                    "Members excluded from /ship and /pair results and new /rumor tags. /ship also keeps their records out of its AI requests. \
                      Members add and remove themselves with /noroast. You can edit the list here.",
                     Kind::Users,
                     "",
@@ -1626,7 +1628,7 @@ pub fn sections() -> Vec<Section> {
                     number(0, 5_000, "members"),
                     "120",
                 ),
-                toggle("VIZIER_RUMOR", "/rumor on", "Let members post made-up rumors about each other."),
+                toggle("VIZIER_RUMOR", "/rumor on", "Let members post made-up rumors with optional member tags."),
                 setting(
                     "VIZIER_RUMOR_CHANNEL",
                     "Rumor channel",
@@ -1680,11 +1682,17 @@ pub fn sections() -> Vec<Section> {
                 command(
                     "rumor",
                     EVERYONE,
-                    "/rumor member:",
-                    "Post a made-up rumor in 200 characters or fewer. The member named gets three guesses to catch the author. \
-                     That member and staff can take the post down. Use /noroast to stay out. Unavailable in Safe Corner or while the bot is paused.",
+                    "/rumor [member:]",
+                    "Post a made-up rumor in 200 characters or fewer. The tagged member gets three guesses and other members get one. \
+                     Staff can take down any rumor. If you were tagged, you can also take yours down. Unavailable in Safe Corner or while the bot is paused.",
                 ),
-                command("noroast", EVERYONE, "/noroast", "Keeps you out of /ship, /pair, and /rumor. Run it again to come back in."),
+                command(
+                    "rumoroptout",
+                    EVERYONE,
+                    "/rumoroptout",
+                    "Privately toggle whether new rumors can tag you. Older posts keep their tags.",
+                ),
+                command("noroast", EVERYONE, "/noroast", "Blocks /ship, /pair, and new /rumor tags. Run it again to clear this opt-out."),
             ],
         },
         Section {
