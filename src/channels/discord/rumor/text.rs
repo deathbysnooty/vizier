@@ -7,7 +7,7 @@ pub(super) const MAX_LENGTH: u16 = 200;
 const EMPTY: &str = "✍️ Write a little rumor first.";
 const LINK: &str = "🔗 Leave links and invites out of the rumor.";
 const MENTION: &str =
-    "🚫 Leave mentions out of the rumor. Use the member option to tag someone without a ping.";
+    "🚫 Leave mentions out of the rumor. Use the member option to tag someone.";
 const BLOCKED: &str = "🚫 Keep it playful. Leave slurs and sexual words out of the rumor.";
 
 static LINKS: LazyLock<Regex> = LazyLock::new(|| {
