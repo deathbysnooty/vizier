@@ -521,7 +521,7 @@ async fn submit(
                 .announce
                 .send_message(
                     &ctx.http,
-                    message(format!("🤫 A new rumor has dropped! <{link}>")),
+                    message(format!("🤫 A new rumor has dropped! [Read it 👀]({link})")),
                 )
                 .await
                 .context("could not send the announcement")?
