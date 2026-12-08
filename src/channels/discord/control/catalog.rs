@@ -2393,7 +2393,7 @@ pub fn sections() -> Vec<Section> {
             about: "Members sign up, then draw a picture for someone else. The bot delivers the gifts and opens guessing before it shares the names.",
             settings: vec![
                 setting("VIZIER_SANTA", "Secret Santa", "Enable the exchange and its scheduled deliveries.", Kind::Toggle, "off"),
-                setting("VIZIER_SANTA_CHANNEL", "Secret Santa channel", "Choose this before posting sign-ups. The gallery and names go to the same channel as the sign-up message.", Kind::Channel, ""),
+                setting("VIZIER_SANTA_CHANNEL", "Secret Santa channel", "Where the sign-up post goes; the gallery and names go to the same channel as the sign-up message. Empty means #secret-santa.", Kind::Channel, "1579837723575844956"),
                 setting("VIZIER_SANTA_FIRST_DRAW", "First draw", "Use YYYY-MM-DD HH:MM in India time (IST).", Kind::Text, super::super::santa::FIRST_DRAW_DEFAULT),
                 setting("VIZIER_SANTA_SIGNUP_CLOSES", "Sign-ups close", "Use YYYY-MM-DD HH:MM in India time (IST).", Kind::Text, super::super::santa::SIGNUP_DEFAULT),
                 setting("VIZIER_SANTA_LATE_DRAW_TIME", "Evening draw time", "Use HH:MM in India time (IST).", Kind::Text, super::super::santa::LATE_DRAW_TIME_DEFAULT),

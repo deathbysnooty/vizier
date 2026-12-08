@@ -207,10 +207,13 @@ fn date_setting(value: Option<String>, default: &str, label: &str) -> Result<i64
     })
 }
 
+/// #secret-santa, made for the 2026 exchange. The panel setting overrides it.
+pub const SANTA_CHANNEL: u64 = 1579837723575844956;
+
 pub fn settings() -> Result<Settings> {
     let config = Settings {
         enabled: control::on("VIZIER_SANTA", false),
-        channel: control::id("VIZIER_SANTA_CHANNEL").filter(|id| *id != 0),
+        channel: control::id("VIZIER_SANTA_CHANNEL").filter(|id| *id != 0).or(Some(SANTA_CHANNEL)),
         first_draw: date_setting(
             control::var("VIZIER_SANTA_FIRST_DRAW"),
             FIRST_DRAW_DEFAULT,
