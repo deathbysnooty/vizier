@@ -237,8 +237,8 @@
               <button type="button" id="undo" disabled>Undo</button>
               <button type="button" id="redo" disabled>Redo</button>
               <button type="button" id="clear">Clear</button>
-              <label class="picture" hidden>Add photos <input id="picture" type="file" accept="image/*" aria-label="Add photos" multiple></label>
-              <button type="button" id="text-add" hidden>Add text</button>
+              <label class="picture">Add photos <input id="picture" type="file" accept="image/*" aria-label="Add photos" multiple></label>
+              <button type="button" id="text-add">Add text</button>
             </div>
           </fieldset>
           <p id="item-notice" class="hint" role="status" hidden></p>
@@ -246,7 +246,7 @@
             <label for="note">A note for your giftee</label>
             <textarea id="note" rows="2" maxlength="300" placeholder="To … from your Secret Santa" aria-describedby="note-hint"></textarea>
             <p id="note-hint" class="hint">Keep your name a secret until names are out.</p>
-            <div id="gif-box" class="gif-box" hidden>
+            <div id="gif-box" class="gif-box">
               <label for="gif">Add a GIF (optional)</label>
               <input type="url" id="gif" aria-describedby="gif-hint">
               <p id="gif-hint" class="hint">Paste a Tenor or Giphy link</p>

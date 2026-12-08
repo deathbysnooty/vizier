@@ -69,6 +69,7 @@
   let previous;
   let due = "";
   let editable = false;
+  let loaded = false;
   let spliced = false;
   let busy = false;
   let practice = false;
@@ -98,11 +99,13 @@
     byId("undo").disabled = index <= 0;
     byId("redo").disabled = index >= history.length - 1;
 
-    photoPickerLabel.hidden = !editable;
-    textAdd.hidden = !editable;
+    // Before the page has loaded these stay visible (the fieldset disables them),
+    // so nothing pops into view afterwards: link scanners read that as a fake gate.
+    photoPickerLabel.hidden = loaded && !editable;
+    textAdd.hidden = loaded && !editable;
     textEdit.hidden = selectedItem?.type !== "text";
     textEdit.disabled = editingText;
-    byId("gif-box").hidden = !editable && !gif.value;
+    byId("gif-box").hidden = loaded && !editable && !gif.value;
     if (!editable) itemNotice.hidden = true;
     floatingOverlay.hidden = floatingTools.hidden = !showItems;
     floatingOverlay.setAttribute("aria-disabled", String(locked));
@@ -970,6 +973,7 @@
         message("");
       }
       if (!editable) message(data.closed || "Drawings are closed.");
+      loaded = true;
       remember(false);
       byId("studio").hidden = false;
     } catch (err) {
