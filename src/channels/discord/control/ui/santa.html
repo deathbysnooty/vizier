@@ -66,10 +66,11 @@
     }
     canvas[aria-disabled="true"] { cursor: default; }
     #drawing[aria-disabled="true"] { touch-action: pan-y; }
-    #photo-overlay { position: absolute; inset: 0; background: transparent; touch-action: none; }
-    #photo-overlay[aria-disabled="false"] { cursor: move; }
+    #floating-overlay { position: absolute; inset: 0; background: transparent; touch-action: none; }
+    #floating-overlay[aria-disabled="false"] { cursor: move; }
+    #floating-overlay[aria-disabled="true"] { touch-action: pan-y; }
     fieldset { border: 0; padding: 0; margin: 0; min-inline-size: 0; }
-    button, select, textarea, .picture {
+    button, select, textarea, input[type="url"], .picture {
       font: inherit;
       color: inherit;
       background: #fffdf8;
@@ -125,18 +126,29 @@
     .picture { position: relative; display: grid; place-items: center; }
     .picture:focus-within { outline: 2px solid var(--red); outline-offset: 3px; }
     #picture { opacity: 0; position: absolute; inset: 0; width: 100%; cursor: pointer; }
-    .photo-tools { margin-bottom: 14px; }
-    .photo-tools .tools { margin-bottom: 3px; }
+    .floating-tools { margin-bottom: 14px; }
+    .text-editor {
+      margin-bottom: 14px;
+      padding: 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+    .text-editor .hint { margin-bottom: 10px; }
+    .text-style { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+    .text-style label { display: inline-flex; align-items: center; gap: 4px; }
+    .text-style input { accent-color: var(--evergreen); }
     .note-box {
       margin-top: 14px;
       padding-top: 14px;
       border-top: 1px solid var(--border);
     }
     textarea { display: block; width: 100%; padding: 8px; resize: vertical; margin: 5px 0; }
+    .gif-box { margin-top: 14px; }
+    #gif { display: block; width: 100%; padding: 8px; margin: 5px 0; }
     .hint { color: var(--muted); font-size: .85rem; }
     .gallery { display: flex; align-items: center; gap: 7px; margin: 12px 0; }
     .gallery input { width: 19px; height: 19px; margin: 0; accent-color: var(--evergreen); }
-    #save, #place-photos { color: #fff; background: var(--evergreen); border-color: var(--evergreen); font-weight: 700; }
+    #save, #place-items { color: #fff; background: var(--evergreen); border-color: var(--evergreen); font-weight: 700; }
     #save { width: 100%; }
     #status { margin: 10px 0 0; font-size: .9rem; color: var(--muted); }
     #status[data-kind="good"] { color: var(--evergreen); }
@@ -165,45 +177,79 @@
       <div class="board">
         <div class="drawing-surface">
           <canvas id="drawing" width="1000" height="1000" aria-label="Your drawing canvas" aria-disabled="true"></canvas>
-          <canvas id="photo-overlay" width="1000" height="1000" aria-label="Position your photos" hidden></canvas>
+          <canvas id="floating-overlay" width="1000" height="1000" aria-label="Position photos and text" hidden></canvas>
         </div>
       </div>
       <aside>
         <fieldset id="controls" aria-label="Drawing and gift controls" disabled>
-          <div id="photo-tools" class="photo-tools" role="group" aria-label="Photo controls" hidden>
+          <div id="floating-tools" class="floating-tools" role="group" aria-label="Floating item controls" hidden>
             <div class="tools">
-              <button type="button" id="photo-forward">Bring forward</button>
-              <button type="button" id="photo-back">Send back</button>
-              <button type="button" id="photo-delete">Delete</button>
-              <button type="button" id="photo-behind" aria-pressed="false">Behind my drawing</button>
-              <button type="button" id="place-photos">✓ Place photos</button>
+              <button type="button" id="text-edit" hidden>Edit</button>
+              <button type="button" id="floating-forward">Bring forward</button>
+              <button type="button" id="floating-back">Send back</button>
+              <button type="button" id="floating-delete">Delete</button>
+              <button type="button" id="floating-behind" aria-pressed="false">Behind my drawing</button>
+              <button type="button" id="place-items">✓ Place</button>
             </div>
-            <p class="hint">Tap ✓ Place photos to add them to your drawing</p>
           </div>
-          <div class="tools">
-            <button type="button" id="brush" aria-pressed="true">Brush</button>
-            <button type="button" id="erase" aria-pressed="false">Eraser</button>
-            <select id="size" aria-label="Brush size">
-              <option value="5">Fine</option>
-              <option value="13" selected>Medium</option>
-              <option value="27">Bold</option>
-              <option value="50">Wide</option>
-            </select>
-          </div>
-          <div id="palette" class="swatches" role="group" aria-label="Brush colours"></div>
-          <label class="custom"><input type="color" id="color" value="#202b25"> Custom colour</label>
-          <div class="tools">
-            <button type="button" id="fill">Fill background</button>
-            <button type="button" id="undo" disabled>Undo</button>
-            <button type="button" id="redo" disabled>Redo</button>
-            <button type="button" id="clear">Clear</button>
-            <label class="picture" hidden>Add photos <input id="picture" type="file" accept="image/*" aria-label="Add photos" multiple></label>
-          </div>
-          <p id="photo-notice" class="hint" role="status" hidden></p>
+          <form id="text-editor" class="text-editor" aria-label="Canvas text" hidden>
+            <label for="text-words">Words for your drawing</label>
+            <textarea id="text-words" rows="3" required aria-describedby="text-hint"></textarea>
+            <p id="text-hint" class="hint">Up to 120 characters across 4 lines.</p>
+            <div class="text-style">
+              <label>Font
+                <select id="text-font">
+                  <option value="sans">Sans serif</option>
+                  <option value="serif">Serif</option>
+                  <option value="handwriting">Handwriting</option>
+                  <option value="monospace">Monospace</option>
+                </select>
+              </label>
+              <label><input type="checkbox" id="text-bold"> Bold</label>
+              <label><input type="checkbox" id="text-outline"> Outline</label>
+            </div>
+            <div id="text-colours"></div>
+            <div class="tools">
+              <button type="submit" id="text-apply">Add to canvas</button>
+              <button type="button" id="text-cancel">Cancel</button>
+            </div>
+          </form>
+          <fieldset id="drawing-tools">
+            <div class="tools">
+              <button type="button" id="brush" aria-pressed="true">Brush</button>
+              <button type="button" id="erase" aria-pressed="false">Eraser</button>
+              <select id="size" aria-label="Brush size">
+                <option value="5">Fine</option>
+                <option value="13" selected>Medium</option>
+                <option value="27">Bold</option>
+                <option value="50">Wide</option>
+              </select>
+            </div>
+            <div id="brush-colours">
+              <div id="colour-controls">
+                <div id="palette" class="swatches" role="group" aria-label="Brush colours"></div>
+                <label class="custom"><input type="color" id="color" value="#202b25"> Custom colour</label>
+              </div>
+            </div>
+            <div class="tools">
+              <button type="button" id="fill">Fill background</button>
+              <button type="button" id="undo" disabled>Undo</button>
+              <button type="button" id="redo" disabled>Redo</button>
+              <button type="button" id="clear">Clear</button>
+              <label class="picture" hidden>Add photos <input id="picture" type="file" accept="image/*" aria-label="Add photos" multiple></label>
+              <button type="button" id="text-add" hidden>Add text</button>
+            </div>
+          </fieldset>
+          <p id="item-notice" class="hint" role="status" hidden></p>
           <div class="note-box">
             <label for="note">A note for your giftee</label>
             <textarea id="note" rows="2" maxlength="300" placeholder="To … from your Secret Santa" aria-describedby="note-hint"></textarea>
             <p id="note-hint" class="hint">Keep your name a secret until names are out.</p>
+            <div id="gif-box" class="gif-box" hidden>
+              <label for="gif">Add a GIF (optional)</label>
+              <input type="url" id="gif" aria-describedby="gif-hint">
+              <p id="gif-hint" class="hint">Paste a Tenor or Giphy link</p>
+            </div>
             <label class="gallery"><input type="checkbox" id="gallery" checked> OK to show in the server gallery</label>
             <button type="button" id="save">Save gift</button>
           </div>

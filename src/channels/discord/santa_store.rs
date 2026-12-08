@@ -31,10 +31,12 @@ const SCHEMA: &str = "
     CREATE INDEX IF NOT EXISTS pairs_santa ON pairs(santa);
     CREATE TABLE IF NOT EXISTS gifts (
         pair_id INTEGER PRIMARY KEY REFERENCES pairs(id) ON DELETE CASCADE,
-        png_path TEXT NOT NULL, note TEXT NOT NULL, show_ok INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+        png_path TEXT NOT NULL, note TEXT NOT NULL, show_ok INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+        gif TEXT);
     CREATE TABLE IF NOT EXISTS pending_gifts (
         pair_id INTEGER PRIMARY KEY REFERENCES pairs(id) ON DELETE CASCADE,
-        note TEXT NOT NULL, show_ok INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+        note TEXT NOT NULL, show_ok INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+        gif TEXT);
     CREATE TABLE IF NOT EXISTS guesses (
         giftee INTEGER PRIMARY KEY REFERENCES entrants(user),
         guessed INTEGER NOT NULL, at INTEGER NOT NULL);
@@ -100,6 +102,14 @@ pub struct Gift {
     pub note: String,
     pub show_ok: bool,
     pub updated_at: i64,
+    pub gif: Option<String>,
+}
+
+pub struct GiftDraft<'a> {
+    pub png: &'a [u8],
+    pub note: &'a str,
+    pub show_ok: bool,
+    pub gif: Option<&'a str>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +117,35 @@ pub enum SaveGift {
     Saved,
     Missing,
     Closed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GiftDelivery {
+    SendingGift,
+    GifPending,
+    SendingGif,
+    Done,
+}
+
+impl GiftDelivery {
+    fn value(self) -> &'static str {
+        match self {
+            Self::SendingGift => "sending-gift",
+            Self::GifPending => "gif-pending",
+            Self::SendingGif => "sending-gif",
+            Self::Done => "done",
+        }
+    }
+
+    fn from_value(value: &str) -> Self {
+        match value {
+            "sending-gift" => Self::SendingGift,
+            "gif-pending" => Self::GifPending,
+            "sending-gif" => Self::SendingGif,
+            // Gifts without a GIF and existing claims use timestamps.
+            _ => Self::Done,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -207,19 +246,29 @@ impl Store {
         let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)
             .map_err(store_error)?;
         tx.execute_batch(SCHEMA).map_err(store_error)?;
-        let has_batch = tx
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM pragma_table_info('pairs') WHERE name = 'batch')",
-                [],
-                |row| row.get::<_, bool>(0),
-            )
-            .map_err(store_error)?;
-        if !has_batch {
-            tx.execute(
+        for (table, column, migration) in [
+            (
+                "pairs",
+                "batch",
                 "ALTER TABLE pairs ADD COLUMN batch TEXT NOT NULL DEFAULT 'first'",
-                [],
-            )
-            .map_err(store_error)?;
+            ),
+            ("gifts", "gif", "ALTER TABLE gifts ADD COLUMN gif TEXT"),
+            (
+                "pending_gifts",
+                "gif",
+                "ALTER TABLE pending_gifts ADD COLUMN gif TEXT",
+            ),
+        ] {
+            let has_column = tx
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+                    [table, column],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(store_error)?;
+            if !has_column {
+                tx.execute(migration, []).map_err(store_error)?;
+            }
         }
         tx.commit().map_err(store_error)?;
         Ok(Self {
@@ -639,7 +688,7 @@ impl Store {
         self.finish_pending_gifts()?;
         self.conn
             .query_row(
-                "SELECT pair_id, note, show_ok, updated_at FROM gifts WHERE pair_id = ?1",
+                "SELECT pair_id, note, show_ok, updated_at, gif FROM gifts WHERE pair_id = ?1",
                 [pair_id],
                 |row| {
                     Ok(Gift {
@@ -647,6 +696,7 @@ impl Store {
                         note: row.get(1)?,
                         show_ok: row.get(2)?,
                         updated_at: row.get(3)?,
+                        gif: row.get(4)?,
                     })
                 },
             )
@@ -664,9 +714,7 @@ impl Store {
     pub fn save_gift(
         &self,
         token: &str,
-        png: &[u8],
-        note: &str,
-        show_ok: bool,
+        draft: GiftDraft<'_>,
         now: i64,
         reveal_at: i64,
     ) -> Result<SaveGift> {
@@ -687,12 +735,14 @@ impl Store {
         let stage = self.images.join(format!("{id}.pending"));
         std::fs::create_dir_all(&self.images).map_err(store_error)?;
         let mut file = tempfile::NamedTempFile::new_in(&self.images).map_err(store_error)?;
-        file.write_all(png).map_err(store_error)?;
+        file.write_all(draft.png).map_err(store_error)?;
         file.as_file().sync_all().map_err(store_error)?;
         tx.execute(
-            "INSERT INTO pending_gifts (pair_id, note, show_ok, updated_at) VALUES (?1, ?2, ?3, ?4)",
-            params![id, note, show_ok, now],
-        ).map_err(store_error)?;
+            "INSERT INTO pending_gifts (pair_id, note, show_ok, updated_at, gif)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, draft.note, draft.show_ok, now, draft.gif],
+        )
+        .map_err(store_error)?;
         file.persist(&stage).map_err(store_error)?;
         tx.commit().map_err(store_error)?;
         self.finish_pending_gifts()?;
@@ -730,10 +780,12 @@ impl Store {
                 Err(err) => return Err(store_error(err)),
             }
             tx.execute(
-                "INSERT INTO gifts (pair_id, png_path, note, show_ok, updated_at)
-                 SELECT pair_id, ?2, note, show_ok, updated_at FROM pending_gifts WHERE pair_id = ?1
+                "INSERT INTO gifts (pair_id, png_path, note, show_ok, updated_at, gif)
+                 SELECT pair_id, ?2, note, show_ok, updated_at, gif
+                 FROM pending_gifts WHERE pair_id = ?1
                  ON CONFLICT(pair_id) DO UPDATE SET
-                    note = excluded.note, show_ok = excluded.show_ok, updated_at = excluded.updated_at",
+                    note = excluded.note, show_ok = excluded.show_ok, updated_at = excluded.updated_at,
+                    gif = excluded.gif",
                 params![id, filename],
             ).map_err(store_error)?;
             tx.execute("DELETE FROM pending_gifts WHERE pair_id = ?1", [id])
@@ -831,6 +883,36 @@ impl Store {
         Self::has_claim(&self.conn, key)
     }
 
+    pub fn gift_delivery(&self, key: &str) -> Result<Option<GiftDelivery>> {
+        self.conn
+            .query_row("SELECT value FROM state WHERE key = ?1", [key], |row| {
+                let value: String = row.get(0)?;
+                Ok(GiftDelivery::from_value(&value))
+            })
+            .optional()
+            .map_err(store_error)
+    }
+
+    pub fn claim_gift_delivery(&self, key: &str) -> Result<bool> {
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO state (key, value) VALUES (?1, ?2)",
+                params![key, GiftDelivery::SendingGift.value()],
+            )
+            .map(|changed| changed > 0)
+            .map_err(store_error)
+    }
+
+    pub fn set_gift_delivery(&self, key: &str, status: GiftDelivery) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE state SET value = ?2 WHERE key = ?1",
+                params![key, status.value()],
+            )
+            .map(|_| ())
+            .map_err(store_error)
+    }
+
     pub fn step_time(&self, key: &str) -> Result<Option<i64>> {
         self.conn
             .query_row(
@@ -916,21 +998,38 @@ mod tests {
         assert!(!store.leave(2).unwrap());
         assert_eq!(store.pair_for_giftee(2).unwrap(), Some(pair.clone()));
 
-        assert_eq!(
-            store
-                .save_gift(&pair.token, b"first picture", "Hello", true, 300, 500)
-                .unwrap(),
-            SaveGift::Saved
-        );
+        let gif = "https://media.tenor.com/christmas.gif";
         assert_eq!(
             store
                 .save_gift(
                     &pair.token,
-                    b"second picture",
-                    "Happy holidays",
-                    false,
+                    GiftDraft {
+                        png: b"first picture",
+                        note: "Hello",
+                        show_ok: true,
+                        gif: Some(gif),
+                    },
+                    300,
+                    500,
+                )
+                .unwrap(),
+            SaveGift::Saved
+        );
+        let first_gift = store.gift(pair.id).unwrap().unwrap();
+        assert_eq!(first_gift.gif.as_deref(), Some(gif));
+        assert_eq!(store.read_gift(&first_gift).unwrap(), b"first picture");
+        assert_eq!(
+            store
+                .save_gift(
+                    &pair.token,
+                    GiftDraft {
+                        png: b"second picture",
+                        note: "Happy holidays",
+                        show_ok: false,
+                        gif: None,
+                    },
                     400,
-                    500
+                    500,
                 )
                 .unwrap(),
             SaveGift::Saved
@@ -940,6 +1039,7 @@ mod tests {
             (gift.note.as_str(), gift.show_ok, gift.updated_at),
             ("Happy holidays", false, 400)
         );
+        assert_eq!(gift.gif, None);
         assert_eq!(store.read_gift(&gift).unwrap(), b"second picture");
         let expected_path = dir
             .path()
@@ -951,14 +1051,34 @@ mod tests {
         assert!(!store.guess(2, 1, 450).unwrap());
         assert_eq!(
             store
-                .save_gift(&pair.token, b"too late", "", true, 500, 500)
+                .save_gift(
+                    &pair.token,
+                    GiftDraft {
+                        png: b"too late",
+                        note: "",
+                        show_ok: true,
+                        gif: None,
+                    },
+                    500,
+                    500,
+                )
                 .unwrap(),
             SaveGift::Closed
         );
         assert!(store.claim(REVEAL_STARTED, 500).unwrap());
         assert_eq!(
             store
-                .save_gift(&pair.token, b"manual reveal", "", true, 510, 600)
+                .save_gift(
+                    &pair.token,
+                    GiftDraft {
+                        png: b"manual reveal",
+                        note: "",
+                        show_ok: true,
+                        gif: None,
+                    },
+                    510,
+                    600,
+                )
                 .unwrap(),
             SaveGift::Closed
         );
@@ -1003,7 +1123,17 @@ mod tests {
         );
         assert_eq!(
             store
-                .save_gift(&pair.token, b"old Santa's picture", "", true, 310, 400)
+                .save_gift(
+                    &pair.token,
+                    GiftDraft {
+                        png: b"old Santa's picture",
+                        note: "",
+                        show_ok: true,
+                        gif: None,
+                    },
+                    310,
+                    400,
+                )
                 .unwrap(),
             SaveGift::Missing
         );
@@ -1096,7 +1226,17 @@ mod tests {
         let (saved, chosen, other) = (&first[0], &first[1], &first[2]);
         assert_eq!(
             store
-                .save_gift(&saved.token, b"picture", "Enjoy!", true, 210, 500)
+                .save_gift(
+                    &saved.token,
+                    GiftDraft {
+                        png: b"picture",
+                        note: "Enjoy!",
+                        show_ok: true,
+                        gif: None,
+                    },
+                    210,
+                    500,
+                )
                 .unwrap(),
             SaveGift::Saved
         );
@@ -1186,9 +1326,83 @@ mod tests {
     }
 
     #[test]
+    fn adding_gifs_preserves_old_gifts_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join(".runtime");
+        let images = runtime.join("santa");
+        std::fs::create_dir_all(&images).unwrap();
+        {
+            let conn = Connection::open(runtime.join("santa.db")).unwrap();
+            let old_schema = SCHEMA.replace(",\n        gif TEXT", "");
+            assert!(!old_schema.contains("gif TEXT"));
+            conn.execute_batch(&old_schema).unwrap();
+            conn.execute_batch(
+                "INSERT INTO entrants VALUES (1, 'Asha', 'Birds', 100, 0),
+                                             (2, 'Ira', 'Frogs', 101, 0);
+                 INSERT INTO tokens VALUES ('first-token'), ('second-token');
+                 INSERT INTO pairs (id, santa, santa_name, giftee, token, made_at)
+                 VALUES (1, 1, 'Asha', 2, 'first-token', 200), (2, 2, 'Ira', 1, 'second-token', 200);
+                 INSERT INTO gifts (pair_id, png_path, note, show_ok, updated_at)
+                 VALUES (1, '1.png', 'Happy Christmas!', 1, 300);
+                 INSERT INTO pending_gifts (pair_id, note, show_ok, updated_at)
+                 VALUES (2, 'Happy holidays!', 0, 350);",
+            )
+            .unwrap();
+            std::fs::write(images.join("1.png"), b"saved picture").unwrap();
+            std::fs::write(images.join("2.pending"), b"pending picture").unwrap();
+        }
+        for _ in 0..2 {
+            let store = Store::open_at(&runtime).unwrap();
+            let gift = store.gift(1).unwrap().unwrap();
+            assert_eq!(
+                (gift.note.as_str(), gift.show_ok, gift.updated_at, &gift.gif),
+                ("Happy Christmas!", true, 300, &None),
+            );
+            assert_eq!(store.read_gift(&gift).unwrap(), b"saved picture");
+            let gift = store.gift(2).unwrap().unwrap();
+            assert_eq!(
+                (gift.note.as_str(), gift.show_ok, gift.updated_at, &gift.gif),
+                ("Happy holidays!", false, 350, &None),
+            );
+            assert_eq!(store.read_gift(&gift).unwrap(), b"pending picture");
+        }
+    }
+
+    #[test]
+    fn restart_keeps_gift_and_gif_delivery_checkpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path();
+        {
+            let store = Store::open_at(runtime).unwrap();
+            assert!(store.claim("reveal:1", 300).unwrap());
+            assert!(store.claim_gift_delivery("reveal:2").unwrap());
+            assert!(store.claim_gift_delivery("gallery:2").unwrap());
+            store
+                .set_gift_delivery("reveal:2", GiftDelivery::GifPending)
+                .unwrap();
+            store
+                .set_gift_delivery("gallery:2", GiftDelivery::SendingGif)
+                .unwrap();
+            assert!(store.claim_gift_delivery("reveal:3").unwrap());
+        }
+        let store = Store::open_at(runtime).unwrap();
+        for (key, expected) in [
+            ("reveal:1", GiftDelivery::Done),
+            ("reveal:2", GiftDelivery::GifPending),
+            ("gallery:2", GiftDelivery::SendingGif),
+            ("reveal:3", GiftDelivery::SendingGift),
+        ] {
+            assert_eq!(store.gift_delivery(key).unwrap(), Some(expected));
+            assert!(!store.claim_gift_delivery(key).unwrap());
+        }
+        assert_eq!(store.gift_delivery("gallery:3").unwrap(), None);
+    }
+
+    #[test]
     fn restart_keeps_claims_and_finishes_interrupted_gift_writes() {
         let dir = tempfile::tempdir().unwrap();
         let runtime = dir.path().join(".runtime");
+        let gif = "https://i.giphy.com/christmas.gif";
         let first;
         let second;
         {
@@ -1205,10 +1419,14 @@ mod tests {
             std::fs::create_dir_all(&store.images).unwrap();
             for (id, suffix) in [(first, "pending"), (second, "png")] {
                 std::fs::write(store.images.join(format!("{id}.{suffix}")), [id as u8]).unwrap();
-                store.conn.execute(
-                    "INSERT INTO pending_gifts (pair_id, note, show_ok, updated_at) VALUES (?1, 'Hi!', 1, 350)",
-                    [id],
-                ).unwrap();
+                store
+                    .conn
+                    .execute(
+                        "INSERT INTO pending_gifts (pair_id, note, show_ok, updated_at, gif)
+                         VALUES (?1, 'Hi!', 1, 350, ?2)",
+                        params![id, gif],
+                    )
+                    .unwrap();
             }
         }
 
@@ -1223,6 +1441,7 @@ mod tests {
         for id in [first, second] {
             let gift = store.gift(id).unwrap().unwrap();
             assert_eq!((gift.note.as_str(), gift.show_ok), ("Hi!", true));
+            assert_eq!(gift.gif.as_deref(), Some(gif));
             assert_eq!(store.read_gift(&gift).unwrap(), [id as u8]);
         }
         assert!(!store.images.join(format!("{first}.pending")).exists());

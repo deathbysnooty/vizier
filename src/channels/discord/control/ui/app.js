@@ -2994,12 +2994,14 @@
           const drawing = pair.gift_saved ? h('a', { href: src, target: '_blank', rel: 'noopener noreferrer' },
             h('img', { src, loading: 'lazy', width: 58, height: 58, alt: 'Saved drawing for ' + pair.giftee.name,
               style: 'display:block;object-fit:contain;background:white;border-radius:6px' })) : '—';
+          const gift = pair.gif ? h('div', { style: 'display:flex;align-items:center;gap:8px' }, drawing,
+            h('a', { href: pair.gif, target: '_blank', rel: 'noopener noreferrer' }, 'GIF')) : drawing;
           return h('tr', null,
             h('td', null, santaMember(pair.santa)), h('td', null, santaMember(pair.giftee)),
             h('td', null, batch),
             h('td', null, h('span', { class: 'badge' + (pair.dm_sent ? ' ok' : '') }, pair.dm_sent ? 'Sent' : 'Not sent')),
             h('td', null, h('span', { class: 'badge' + (pair.gift_saved ? ' ok' : '') }, pair.gift_saved ? 'Saved' : 'Waiting')),
-            h('td', null, santaDate(pair.updated_at)), h('td', null, drawing),
+            h('td', null, santaDate(pair.updated_at)), h('td', null, gift),
             h('td', null, actions.reassign && !pair.gift_saved ? reassignButton(pair) : null));
         });
         holder.appendChild(card('santa-pairs', 'Pairings', plural(pairs.length, 'pair'),

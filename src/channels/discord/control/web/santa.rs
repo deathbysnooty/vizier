@@ -22,11 +22,12 @@ use chrono::Utc;
 use image::codecs::png::{PngDecoder, PngEncoder};
 use image::error::LimitErrorKind;
 use image::{DynamicImage, ExtendedColorType, ImageEncoder, ImageError, Limits, Rgb, RgbImage};
+use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::super::super::santa::{self, Settings};
-use super::super::super::santa_store::{self as store, SaveGift};
+use super::super::super::santa_store::{self as store, GiftDraft, SaveGift};
 use super::super::ui;
 use super::msglog::member_json;
 use super::{ApiError, ApiResult, Caller, Panel, ok};
@@ -39,6 +40,8 @@ const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const REVEALED: &str = "The reveal has started. Drawings are closed.";
 const PAUSED: &str = "Secret Santa drawings are paused right now.";
 const CHANGED: &str = "Your giftee has changed. Reload this page to see your new assignment.";
+const INVALID_GIF: &str = "Only Tenor or Giphy links work here.";
+const MAX_GIF_CHARS: usize = 300;
 
 /// Mounted on the outer panel router, without panel cookies or sign-in.
 pub fn routes() -> Router<Panel> {
@@ -248,6 +251,7 @@ async fn state(State(panel): State<Panel>, Path(token): Path<String>) -> Respons
                 "gift": canvas.gift.map(|gift| json!({
                     "note": gift.note,
                     "show_ok": gift.show_ok,
+                    "gif": gift.gif,
                     "updated_at": gift.updated_at,
                 })),
             }))
@@ -291,6 +295,7 @@ struct Upload {
     png: Vec<u8>,
     note: String,
     show_ok: bool,
+    gif: Option<String>,
     spliced: bool,
 }
 
@@ -312,11 +317,47 @@ fn bad_upload() -> Box<Response> {
     ))
 }
 
+fn clean_gif(input: &str) -> Result<Option<String>, &'static str> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Ok(None);
+    }
+    if input.chars().count() > MAX_GIF_CHARS || input.bytes().any(|c| c.is_ascii_control()) {
+        return Err(INVALID_GIF);
+    }
+
+    // Inspect the original authority because the URL parser removes empty
+    // userinfo and the default HTTPS port when serializing the URL.
+    let (_, tail) = input
+        .split_once("://")
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
+        .ok_or(INVALID_GIF)?;
+    let authority = tail.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains(['@', ':']) {
+        return Err(INVALID_GIF);
+    }
+
+    let url = Url::parse(input).map_err(|_| INVALID_GIF)?;
+    let host = url.host_str().ok_or(INVALID_GIF)?;
+    let allowed_host = host.split('.').all(|label| !label.is_empty())
+        && ["tenor.com", "giphy.com"].into_iter().any(|domain| {
+            host == domain
+                || host
+                    .strip_suffix(domain)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        });
+    // Keep the normalized URL within the limit when the drawing is edited again.
+    if !allowed_host || url.as_str().chars().count() > MAX_GIF_CHARS {
+        return Err(INVALID_GIF);
+    }
+    Ok(Some(url.into()))
+}
+
 async fn upload(req: Request) -> Result<Upload, Box<Response>> {
     let mut form = Multipart::from_request(req, &())
         .await
         .map_err(|_| bad_upload())?;
-    let (mut png, mut note, mut show_ok, mut spliced) = (None, None, None, None);
+    let (mut png, mut note, mut show_ok, mut gif, mut spliced) = (None, None, None, None, None);
     while let Some(field) = form.next_field().await.map_err(upload_error)? {
         match field.name() {
             Some("png") if png.is_none() => {
@@ -331,6 +372,12 @@ async fn upload(req: Request) -> Result<Upload, Box<Response>> {
                     )));
                 }
                 note = Some(text);
+            }
+            Some("gif") if gif.is_none() => {
+                let text = field.text().await.map_err(upload_error)?;
+                gif = Some(clean_gif(&text).map_err(|message| {
+                    Box::new(private((StatusCode::BAD_REQUEST, message).into_response()))
+                })?);
             }
             Some("show_ok") if show_ok.is_none() => {
                 show_ok = match field.text().await.map_err(upload_error)?.as_str() {
@@ -353,6 +400,7 @@ async fn upload(req: Request) -> Result<Upload, Box<Response>> {
         png: png.ok_or_else(bad_upload)?,
         note: note.unwrap_or_default(),
         show_ok: show_ok.unwrap_or(true),
+        gif: gif.flatten(),
         spliced: spliced.unwrap_or(false),
     })
 }
@@ -440,14 +488,19 @@ async fn save(Path(token): Path<String>, req: Request) -> Response {
     let Some(db) = store::db().filter(|_| valid_token(&token)) else {
         return unknown();
     };
-    match canvas_state(&db.lock(), &token) {
-        Ok(Some(canvas)) => {
-            if let Some(words) = canvas.closed {
-                return editing_closed(words);
-            }
+    {
+        let db = db.lock();
+        match db.pair_for_token(&token) {
+            Ok(Some(_)) => (),
+            Ok(None) => return unknown(),
+            Err(err) => return public_error(err),
         }
-        Ok(None) => return unknown(),
-        Err(err) => return public_error(err),
+        match santa::settings().and_then(|settings| closed(&db, &settings, Utc::now().timestamp()))
+        {
+            Ok(None) => (),
+            Ok(Some(words)) => return editing_closed(words),
+            Err(err) => return public_error(err),
+        }
     }
     let input = match upload(req).await {
         Ok(input) => input,
@@ -479,9 +532,12 @@ async fn save(Path(token): Path<String>, req: Request) -> Response {
         }
         db.save_gift(
             &token,
-            &png,
-            &input.note,
-            input.show_ok,
+            GiftDraft {
+                png: &png,
+                note: &input.note,
+                show_ok: input.show_ok,
+                gif: input.gif.as_deref(),
+            },
             updated_at,
             settings.reveal,
         )
@@ -609,6 +665,7 @@ async fn overview(State(panel): State<Panel>) -> ApiResult {
                 "splice_eligible": pair.splice_eligible,
                 "dm_sent": pair.dm_sent,
                 "gift_saved": gift.is_some(),
+                "gif": gift.as_ref().and_then(|gift| gift.gif.as_deref()),
                 "updated_at": gift.map(|gift| gift.updated_at),
             }))
         })
@@ -865,7 +922,59 @@ mod tests {
         assert_eq!(clean_png(&png(1, 1001)), Err(InvalidPng::Dimensions));
     }
 
-    fn save_request(path: &str, png: &[u8], spliced: bool) -> Request<Body> {
+    #[test]
+    fn validates_and_normalizes_gif_urls() {
+        assert_eq!(clean_gif(" \t\n "), Ok(None));
+        for (input, normalized) in [
+            ("  HTTPS://TENOR.COM/view/hi  ", "https://tenor.com/view/hi"),
+            (
+                "https://media.tenor.com/hello.gif",
+                "https://media.tenor.com/hello.gif",
+            ),
+            ("https://giphy.com", "https://giphy.com/"),
+            (
+                "https://media1.giphy.com/a.gif",
+                "https://media1.giphy.com/a.gif",
+            ),
+            ("https://i.giphy.com/a.gif", "https://i.giphy.com/a.gif"),
+            (
+                "https://img.media.tenor.com/a.gif",
+                "https://img.media.tenor.com/a.gif",
+            ),
+        ] {
+            assert_eq!(clean_gif(input), Ok(Some(normalized.into())), "{input}");
+        }
+        for url in [
+            "http://tenor.com/view/hi",
+            "https://example.com/hi",
+            "https://giphy.com.evil.io/a.gif",
+            "https://evilgiphy.com/a.gif",
+            "https://.giphy.com/a.gif",
+            "https://media..giphy.com/a.gif",
+            "https://someone:secret@tenor.com/hi",
+            "https://someone@tenor.com/hi",
+            "https://@tenor.com/hi",
+            "https://tenor.com:8080/hi",
+            "https://tenor.com:443/hi",
+            "https://tenor.com:/hi",
+            "https://\n/tenor.com:443/hi",
+            "javascript:alert(1)",
+            "https:///tenor.com/hi",
+            "tenor.com/hi",
+        ] {
+            assert_eq!(clean_gif(url), Err(INVALID_GIF), "{url}");
+        }
+        let base = "https://tenor.com/";
+        let max = format!("{base}{}", "x".repeat(MAX_GIF_CHARS - base.len()));
+        assert_eq!(clean_gif(&max), Ok(Some(max.clone())));
+        assert_eq!(clean_gif(&format!("{max}x")), Err(INVALID_GIF));
+        assert_eq!(
+            clean_gif(&format!("{base}{}", "雪".repeat(40))),
+            Err(INVALID_GIF)
+        );
+    }
+
+    fn save_request(path: &str, png: &[u8], spliced: bool, gif: Option<&str>) -> Request<Body> {
         let mut body = b"--test-boundary\r\nContent-Disposition: form-data; name=\"png\"; filename=\"gift.png\"\r\nContent-Type: image/png\r\n\r\n".to_vec();
         body.extend_from_slice(png);
         body.extend_from_slice(
@@ -876,6 +985,13 @@ mod tests {
             body.extend_from_slice(
                 b"--test-boundary\r\nContent-Disposition: form-data; name=\"spliced\"\r\n\r\ntrue\r\n",
             );
+        }
+        if let Some(gif) = gif {
+            body.extend_from_slice(
+                b"--test-boundary\r\nContent-Disposition: form-data; name=\"gif\"\r\n\r\n",
+            );
+            body.extend_from_slice(gif.as_bytes());
+            body.extend_from_slice(b"\r\n");
         }
         body.extend_from_slice(b"--test-boundary--\r\n");
         Request::post(format!("{path}/gift"))
@@ -942,7 +1058,7 @@ mod tests {
         }
         assert_eq!(
             app.clone()
-                .oneshot(save_request(&wrong, b"not an image", false))
+                .oneshot(save_request(&wrong, b"not an image", false, None))
                 .await
                 .unwrap()
                 .status(),
@@ -968,7 +1084,12 @@ mod tests {
         assert!(data["gift"].is_null());
         assert_eq!(
             app.clone()
-                .oneshot(save_request("/santa/practice", b"not an image", false))
+                .oneshot(save_request(
+                    "/santa/practice",
+                    b"not an image",
+                    false,
+                    None
+                ))
                 .await
                 .unwrap()
                 .status(),
@@ -978,9 +1099,37 @@ mod tests {
 
         let art = png(400, 400);
         assert!(art.len() > 256 * 1024);
+        let rejected = app
+            .clone()
+            .oneshot(save_request(
+                &path,
+                &art,
+                false,
+                Some("https://evilgiphy.com/a.gif"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            rejected.headers()[header::CONTENT_TYPE],
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(
+            to_bytes(rejected.into_body(), 256).await.unwrap(),
+            INVALID_GIF
+        );
+        assert!(db.lock().gift(pair.id).unwrap().is_none());
+        assert!(!workspace.path().join(".runtime/santa").exists());
+
+        let normalized_gif = "https://media.tenor.com/hello.gif";
         let res = app
             .clone()
-            .oneshot(save_request(&path, &art, false))
+            .oneshot(save_request(
+                &path,
+                &art,
+                false,
+                Some("  HTTPS://MEDIA.TENOR.COM/hello.gif  "),
+            ))
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
@@ -998,6 +1147,7 @@ mod tests {
         let data: Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(data["gift"]["note"], "Happy Christmas!");
         assert_eq!(data["gift"]["show_ok"], false);
+        assert_eq!(data["gift"]["gif"], normalized_gif);
 
         {
             let db = db.lock();
@@ -1012,7 +1162,7 @@ mod tests {
         assert_eq!(data["spliced"], true);
         let stale = app
             .clone()
-            .oneshot(save_request(&spliced_path, &art, false))
+            .oneshot(save_request(&spliced_path, &art, false, None))
             .await
             .unwrap();
         assert_eq!(stale.status(), StatusCode::CONFLICT);
@@ -1021,10 +1171,14 @@ mod tests {
         assert_eq!(data["error"], CHANGED);
         let res = app
             .clone()
-            .oneshot(save_request(&spliced_path, &art, true))
+            .oneshot(save_request(&spliced_path, &art, true, Some("")))
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
+        let state = get(&app, &format!("{spliced_path}/state")).await;
+        let data: Value =
+            serde_json::from_slice(&to_bytes(state.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(data["gift"].get("gif"), Some(&Value::Null));
 
         let thumb = format!("/api/santa/gift/{}", pair.id);
         assert_eq!(get(&app, &thumb).await.status(), StatusCode::UNAUTHORIZED);
@@ -1040,6 +1194,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        let overview = app
+            .clone()
+            .oneshot(
+                Request::get("/api/santa")
+                    .header(header::COOKIE, format!("mlci_panel={session}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(overview.status(), StatusCode::OK);
+        let data: Value =
+            serde_json::from_slice(&to_bytes(overview.into_body(), 8192).await.unwrap()).unwrap();
+        let pair_id = pair.id.to_string();
+        let gift_row = data["pairs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == pair_id)
+            .unwrap();
+        assert_eq!(gift_row["gif"], normalized_gif);
 
         super::super::super::set_for_test("VIZIER_SANTA", Some("off"));
         let state = get(&app, &format!("{path}/state")).await;
@@ -1049,7 +1224,7 @@ mod tests {
         assert_eq!(data["editable"], false);
         assert_eq!(
             app.clone()
-                .oneshot(save_request(&path, &art, false))
+                .oneshot(save_request(&path, &art, false, None))
                 .await
                 .unwrap()
                 .status(),
@@ -1068,7 +1243,7 @@ mod tests {
         }
         assert_eq!(
             app.clone()
-                .oneshot(save_request(&path, &art, false))
+                .oneshot(save_request(&path, &art, false, None))
                 .await
                 .unwrap()
                 .status(),
@@ -1080,7 +1255,7 @@ mod tests {
 
         assert!(db.lock().claim(store::REVEAL_STARTED, now).unwrap());
         assert_eq!(
-            app.oneshot(save_request(&path, &art, false))
+            app.oneshot(save_request(&path, &art, false, None))
                 .await
                 .unwrap()
                 .status(),

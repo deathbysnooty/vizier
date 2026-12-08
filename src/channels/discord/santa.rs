@@ -15,16 +15,17 @@ use serde::Serialize;
 use serenity::all::{
     ActionRowComponent, Channel, ChannelId, ComponentInteraction, ComponentInteractionDataKind,
     Context, CreateActionRow, CreateAllowedMentions, CreateAttachment, CreateButton, CreateEmbed,
-    CreateInputText, CreateInteractionResponse, CreateInteractionResponseMessage, CreateMessage,
-    CreateModal, CreateSelectMenu, CreateSelectMenuKind, EditInteractionResponse, EditMessage,
-    Error as DiscordError, GuildId, InputTextStyle, MessageFlags, MessageId, ModalInteraction,
-    UserId,
+    CreateInputText, CreateInteractionResponse, CreateInteractionResponseFollowup,
+    CreateInteractionResponseMessage, CreateMessage, CreateModal, CreateSelectMenu,
+    CreateSelectMenuKind, EditInteractionResponse, EditMessage, Error as DiscordError, GuildId,
+    InputTextStyle, MessageFlags, MessageId, ModalInteraction, UserId,
 };
 use serenity::http::{ErrorResponse, HttpError};
 use tokio::sync::Mutex;
 
 use super::santa_store::{
-    self as store, DrawResult, Entrant, NAMES_STARTED, Pair, Post, REVEAL_STARTED, Store,
+    self as store, DrawResult, Entrant, GiftDelivery, NAMES_STARTED, Pair, Post, REVEAL_STARTED,
+    Store,
 };
 use super::{awards, awards_card, control};
 use crate::{Result, error::VizierError};
@@ -802,6 +803,16 @@ struct DeliveryFailure {
     rejected: bool,
 }
 
+impl From<DiscordError> for DeliveryFailure {
+    fn from(error: DiscordError) -> Self {
+        Self {
+            text: discord_failure(&error),
+            rejected: discord_reply(&error)
+                .is_some_and(|reply| reply.status_code.is_client_error()),
+        }
+    }
+}
+
 async fn dm(
     ctx: &Context,
     user: u64,
@@ -817,11 +828,7 @@ async fn dm(
             .await
     };
     match tokio::time::timeout(Duration::from_secs(20), send).await {
-        Ok(result) => result.map(|_| ()).map_err(|error| DeliveryFailure {
-            text: discord_failure(&error),
-            rejected: discord_reply(&error)
-                .is_some_and(|reply| reply.status_code.is_client_error()),
-        }),
+        Ok(result) => result.map(|_| ()).map_err(DeliveryFailure::from),
         Err(_) => Err(DeliveryFailure {
             text: "Discord did not confirm delivery within 20 seconds.".into(),
             rejected: false,
@@ -959,6 +966,7 @@ struct Drawing {
     note: String,
     show_ok: bool,
     from_santa: bool,
+    gif: Option<String>,
 }
 
 fn christmas_card(name: &str) -> Result<Vec<u8>> {
@@ -1073,6 +1081,7 @@ async fn drawing(pair: &Pair) -> Result<Drawing> {
                     note: gift.note,
                     show_ok: gift.show_ok,
                     from_santa: true,
+                    gif: gift.gif,
                 })
             })
             .transpose()
@@ -1100,6 +1109,7 @@ async fn fallback_drawing(name: String) -> Result<Drawing> {
         note: String::new(),
         show_ok: false,
         from_santa: false,
+        gif: None,
     })
 }
 
@@ -1142,54 +1152,177 @@ fn gift_dm(present: &Drawing, post: &Post, can_guess: bool) -> CreateMessage {
     }
 }
 
+#[derive(Clone, Copy)]
+enum GiftDestination {
+    RevealDm(u64),
+    Gallery(ChannelId),
+}
+
+impl GiftDestination {
+    fn key(self, pair: i64) -> String {
+        match self {
+            Self::RevealDm(_) => format!("reveal:{pair}"),
+            Self::Gallery(_) => format!("gallery:{pair}"),
+        }
+    }
+
+    async fn send(
+        self,
+        ctx: &Context,
+        message: CreateMessage,
+    ) -> std::result::Result<(), DeliveryFailure> {
+        match self {
+            Self::RevealDm(user) => dm(ctx, user, message).await,
+            Self::Gallery(channel) => channel
+                .send_message(
+                    &ctx.http,
+                    message.allowed_mentions(CreateAllowedMentions::new()),
+                )
+                .await
+                .map(|_| ())
+                .map_err(DeliveryFailure::from),
+        }
+    }
+
+    async fn send_gif(self, ctx: &Context, key: &str, gif: &str) -> Result<()> {
+        let db = db()?;
+        db.lock().set_gift_delivery(key, GiftDelivery::SendingGif)?;
+        if let Err(error) = self.send(ctx, CreateMessage::new().content(gif)).await {
+            tracing::warn!(delivery = key, error = %error.text, "santa: GIF follow-up failed");
+        }
+        db.lock().set_gift_delivery(key, GiftDelivery::Done)
+    }
+
+    async fn resume_gif(
+        self,
+        ctx: &Context,
+        pair: i64,
+        status: Option<GiftDelivery>,
+    ) -> Result<()> {
+        let db = db()?;
+        let key = self.key(pair);
+        match status {
+            None | Some(GiftDelivery::Done) => return Ok(()),
+            Some(GiftDelivery::GifPending) => {
+                let gif = db.lock().gift(pair)?.and_then(|gift| gift.gif);
+                if let Some(gif) = gif {
+                    return self.send_gif(ctx, &key, &gif).await;
+                }
+                tracing::warn!(
+                    delivery = key,
+                    "santa: pending GIF follow-up has no saved link"
+                );
+            }
+            Some(GiftDelivery::SendingGift) => {
+                tracing::warn!(
+                    delivery = key,
+                    "santa: interrupted gift delivery was unconfirmed, GIF follow-up skipped"
+                );
+            }
+            Some(GiftDelivery::SendingGif) => {
+                tracing::warn!(
+                    delivery = key,
+                    "santa: interrupted GIF follow-up was unconfirmed"
+                );
+            }
+        }
+        // Discord may have accepted an in-flight message before the interruption.
+        db.lock().set_gift_delivery(&key, GiftDelivery::Done)
+    }
+
+    async fn send_gift(
+        self,
+        ctx: &Context,
+        pair: i64,
+        message: CreateMessage,
+        gif: Option<&str>,
+    ) -> Result<()> {
+        let db = db()?;
+        let key = self.key(pair);
+        let claimed = if gif.is_some() {
+            db.lock().claim_gift_delivery(&key)?
+        } else {
+            db.lock().claim(&key, now())?
+        };
+        if !claimed {
+            return Ok(());
+        }
+        let result = self.send(ctx, message).await;
+        if let Some(gif) = gif {
+            if result.is_ok() {
+                db.lock()
+                    .set_gift_delivery(&key, GiftDelivery::GifPending)?;
+                self.send_gif(ctx, &key, gif).await?;
+            } else {
+                db.lock().set_gift_delivery(&key, GiftDelivery::Done)?;
+            }
+        }
+        match self {
+            Self::RevealDm(user) => db.lock().record_dm(
+                pair,
+                user,
+                "reveal",
+                result.as_ref().err().map(|error| error.text.as_str()),
+                now(),
+            )?,
+            Self::Gallery(_) => {
+                if let Err(error) = result {
+                    tracing::warn!(pair, error = %error.text, "santa: gallery post failed");
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+        Ok(())
+    }
+}
+
 async fn reveal_gifts(ctx: &Context, post: &Post, pairs: &[Pair]) -> Result<()> {
     for pair in pairs {
         if !control::on("VIZIER_SANTA", false) {
             return Ok(());
         }
         let db = db()?;
-        let dm_key = format!("reveal:{}", pair.id);
-        let gallery_key = format!("gallery:{}", pair.id);
-        let (send_dm, send_gallery) = {
+        let dm_destination = GiftDestination::RevealDm(pair.giftee);
+        let gallery = GiftDestination::Gallery(ChannelId::new(post.channel_id));
+        let (dm_status, gallery_status, send_gallery) = {
             let store = db.lock();
-            let send_dm = !store.claimed(&dm_key)?;
-            let gallery_pending = !store.claimed(&gallery_key)?
-                && (send_dm
+            let dm_status = store.gift_delivery(&dm_destination.key(pair.id))?;
+            let gallery_status = store.gift_delivery(&gallery.key(pair.id))?;
+            let send_gallery = gallery_status.is_none()
+                && (dm_status.is_none()
                     || store
                         .gift(pair.id)
                         .is_ok_and(|gift| gift.is_some_and(|gift| gift.show_ok)));
-            (send_dm, gallery_pending)
+            (dm_status, gallery_status, send_gallery)
         };
+        dm_destination.resume_gif(ctx, pair.id, dm_status).await?;
+        gallery.resume_gif(ctx, pair.id, gallery_status).await?;
+        let send_dm = dm_status.is_none();
         if !send_dm && !send_gallery {
             continue;
         }
         let present = drawing(pair).await?;
-        if send_dm && db.lock().claim(&dm_key, now())? {
-            let result = dm(ctx, pair.giftee, gift_dm(&present, post, true)).await;
-            db.lock().record_dm(
-                pair.id,
-                pair.giftee,
-                "reveal",
-                result.as_ref().err().map(|error| error.text.as_str()),
-                now(),
-            )?;
+        if send_dm {
+            dm_destination
+                .send_gift(
+                    ctx,
+                    pair.id,
+                    gift_dm(&present, post, true),
+                    present.gif.as_deref(),
+                )
+                .await?;
         }
-        if send_gallery && present.show_ok && db.lock().claim(&gallery_key, now())? {
+        if send_gallery && present.show_ok {
             let message = CreateMessage::new()
                 .content(with_note(
                     format!("🎁 For <@{}>", pair.giftee),
                     &present.note,
                 ))
-                .allowed_mentions(CreateAllowedMentions::new())
                 .flags(MessageFlags::SUPPRESS_EMBEDS)
                 .add_file(CreateAttachment::bytes(present.png, FILE));
-            if let Err(error) = ChannelId::new(post.channel_id)
-                .send_message(&ctx.http, message)
-                .await
-            {
-                tracing::warn!(pair = pair.id, error = %discord_failure(&error), "santa: gallery post failed");
-            }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            gallery
+                .send_gift(ctx, pair.id, message, present.gif.as_deref())
+                .await?;
         }
     }
     let db = db()?;
@@ -1677,13 +1810,24 @@ async fn gift_response(ctx: &Context, component: &ComponentInteraction) {
         if can_guess {
             response = response.components(button(ID_GUESS, "Guess your Santa"));
         }
-        Ok(response)
+        Ok((response, present.gif))
     }
     .await;
-    let response =
-        result.unwrap_or_else(|error: VizierError| EditInteractionResponse::new().content(error.0));
+    let (response, gif) = result.unwrap_or_else(|error: VizierError| {
+        (EditInteractionResponse::new().content(error.0), None)
+    });
     if let Err(error) = component.edit_response(&ctx.http, response).await {
         tracing::warn!(error = %discord_failure(&error), "santa: couldn't show a gift");
+        return;
+    }
+    if let Some(gif) = gif {
+        let followup = CreateInteractionResponseFollowup::new()
+            .content(gif)
+            .allowed_mentions(CreateAllowedMentions::new())
+            .ephemeral(true);
+        if let Err(error) = component.create_followup(&ctx.http, followup).await {
+            tracing::warn!(error = %discord_failure(&error), "santa: My gift GIF follow-up failed");
+        }
     }
 }
 
@@ -2031,9 +2175,12 @@ mod tests {
                 store
                     .save_gift(
                         &pair.token,
-                        b"gift",
-                        "",
-                        false,
+                        store::GiftDraft {
+                            png: b"gift",
+                            note: "",
+                            show_ok: false,
+                            gif: None,
+                        },
                         settings.first_draw + 1,
                         settings.reveal
                     )
@@ -2068,6 +2215,7 @@ mod tests {
         assert_eq!(store.waiting().unwrap(), vec![entrant.clone()]);
         let drawing = fallback_drawing(entrant.name).await.unwrap();
         assert!(!drawing.from_santa && !drawing.show_ok);
+        assert!(drawing.gif.is_none());
         assert!(image::load_from_memory(&drawing.png).is_ok());
         assert!(gift_for(&store, 6).is_err());
     }
