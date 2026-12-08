@@ -52,6 +52,7 @@
       background: #eeebdf;
       box-shadow: 0 8px 24px #23362b12;
     }
+    .drawing-surface { position: relative; width: 100%; height: 100%; }
     canvas {
       display: block;
       width: 100%;
@@ -63,7 +64,10 @@
       user-select: none;
       -webkit-user-select: none;
     }
-    canvas[aria-disabled="true"] { cursor: default; touch-action: pan-y; }
+    canvas[aria-disabled="true"] { cursor: default; }
+    #drawing[aria-disabled="true"] { touch-action: pan-y; }
+    #photo-overlay { position: absolute; inset: 0; background: transparent; touch-action: none; }
+    #photo-overlay[aria-disabled="false"] { cursor: move; }
     fieldset { border: 0; padding: 0; margin: 0; min-inline-size: 0; }
     button, select, textarea, .picture {
       font: inherit;
@@ -121,6 +125,8 @@
     .picture { position: relative; display: grid; place-items: center; }
     .picture:focus-within { outline: 2px solid var(--red); outline-offset: 3px; }
     #picture { opacity: 0; position: absolute; inset: 0; width: 100%; cursor: pointer; }
+    .photo-tools { margin-bottom: 14px; }
+    .photo-tools .tools { margin-bottom: 3px; }
     .note-box {
       margin-top: 14px;
       padding-top: 14px;
@@ -130,7 +136,8 @@
     .hint { color: var(--muted); font-size: .85rem; }
     .gallery { display: flex; align-items: center; gap: 7px; margin: 12px 0; }
     .gallery input { width: 19px; height: 19px; margin: 0; accent-color: var(--evergreen); }
-    #save { width: 100%; color: #fff; background: var(--evergreen); border-color: var(--evergreen); font-weight: 700; }
+    #save, #place-photos { color: #fff; background: var(--evergreen); border-color: var(--evergreen); font-weight: 700; }
+    #save { width: 100%; }
     #status { margin: 10px 0 0; font-size: .9rem; color: var(--muted); }
     #status[data-kind="good"] { color: var(--evergreen); }
     #status[data-kind="bad"] { color: var(--red); }
@@ -156,10 +163,23 @@
     </header>
     <div class="studio" id="studio" hidden>
       <div class="board">
-        <canvas id="drawing" width="1000" height="1000" aria-label="Your drawing canvas" aria-disabled="true"></canvas>
+        <div class="drawing-surface">
+          <canvas id="drawing" width="1000" height="1000" aria-label="Your drawing canvas" aria-disabled="true"></canvas>
+          <canvas id="photo-overlay" width="1000" height="1000" aria-label="Position your photos" hidden></canvas>
+        </div>
       </div>
       <aside>
         <fieldset id="controls" aria-label="Drawing and gift controls" disabled>
+          <div id="photo-tools" class="photo-tools" role="group" aria-label="Photo controls" hidden>
+            <div class="tools">
+              <button type="button" id="photo-forward">Bring forward</button>
+              <button type="button" id="photo-back">Send back</button>
+              <button type="button" id="photo-delete">Delete</button>
+              <button type="button" id="photo-behind" aria-pressed="false">Behind my drawing</button>
+              <button type="button" id="place-photos">✓ Place photos</button>
+            </div>
+            <p class="hint">Tap ✓ Place photos to add them to your drawing</p>
+          </div>
           <div class="tools">
             <button type="button" id="brush" aria-pressed="true">Brush</button>
             <button type="button" id="erase" aria-pressed="false">Eraser</button>
@@ -177,8 +197,9 @@
             <button type="button" id="undo" disabled>Undo</button>
             <button type="button" id="redo" disabled>Redo</button>
             <button type="button" id="clear">Clear</button>
-            <label class="picture">Add a picture <input id="picture" type="file" accept="image/*" aria-label="Add a picture"></label>
+            <label class="picture" hidden>Add photos <input id="picture" type="file" accept="image/*" aria-label="Add photos" multiple></label>
           </div>
+          <p id="photo-notice" class="hint" role="status" hidden></p>
           <div class="note-box">
             <label for="note">A note for your giftee</label>
             <textarea id="note" rows="2" maxlength="300" placeholder="To … from your Secret Santa" aria-describedby="note-hint"></textarea>

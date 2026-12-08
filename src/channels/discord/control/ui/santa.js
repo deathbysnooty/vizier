@@ -6,6 +6,16 @@
   const byId = id => document.getElementById(id);
   const canvas = byId("drawing");
   const ink = canvas.getContext("2d");
+  const photoOverlay = byId("photo-overlay");
+  const photoPreview = photoOverlay.getContext("2d");
+  const photoTools = byId("photo-tools");
+  const photoPicker = byId("picture");
+  const photoPickerLabel = photoPicker.closest("label");
+  const photoNotice = byId("photo-notice");
+  const photoForward = byId("photo-forward");
+  const photoBack = byId("photo-back");
+  const photoDelete = byId("photo-delete");
+  const photoBehind = byId("photo-behind");
   const controls = byId("controls");
   const note = byId("note");
   const gallery = byId("gallery");
@@ -15,6 +25,9 @@
   const url = location.pathname;
   let draftKey = `santa-draft:${url}`;
   const historyLimit = 31;
+  const photoLimit = 20;
+  const photoLimitMessage = "You can edit 20 photos at a time. Place them to add more.";
+  const handleRadius = 18; // CSS pixels, regardless of how the board is scaled.
   const white = "#ffffff";
   const requestOptions = { credentials: "omit", cache: "no-store" };
   const colours = [
@@ -24,6 +37,11 @@
     ["Sky", "#6dbbdb"], ["Blue", "#314aa1"], ["Purple", "#71529b"], ["Plum", "#a64e82"],
   ];
   const history = [];
+  const photos = [];
+  const photoPointers = new Map();
+  let selectedPhoto = null;
+  let photoGesture = null;
+  let photoFrame = null;
   let index = -1;
   let paper = white;
   let erasing = false;
@@ -44,11 +62,28 @@
     status.dataset.kind = kind;
   }
 
+  function showPhotoNotice(words) {
+    photoNotice.textContent = words;
+    photoNotice.hidden = !editable || !words;
+  }
+
   function updateControls() {
+    const showPhotos = editable && photos.length > 0;
     controls.disabled = !editable || busy;
-    canvas.setAttribute("aria-disabled", String(!editable || busy));
+    canvas.setAttribute("aria-disabled", String(!editable || busy || showPhotos));
     byId("undo").disabled = index <= 0;
     byId("redo").disabled = index >= history.length - 1;
+
+    photoPickerLabel.hidden = !editable;
+    if (!editable) photoNotice.hidden = true;
+    photoOverlay.hidden = photoTools.hidden = !showPhotos;
+    photoOverlay.setAttribute("aria-disabled", String(!editable || busy));
+    photoForward.disabled = photoNeighbor(1) < 0;
+    photoBack.disabled = photoNeighbor(-1) < 0;
+    photoDelete.disabled = photoBehind.disabled = !selectedPhoto;
+    photoBehind.setAttribute("aria-pressed", String(selectedPhoto?.behind === true));
+    if (busy || !showPhotos) cancelPhotoGesture();
+    if (showPhotos) schedulePhotoPreview();
   }
 
   function choose(newColor) {
@@ -112,7 +147,7 @@
   }
 
   canvas.addEventListener("pointerdown", event => {
-    if (!editable || busy || pointer !== null || event.button !== 0) return;
+    if (!editable || busy || photos.length || pointer !== null || event.button !== 0) return;
     event.preventDefault();
     pointer = event.pointerId;
     canvas.setPointerCapture(pointer);
@@ -200,26 +235,392 @@
     setPaper(white);
     remember();
   });
-  byId("picture").addEventListener("change", async event => {
-    const picker = event.currentTarget;
-    const file = picker.files[0];
-    picker.value = "";
-    if (!file || pointer !== null || !editable || busy) return;
-    busy = true;
-    updateControls();
-    try {
-      const image = await loadImage(file);
-      const scale = Math.min(canvas.width / image.width, canvas.height / image.height);
-      const w = image.width * scale;
-      const h = image.height * scale;
-      ink.drawImage(image, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h);
-      remember();
-    } catch {
-      message("That picture couldn't be opened. Try a PNG or a JPEG.", "bad");
-    } finally {
-      busy = false;
+
+  function clamp(value, min, max) {
+    return Math.min(max, Math.max(min, value));
+  }
+
+  function photoSize(photo) {
+    return { width: photo.size * photo.width, height: photo.size * photo.height };
+  }
+
+  function rotate(x, y, angle) {
+    const cos = Math.cos(angle);
+    const sin = Math.sin(angle);
+    return { x: x * cos - y * sin, y: x * sin + y * cos };
+  }
+
+  function photoPoint(photo, x, y) {
+    const offset = rotate(x, y, photo.angle);
+    return { x: photo.x + offset.x, y: photo.y + offset.y };
+  }
+
+  function photoHandles(photo, unit) {
+    const { width, height } = photoSize(photo);
+    const inset = handleRadius * unit;
+    const corner = photoPoint(photo, width / 2, height / 2);
+    const top = photoPoint(photo, 0, -height / 2);
+    const resize = photoPoint(photo, width / 2 + 16 * unit, height / 2 + 16 * unit);
+    const turn = photoPoint(photo, 0, -height / 2 - 27 * unit);
+    for (const grip of [resize, turn]) {
+      grip.x = clamp(grip.x, inset, canvas.width - inset);
+      grip.y = clamp(grip.y, inset, canvas.height - inset);
+      if (Math.hypot(grip.x - photo.x, grip.y - photo.y) < inset) {
+        const inward = photo.x < canvas.width / 2 ? 1 : -1;
+        grip.x = clamp(photo.x + inward * 2 * inset, inset, canvas.width - inset);
+      }
+    }
+    if (Math.hypot(resize.x - turn.x, resize.y - turn.y) < 2 * inset) {
+      const direction = resize.x < canvas.width / 2 ? 1 : -1;
+      turn.x = clamp(resize.x + direction * 2 * inset, inset, canvas.width - inset);
+      if (Math.hypot(turn.x - photo.x, turn.y - photo.y) < inset) {
+        turn.x = clamp(turn.x + direction * 2 * inset, inset, canvas.width - inset);
+      }
+    }
+    return [
+      { kind: "resize", anchor: corner, grip: resize, symbol: "↘" },
+      { kind: "rotate", anchor: top, grip: turn, symbol: "↻" },
+    ];
+  }
+
+  function drawPhoto(surface, photo) {
+    const { width, height } = photoSize(photo);
+    surface.save();
+    surface.translate(photo.x, photo.y);
+    surface.rotate(photo.angle);
+    surface.drawImage(photo.image, -width / 2, -height / 2, width, height);
+    surface.restore();
+  }
+
+  function drawPhotoLayers(surface) {
+    surface.save();
+    surface.globalCompositeOperation = "destination-over";
+    // Each behind photo goes under the pixels already present, so start at the front.
+    for (let i = photos.length - 1; i >= 0; i--) {
+      if (photos[i].behind) drawPhoto(surface, photos[i]);
+    }
+    surface.globalCompositeOperation = "source-over";
+    for (const photo of photos) {
+      if (!photo.behind) drawPhoto(surface, photo);
+    }
+    surface.restore();
+  }
+
+  function boardUnit() {
+    return canvas.width / canvas.getBoundingClientRect().width;
+  }
+
+  function drawPhotoSelection(photo) {
+    const unit = boardUnit();
+    const { width, height } = photoSize(photo);
+    photoPreview.save();
+    photoPreview.translate(photo.x, photo.y);
+    photoPreview.rotate(photo.angle);
+    photoPreview.strokeStyle = "#fff";
+    photoPreview.lineWidth = 4 * unit;
+    photoPreview.strokeRect(-width / 2, -height / 2, width, height);
+    photoPreview.strokeStyle = "#153e34";
+    photoPreview.lineWidth = 2 * unit;
+    photoPreview.strokeRect(-width / 2, -height / 2, width, height);
+    photoPreview.restore();
+
+    photoPreview.save();
+    photoPreview.strokeStyle = "#153e34";
+    photoPreview.lineWidth = 2 * unit;
+    photoPreview.font = `bold ${16 * unit}px system-ui`;
+    photoPreview.textAlign = "center";
+    photoPreview.textBaseline = "middle";
+    for (const { anchor, grip, symbol } of photoHandles(photo, unit)) {
+      photoPreview.beginPath();
+      photoPreview.moveTo(anchor.x, anchor.y);
+      photoPreview.lineTo(grip.x, grip.y);
+      photoPreview.stroke();
+      photoPreview.beginPath();
+      photoPreview.arc(grip.x, grip.y, 11 * unit, 0, 2 * Math.PI);
+      photoPreview.fillStyle = "#fffdf8";
+      photoPreview.fill();
+      photoPreview.stroke();
+      photoPreview.fillStyle = "#153e34";
+      photoPreview.fillText(symbol, grip.x, grip.y);
+    }
+    photoPreview.restore();
+  }
+
+  function schedulePhotoPreview() {
+    if (photoFrame !== null || photoOverlay.hidden) return;
+    photoFrame = requestAnimationFrame(() => {
+      photoFrame = null;
+      if (photoOverlay.hidden) return;
+      photoPreview.clearRect(0, 0, canvas.width, canvas.height);
+      photoPreview.drawImage(canvas, 0, 0);
+      drawPhotoLayers(photoPreview);
+      photoPreview.globalCompositeOperation = "destination-over";
+      photoPreview.fillStyle = paper;
+      photoPreview.fillRect(0, 0, canvas.width, canvas.height);
+      photoPreview.globalCompositeOperation = "source-over";
+      if (selectedPhoto) drawPhotoSelection(selectedPhoto);
+    });
+  }
+
+  function photoAt(position) {
+    let behind = null;
+    for (let i = photos.length - 1; i >= 0; i--) {
+      const photo = photos[i];
+      const local = rotate(position.x - photo.x, position.y - photo.y, -photo.angle);
+      const { width, height } = photoSize(photo);
+      if (Math.abs(local.x) > width / 2 || Math.abs(local.y) > height / 2) continue;
+      if (!photo.behind) return photo;
+      behind ??= photo;
+    }
+    return behind;
+  }
+
+  function handleAt(position) {
+    const unit = boardUnit();
+    let closest = handleRadius * unit;
+    let match = null;
+    for (const handle of photoHandles(selectedPhoto, unit)) {
+      const distance = Math.hypot(position.x - handle.grip.x, position.y - handle.grip.y);
+      if (distance > closest) continue;
+      closest = distance;
+      match = handle;
+    }
+    return match;
+  }
+
+  function fingerPair(first, second) {
+    const dx = second.x - first.x;
+    const dy = second.y - first.y;
+    return {
+      x: (first.x + second.x) / 2,
+      y: (first.y + second.y) / 2,
+      distance: Math.hypot(dx, dy),
+      angle: Math.atan2(dy, dx),
+    };
+  }
+
+  function beginPhotoGesture(kind, handle) {
+    const [first, second] = photoPointers.values();
+    const { x, y, size, angle } = selectedPhoto;
+    photoGesture = { kind, x, y, size, angle, from: first.position, handle };
+    if (second) {
+      photoGesture.kind = "pinch";
+      photoGesture.pair = fingerPair(first.position, second.position);
+    }
+  }
+
+  function cancelPhotoGesture() {
+    for (const id of photoPointers.keys()) {
+      if (photoOverlay.hasPointerCapture(id)) photoOverlay.releasePointerCapture(id);
+    }
+    photoPointers.clear();
+    photoGesture = null;
+  }
+
+  function limitPhotoSize(size) {
+    return clamp(size, 40, 2 * canvas.width);
+  }
+
+  function movePhoto(x, y) {
+    // Keep the centre reachable when a large photo is cropped by the board.
+    selectedPhoto.x = clamp(x, 0, canvas.width);
+    selectedPhoto.y = clamp(y, 0, canvas.height);
+  }
+
+  photoOverlay.addEventListener("pointerdown", event => {
+    if (!editable || busy || event.button !== 0 || photoPointers.size >= 2) return;
+    const position = point(event);
+    const first = photoPointers.values().next().value;
+    let kind = "move";
+    let handle;
+    if (first) {
+      if (first.type !== "touch" || event.pointerType !== "touch") return;
+    } else {
+      handle = selectedPhoto && handleAt(position);
+      if (handle) {
+        kind = handle.kind;
+      } else {
+        const photo = photoAt(position);
+        if (photo) {
+          selectedPhoto = photo;
+          updateControls();
+        } else {
+          // Wait for a tap to finish so a second finger can still start a pinch.
+          kind = "deselect";
+        }
+      }
+    }
+    if (!selectedPhoto) return;
+    event.preventDefault();
+    photoPointers.set(event.pointerId, { type: event.pointerType, position });
+    photoOverlay.setPointerCapture(event.pointerId);
+    beginPhotoGesture(kind, handle);
+  });
+
+  function updatePhotoGesture(event) {
+    const active = photoPointers.get(event.pointerId);
+    if (!active) return;
+    const position = active.position = point(event);
+    const { kind, x, y, size, angle, from, handle, pair } = photoGesture;
+    const dx = position.x - from.x;
+    const dy = position.y - from.y;
+
+    switch (kind) {
+      case "move":
+        movePhoto(x + dx, y + dy);
+        break;
+      case "resize": {
+        const axisX = handle.grip.x - x;
+        const axisY = handle.grip.y - y;
+        const lengthSquared = Math.max(1, axisX * axisX + axisY * axisY);
+        selectedPhoto.size = limitPhotoSize(size * (1 + (dx * axisX + dy * axisY) / lengthSquared));
+        break;
+      }
+      case "rotate":
+        selectedPhoto.angle = angle + Math.atan2(position.y - y, position.x - x)
+          - Math.atan2(from.y - y, from.x - x);
+        break;
+      case "pinch": {
+        const [first, second] = photoPointers.values();
+        const next = fingerPair(first.position, second.position);
+        const turn = next.angle - pair.angle;
+        selectedPhoto.size = limitPhotoSize(size * next.distance / Math.max(1, pair.distance));
+        selectedPhoto.angle = angle + turn;
+        const scale = selectedPhoto.size / size;
+        const offset = rotate((x - pair.x) * scale, (y - pair.y) * scale, turn);
+        movePhoto(next.x + offset.x, next.y + offset.y);
+        break;
+      }
+      default:
+        return;
+    }
+    schedulePhotoPreview();
+  }
+
+  function finishPhotoGesture(event) {
+    const active = photoPointers.get(event.pointerId);
+    if (!active) return;
+    if (event.type === "pointerup") updatePhotoGesture(event);
+    photoPointers.delete(event.pointerId);
+    if (photoPointers.size) {
+      beginPhotoGesture("move");
+      return;
+    }
+    const { kind, from } = photoGesture;
+    photoGesture = null;
+    if (kind === "deselect" && event.type === "pointerup"
+        && Math.hypot(active.position.x - from.x, active.position.y - from.y) <= 8 * boardUnit()) {
+      selectedPhoto = null;
       updateControls();
     }
+  }
+
+  photoOverlay.addEventListener("pointermove", updatePhotoGesture);
+  for (const event of ["pointerup", "pointercancel", "lostpointercapture"]) {
+    photoOverlay.addEventListener(event, finishPhotoGesture);
+  }
+  window.addEventListener("resize", schedulePhotoPreview);
+
+  function photoNeighbor(step) {
+    const index = photos.indexOf(selectedPhoto);
+    if (index < 0) return -1;
+    // Photos on opposite sides of the ink always render in separate layers.
+    for (let i = index + step; i >= 0 && i < photos.length; i += step) {
+      if (photos[i].behind === selectedPhoto.behind) return i;
+    }
+    return -1;
+  }
+
+  function movePhotoOrder(step) {
+    const next = photoNeighbor(step);
+    if (next < 0) return;
+    const index = photos.indexOf(selectedPhoto);
+    [photos[index], photos[next]] = [photos[next], photos[index]];
+    updateControls();
+  }
+
+  function releasePhoto(photo) {
+    photo.image.width = 0;
+    photo.image.height = 0;
+  }
+
+  function placePhotos() {
+    if (!photos.length) return;
+    drawPhotoLayers(ink);
+    for (const photo of photos) releasePhoto(photo);
+    photos.length = 0;
+    selectedPhoto = null;
+    showPhotoNotice("");
+    remember();
+  }
+
+  photoForward.addEventListener("click", () => movePhotoOrder(1));
+  photoBack.addEventListener("click", () => movePhotoOrder(-1));
+  photoDelete.addEventListener("click", () => {
+    if (!selectedPhoto) return;
+    cancelPhotoGesture();
+    photos.splice(photos.indexOf(selectedPhoto), 1);
+    releasePhoto(selectedPhoto);
+    selectedPhoto = photos[photos.length - 1] || null;
+    showPhotoNotice("");
+    updateControls();
+  });
+  photoBehind.addEventListener("click", () => {
+    if (!selectedPhoto) return;
+    selectedPhoto.behind = !selectedPhoto.behind;
+    updateControls();
+  });
+  byId("place-photos").addEventListener("click", placePhotos);
+
+  async function importPhoto(file) {
+    const image = await loadImage(file);
+    if (!image.naturalWidth || !image.naturalHeight) throw new Error("Empty photo");
+    const longest = Math.max(image.naturalWidth, image.naturalHeight);
+    const width = image.naturalWidth / longest;
+    const height = image.naturalHeight / longest;
+    const size = Math.min(canvas.width * 0.5 / width, canvas.height * 0.8 / height);
+    const texture = document.createElement("canvas");
+    const pixels = Math.min(longest, canvas.width);
+    texture.width = Math.max(1, Math.round(pixels * width));
+    texture.height = Math.max(1, Math.round(pixels * height));
+    texture.getContext("2d").drawImage(image, 0, 0, texture.width, texture.height);
+    const offsets = [0, 1, -1, 2, -2];
+    const x = canvas.width / 2 + 32 * offsets[photos.length % offsets.length];
+    const y = canvas.height / 2 + 32 * offsets[Math.floor(photos.length / offsets.length)];
+    selectedPhoto = { image: texture, width, height, x, y, size, angle: 0, behind: false };
+    photos.push(selectedPhoto);
+  }
+
+  photoPicker.addEventListener("change", async () => {
+    const files = Array.from(photoPicker.files);
+    photoPicker.value = "";
+    if (!files.length || pointer !== null || !editable || busy) return;
+    if (photos.length >= photoLimit) {
+      showPhotoNotice(photoLimitMessage);
+      return;
+    }
+    busy = true;
+    updateControls();
+    showPhotoNotice("Opening photos…");
+    let failures = 0;
+    let capped = false;
+    for (const file of files) {
+      if (photos.length === photoLimit) {
+        capped = true;
+        break;
+      }
+      try {
+        await importPhoto(file);
+      } catch {
+        failures++;
+      }
+    }
+    const notices = [];
+    if (failures) notices.push("Some photos couldn't be opened. Try PNG or JPEG files.");
+    if (capped) notices.push(photoLimitMessage);
+    showPhotoNotice(notices.join(" "));
+    busy = false;
+    updateControls();
   });
 
   function queueDraft() {
@@ -279,6 +680,7 @@
     updateControls();
     message("Saving your gift…");
     try {
+      placePhotos();
       const flat = document.createElement("canvas");
       flat.width = canvas.width;
       flat.height = canvas.height;
