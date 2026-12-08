@@ -923,6 +923,7 @@
     try {
       const res = await fetch(`${url}/state`, requestOptions);
       if (!res.ok) {
+        byId("studio").hidden = true;
         message(res.status === 404 ? "This gift link is no longer open." : "The drawing page couldn't be loaded. Try reloading.", "bad");
         return;
       }
