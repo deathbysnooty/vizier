@@ -4,6 +4,7 @@
 //! routes never serve the assignment list, the giver's identity, or a file
 //! path. The panel routes use the ordinary admin session.
 
+use std::collections::HashSet;
 use std::io::Cursor;
 use std::net::SocketAddr;
 use std::time::Instant;
@@ -37,6 +38,7 @@ const MAX_SIDE: u32 = 1_000;
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const REVEALED: &str = "The reveal has started. Drawings are closed.";
 const PAUSED: &str = "Secret Santa drawings are paused right now.";
+const CHANGED: &str = "Your giftee has changed. Reload this page to see your new assignment.";
 
 /// Mounted on the outer panel router, without panel cookies or sign-in.
 pub fn routes() -> Router<Panel> {
@@ -70,6 +72,7 @@ pub fn admin_routes() -> Router<Panel> {
         .route("/santa/nudge", post(nudge))
         .route("/santa/reveal", post(reveal))
         .route("/santa/reassign", post(reassign))
+        .route("/santa/splice", post(splice))
         .route("/santa/gift/{id}", get(admin_gift))
 }
 
@@ -174,6 +177,7 @@ struct CanvasState {
     due: i64,
     closed: Option<&'static str>,
     gift: Option<store::Gift>,
+    spliced: bool,
 }
 
 fn closed(db: &store::Store, settings: &Settings, now: i64) -> crate::Result<Option<&'static str>> {
@@ -195,6 +199,7 @@ fn canvas_state(db: &store::Store, token: &str) -> crate::Result<Option<CanvasSt
         due: settings.gifts_due,
         closed: closed(db, &settings, Utc::now().timestamp())?,
         gift: db.gift(pair.id)?,
+        spliced: pair.batch == "spliced",
     }))
 }
 
@@ -211,6 +216,7 @@ async fn state(State(panel): State<Panel>, Path(token): Path<String>) -> Respons
                 "due": santa::date(canvas.due),
                 "editable": canvas.closed.is_none(),
                 "closed": canvas.closed,
+                "spliced": canvas.spliced,
                 "gift": canvas.gift.map(|gift| json!({
                     "note": gift.note,
                     "show_ok": gift.show_ok,
@@ -257,6 +263,7 @@ struct Upload {
     png: Vec<u8>,
     note: String,
     show_ok: bool,
+    spliced: bool,
 }
 
 fn upload_error(err: axum_extra::extract::multipart::MultipartError) -> Box<Response> {
@@ -281,7 +288,7 @@ async fn upload(req: Request) -> Result<Upload, Box<Response>> {
     let mut form = Multipart::from_request(req, &())
         .await
         .map_err(|_| bad_upload())?;
-    let (mut png, mut note, mut show_ok) = (None, None, None);
+    let (mut png, mut note, mut show_ok, mut spliced) = (None, None, None, None);
     while let Some(field) = form.next_field().await.map_err(upload_error)? {
         match field.name() {
             Some("png") if png.is_none() => {
@@ -304,6 +311,13 @@ async fn upload(req: Request) -> Result<Upload, Box<Response>> {
                     _ => return Err(bad_upload()),
                 };
             }
+            Some("spliced") if spliced.is_none() => {
+                spliced = match field.text().await.map_err(upload_error)?.as_str() {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => return Err(bad_upload()),
+                };
+            }
             _ => return Err(bad_upload()),
         }
     }
@@ -311,6 +325,7 @@ async fn upload(req: Request) -> Result<Upload, Box<Response>> {
         png: png.ok_or_else(bad_upload)?,
         note: note.unwrap_or_default(),
         show_ok: show_ok.unwrap_or(true),
+        spliced: spliced.unwrap_or(false),
     })
 }
 
@@ -412,8 +427,8 @@ async fn save(Path(token): Path<String>, req: Request) -> Response {
     };
     match tokio::task::spawn_blocking(move || {
         let png = clean_png(&input.png).map_err(|err| Box::new(err.response()))?;
-        // The lock makes the second token/deadline check and the write one
-        // operation with respect to an admin reassigning or starting a reveal.
+        // Check the assignment under the same lock as the save. Splicing
+        // keeps the token active while changing who the drawing is for.
         let db = db.lock();
         let checked_error = |err| Box::new(public_error(err));
         let settings = santa::settings().map_err(checked_error)?;
@@ -426,6 +441,13 @@ async fn save(Path(token): Path<String>, req: Request) -> Response {
                 .map_err(checked_error)?
                 .unwrap_or(PAUSED);
             return Err(Box::new(editing_closed(words)));
+        }
+        let pair = db
+            .pair_for_token(&token)
+            .map_err(checked_error)?
+            .ok_or_else(|| Box::new(unknown()))?;
+        if (pair.batch == "spliced") != input.spliced {
+            return Err(Box::new(editing_closed(CHANGED)));
         }
         db.save_gift(
             &token,
@@ -461,15 +483,30 @@ struct Actions {
     nudge: bool,
     reveal: bool,
     reassign: bool,
+    splice: bool,
 }
 
-fn dates(s: &Settings) -> Value {
-    json!({ "signup_closes": s.signup_closes, "gifts_due": s.gifts_due, "reveal": s.reveal, "names_out": s.names_out })
+fn dates(s: &Settings, next_draw: Option<i64>) -> Value {
+    json!({
+        "first_draw": s.first_draw,
+        "late_draw_time": s.late_draw_time.format("%H:%M").to_string(),
+        "next_draw": next_draw,
+        "signup_closes": s.signup_closes,
+        "gifts_due": s.gifts_due,
+        "reveal": s.reveal,
+        "names_out": s.names_out,
+    })
 }
 
 async fn overview(State(panel): State<Panel>) -> ApiResult {
     let db = store_db()?.lock();
     let entries = db.entrants().map_err(ApiError::internal)?;
+    let waiting: HashSet<_> = db
+        .waiting()
+        .map_err(ApiError::internal)?
+        .into_iter()
+        .map(|entry| entry.user)
+        .collect();
     let pairs = db.pairs().map_err(ApiError::internal)?;
     let post = db.post().map_err(ApiError::internal)?;
     let reveal_started = db
@@ -478,31 +515,51 @@ async fn overview(State(panel): State<Panel>) -> ApiResult {
     let names_started = db
         .claimed(store::NAMES_STARTED)
         .map_err(ApiError::internal)?;
-    let draw_locked = db.draw_locked().map_err(ApiError::internal)?;
+    let first_draw_done = !pairs.is_empty();
+    let first_draw_waiting = !first_draw_done
+        && db
+            .claimed(santa::FIRST_DRAW_STEP)
+            .map_err(ApiError::internal)?;
+    let close_draw_done = db
+        .claimed(santa::CLOSE_DRAW_DONE)
+        .map_err(ApiError::internal)?;
     let now = Utc::now().timestamp();
     let (enabled, phase, dates, actions, settings_error) = match santa::settings() {
         Ok(s) => {
-            let phase = s.phase(now, !pairs.is_empty(), reveal_started, names_started);
+            let phase = s.phase(now, first_draw_done, reveal_started, names_started);
             let before_reveal = s.enabled && now < s.reveal && !reveal_started && !names_started;
-            let drawing = before_reveal && !pairs.is_empty();
+            let drawing = before_reveal && first_draw_done;
+            let next_draw = if before_reveal && post.is_some() {
+                s.next_draw(&db, now).map_err(ApiError::internal)?
+            } else {
+                None
+            };
             let actions = Actions {
                 post: before_reveal
                     && post.is_none()
                     && s.channel.is_some()
                     && now < s.signup_closes,
-                draw: before_reveal
+                draw: before_reveal && post.is_some() && waiting.len() >= 3,
+                nudge: drawing,
+                reveal: s.enabled
                     && post.is_some()
                     && now >= s.signup_closes
-                    && !draw_locked
-                    && entries.iter().filter(|e| !e.out).count() >= 3,
-                nudge: drawing,
-                reveal: s.enabled && !pairs.is_empty() && !reveal_started && !names_started,
+                    && (first_draw_done || !waiting.is_empty())
+                    && !reveal_started
+                    && !names_started,
                 reassign: drawing,
+                splice: drawing && !waiting.is_empty(),
             };
             let warning = (s.enabled && post.is_none() && s.channel.is_none()).then(|| {
                 "Choose a Secret Santa channel in Settings before posting the sign-up.".to_string()
             });
-            (s.enabled, json!(phase), dates(&s), actions, warning)
+            (
+                s.enabled,
+                json!(phase),
+                dates(&s, next_draw),
+                actions,
+                warning,
+            )
         }
         Err(err) => (
             super::super::on("VIZIER_SANTA", false),
@@ -520,6 +577,8 @@ async fn overview(State(panel): State<Panel>) -> ApiResult {
                 "id": pair.id.to_string(),
                 "santa": member_json(&panel, pair.santa, &pair.santa_name, ""),
                 "giftee": member_json(&panel, pair.giftee, &pair.giftee_name, ""),
+                "batch": pair.batch,
+                "splice_eligible": pair.splice_eligible,
                 "dm_sent": pair.dm_sent,
                 "gift_saved": gift.is_some(),
                 "updated_at": gift.map(|gift| gift.updated_at),
@@ -557,6 +616,7 @@ async fn overview(State(panel): State<Panel>) -> ApiResult {
             row["likes"] = json!(entry.likes);
             row["joined_at"] = json!(entry.joined_at);
             row["out"] = json!(entry.out);
+            row["waiting"] = json!(waiting.contains(&entry.user));
             row
         })
         .collect::<Vec<_>>();
@@ -574,6 +634,9 @@ async fn overview(State(panel): State<Panel>) -> ApiResult {
         "posted": post_url.is_some(),
         "post_url": post_url,
         "actions": actions,
+        "first_draw_done": first_draw_done,
+        "first_draw_waiting": first_draw_waiting,
+        "needs_santa": (close_draw_done || reveal_started) && !waiting.is_empty(),
         "entrants": entrants,
         "pairs": pair_rows,
         "failures": failures,
@@ -681,6 +744,33 @@ async fn reassign(
     )
 }
 
+#[derive(Deserialize)]
+struct Splice {
+    pair_id: String,
+    entrant_id: String,
+}
+
+async fn splice(Extension(Caller(user)): Extension<Caller>, Json(body): Json<Splice>) -> ApiResult {
+    let pair = body
+        .pair_id
+        .parse::<i64>()
+        .ok()
+        .filter(|&id| id > 0)
+        .ok_or_else(|| ApiError::bad("Choose a pair."))?;
+    let entrant = body
+        .entrant_id
+        .parse::<u64>()
+        .ok()
+        .filter(|&id| id != 0)
+        .ok_or_else(|| ApiError::bad("Choose a waiting entrant."))?;
+    finish(
+        santa::splice(context()?, pair, entrant).await,
+        user,
+        "santa:splice",
+        &format!("Spliced member {entrant} into pair #{pair}."),
+    )
+}
+
 /// The activity log records the action, without any drawing links or notes.
 pub fn audit_entry(e: &super::super::AuditEntry) -> serde_json::Map<String, Value> {
     let label = match e.key.as_str() {
@@ -689,6 +779,7 @@ pub fn audit_entry(e: &super::super::AuditEntry) -> serde_json::Map<String, Valu
         "santa:nudge" => "Nudged Santas",
         "santa:reveal" => "Started the gift reveal",
         "santa:reassign" => "Reassigned a gift",
+        "santa:splice" => "Spliced an entrant into a pair",
         _ => "Updated Secret Santa",
     };
     serde_json::Map::from_iter([
@@ -746,13 +837,19 @@ mod tests {
         assert_eq!(clean_png(&png(1, 1001)), Err(InvalidPng::Dimensions));
     }
 
-    fn save_request(path: &str, png: &[u8]) -> Request<Body> {
+    fn save_request(path: &str, png: &[u8], spliced: bool) -> Request<Body> {
         let mut body = b"--test-boundary\r\nContent-Disposition: form-data; name=\"png\"; filename=\"gift.png\"\r\nContent-Type: image/png\r\n\r\n".to_vec();
         body.extend_from_slice(png);
         body.extend_from_slice(
             b"\r\n--test-boundary\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nHappy Christmas!\r\n\
-              --test-boundary\r\nContent-Disposition: form-data; name=\"show_ok\"\r\n\r\nfalse\r\n--test-boundary--\r\n",
+              --test-boundary\r\nContent-Disposition: form-data; name=\"show_ok\"\r\n\r\nfalse\r\n",
         );
+        if spliced {
+            body.extend_from_slice(
+                b"--test-boundary\r\nContent-Disposition: form-data; name=\"spliced\"\r\n\r\ntrue\r\n",
+            );
+        }
+        body.extend_from_slice(b"--test-boundary--\r\n");
         Request::post(format!("{path}/gift"))
             .header(
                 header::CONTENT_TYPE,
@@ -775,20 +872,30 @@ mod tests {
         store::open(workspace.path().to_str().unwrap()).unwrap();
         let db = store::db().unwrap();
         let now = Utc::now().timestamp();
-        let pair = {
+        let (pair, to_splice) = {
             let db = db.lock();
             db.join(4_001, "Mystery Santa", "Cider", now).unwrap();
             db.join(4_002, "Recipient", "Penguins", now).unwrap();
             db.join(4_003, "Other Person", "Presents", now).unwrap();
-            db.draw(&[(4_001, 4_002), (4_002, 4_003), (4_003, 4_001)], now)
-                .unwrap()
-                .into_iter()
-                .find(|p| p.giftee == 4_002)
-                .unwrap()
+            assert_eq!(
+                db.attempt_draw(
+                    None,
+                    "late 2026-12-10",
+                    &[(4_001, 4_002), (4_002, 4_003), (4_003, 4_001)],
+                    now,
+                )
+                .unwrap(),
+                store::DrawResult::Drawn
+            );
+            (
+                db.pair_for_giftee(4_002).unwrap().unwrap(),
+                db.pair_for_giftee(4_003).unwrap().unwrap(),
+            )
         };
         let app = super::super::tests::panel();
         let settings = [
             ("VIZIER_SANTA", "on"),
+            ("VIZIER_SANTA_FIRST_DRAW", "2099-12-10 21:00"),
             ("VIZIER_SANTA_SIGNUP_CLOSES", "2099-12-14 23:59"),
             ("VIZIER_SANTA_GIFTS_DUE", "2099-12-23 23:59"),
             ("VIZIER_SANTA_REVEAL", "2099-12-25 10:00"),
@@ -807,7 +914,7 @@ mod tests {
         }
         assert_eq!(
             app.clone()
-                .oneshot(save_request(&wrong, b"not an image"))
+                .oneshot(save_request(&wrong, b"not an image", false))
                 .await
                 .unwrap()
                 .status(),
@@ -829,7 +936,7 @@ mod tests {
         assert!(art.len() > 256 * 1024);
         let res = app
             .clone()
-            .oneshot(save_request(&path, &art))
+            .oneshot(save_request(&path, &art, false))
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
@@ -847,6 +954,33 @@ mod tests {
         let data: Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(data["gift"]["note"], "Happy Christmas!");
         assert_eq!(data["gift"]["show_ok"], false);
+
+        {
+            let db = db.lock();
+            db.join(4_004, "Late Entrant", "Paper stars", now).unwrap();
+            assert!(db.splice(4_004, Some(to_splice.id), now).unwrap());
+        }
+        let spliced_path = format!("/santa/{}", to_splice.token);
+        let state = get(&app, &format!("{spliced_path}/state")).await;
+        let data: Value =
+            serde_json::from_slice(&to_bytes(state.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(data["name"], "Late Entrant");
+        assert_eq!(data["spliced"], true);
+        let stale = app
+            .clone()
+            .oneshot(save_request(&spliced_path, &art, false))
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+        let data: Value =
+            serde_json::from_slice(&to_bytes(stale.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(data["error"], CHANGED);
+        let res = app
+            .clone()
+            .oneshot(save_request(&spliced_path, &art, true))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
 
         let thumb = format!("/api/santa/gift/{}", pair.id);
         assert_eq!(get(&app, &thumb).await.status(), StatusCode::UNAUTHORIZED);
@@ -871,7 +1005,7 @@ mod tests {
         assert_eq!(data["editable"], false);
         assert_eq!(
             app.clone()
-                .oneshot(save_request(&path, &art))
+                .oneshot(save_request(&path, &art, false))
                 .await
                 .unwrap()
                 .status(),
@@ -880,6 +1014,7 @@ mod tests {
         super::super::super::set_for_test("VIZIER_SANTA", Some("on"));
 
         let elapsed = [
+            ("VIZIER_SANTA_FIRST_DRAW", "2000-12-10 21:00"),
             ("VIZIER_SANTA_SIGNUP_CLOSES", "2000-12-14 23:59"),
             ("VIZIER_SANTA_GIFTS_DUE", "2000-12-23 23:59"),
             ("VIZIER_SANTA_REVEAL", "2000-12-25 10:00"),
@@ -889,7 +1024,7 @@ mod tests {
         }
         assert_eq!(
             app.clone()
-                .oneshot(save_request(&path, &art))
+                .oneshot(save_request(&path, &art, false))
                 .await
                 .unwrap()
                 .status(),
@@ -901,7 +1036,7 @@ mod tests {
 
         assert!(db.lock().claim(store::REVEAL_STARTED, now).unwrap());
         assert_eq!(
-            app.oneshot(save_request(&path, &art))
+            app.oneshot(save_request(&path, &art, false))
                 .await
                 .unwrap()
                 .status(),

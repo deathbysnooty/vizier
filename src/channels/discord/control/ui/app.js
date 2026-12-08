@@ -2909,59 +2909,106 @@
       return choose;
     }
 
+    function spliceButton(entrant, eligiblePairs) {
+      const ready = eligiblePairs.length > 0;
+      const choose = h('button', { class: 'btn sm', type: 'button', disabled: !ready,
+        dataset: ready ? { santaAction: '' } : null,
+        'aria-label': 'Splice ' + entrant.name + ' into a pair',
+        title: ready ? undefined : 'No eligible pairs' }, 'Splice into a pair');
+      choose.addEventListener('click', () => openPicker(choose, {
+        title: 'Choose a pair for ' + entrant.name,
+        placeholder: 'Search by Santa or giftee',
+        load: (q) => eligiblePairs.map((pair) => ({
+          pair, id: pair.id, label: pair.santa.name + ' → ' + pair.giftee.name,
+        })).filter((item) => item.label.toLowerCase().includes(q.toLowerCase())),
+        onPick: ({ pair }) => act('splice', {
+          title: 'Splice ' + entrant.name + ' into this pair?', icon: 'shuffle', confirm: 'Splice into a pair',
+          body: pair.santa.name + ' will keep their link and draw for ' + entrant.name + '. '
+            + entrant.name + ' will draw for ' + pair.giftee.name + '. The bot will DM both Santas.',
+        }, { pair_id: pair.id, entrant_id: entrant.id }),
+      }));
+      return choose;
+    }
+
     function draw(d) {
       clear(holder);
       if (d.settings_error) holder.appendChild(h('div', { class: 'banner inline', role: 'alert' }, icon('alert'), h('p', null, d.settings_error)));
       const dates = d.dates || {};
       const actions = d.actions || {};
-      const milestones = [['Sign-ups close', dates.signup_closes], ['Gifts due', dates.gifts_due],
-        ['Reveal', dates.reveal], ['Names out', dates.names_out]];
+      const milestones = [['First draw', santaDate(dates.first_draw)],
+        ['Evening draws', dates.late_draw_time ? dates.late_draw_time + ' IST' : '—'],
+        ['Next automatic draw', santaDate(dates.next_draw)], ['Sign-ups close', santaDate(dates.signup_closes)],
+        ['Gifts due', santaDate(dates.gifts_due)], ['Reveal', santaDate(dates.reveal)], ['Names out', santaDate(dates.names_out)]];
       const schedule = h('dl', { class: 'kv', style: 'padding:0' },
-        milestones.map(([label, time]) => [h('dt', null, label), h('dd', null, santaDate(time))]));
+        milestones.map(([label, time]) => [h('dt', null, label), h('dd', null, time)]));
       const phase = SANTA_PHASES[d.phase] || (d.enabled ? 'Check the schedule' : 'Off');
+      const drawPrompt = d.first_draw_done
+        ? 'Draw names for the waiting list?'
+        : 'Draw names for the first batch?';
+      const drawBody = d.first_draw_done
+        ? 'The bot will draw a separate cycle for the waiting entrants and DM their drawing links.'
+        : 'The bot will pair everyone signed up so far and DM their drawing links.';
       holder.appendChild(card('santa-phase', phase, null, [schedule,
+        d.first_draw_waiting ? h('p', { role: 'status' },
+          'The first draw had fewer than three eligible entrants.'
+          + (dates.next_draw == null ? '' : ' The bot will try again at the next scheduled draw.')) : null,
         h('div', { class: 'page-actions', style: 'justify-content:flex-start;margin-top:14px' },
           actionButton('post', actions.post, 'Post sign-up', 'message', 'Post Secret Santa sign-ups?', 'The bot will post the dates and sign-up buttons in the Secret Santa channel.'),
-          actionButton('draw', actions.draw, 'Draw names', 'shuffle', 'Draw names?', 'The bot will pair the entrants and send each Santa their drawing link. The first sent DM locks the draw.'),
+          actionButton('draw', actions.draw, 'Draw names', 'shuffle', drawPrompt, drawBody),
           actionButton('nudge', actions.nudge, 'Nudge', 'bell', 'Remind Santas now?', 'The bot will DM Santas who still need to save a gift and haven’t been nudged.'),
           actionButton('reveal', actions.reveal, 'Reveal now', 'eye', 'Reveal gifts now?', 'This closes the drawing page for edits, sends out the gifts and opens the server gallery.', true),
           d.post_url ? h('a', { class: 'btn ghost', href: d.post_url, target: '_blank', rel: 'noopener noreferrer' }, icon('external'), 'Open sign-up post') : null),
       ], { pad: true }));
 
       const entrants = d.entrants || [];
+      const pairs = d.pairs || [];
+      const eligiblePairs = pairs.filter((pair) => pair.splice_eligible);
+      const waiting = entrants.filter((e) => e.waiting);
+      if (d.needs_santa) {
+        const warning = waiting.length === 1 ? 'One entrant still needs a Santa.' : waiting.length + ' entrants still need a Santa.';
+        const hint = actions.splice && eligiblePairs.length
+          ? 'Choose an eligible pair from the entrant’s row.'
+          : actions.reveal ? 'No pair is available for splicing.' : '';
+        holder.appendChild(h('div', { class: 'banner inline', role: 'alert' },
+          icon('alert'), h('p', null, warning, hint ? ' ' + hint : '')));
+      }
       const active = entrants.filter((e) => !e.out).length;
-      const entrantRows = entrants.map((e) => h('div', { class: 'kalesh-row' },
+      const entrantRows = [...waiting, ...entrants.filter((e) => !e.waiting)].map((e) => h('div', { class: 'kalesh-row' },
         avatar(e.avatar, e.name, 'xs'),
         h('div', { class: 'kalesh-row-main' },
-          h('div', { class: 'kalesh-row-head' }, h('b', null, e.name), e.out ? h('span', { class: 'badge' }, 'Out') : null),
+          h('div', { class: 'kalesh-row-head' }, h('b', null, e.name),
+            e.out ? h('span', { class: 'badge' }, 'Out') : null,
+            e.waiting ? h('span', { class: 'badge' }, d.needs_santa ? 'Needs a Santa' : 'Waiting for a draw') : null),
           h('div', { class: 'kalesh-row-how' }, santaDate(e.joined_at)),
-          e.likes ? h('p', { style: 'margin:4px 0 0;white-space:pre-wrap;overflow-wrap:anywhere' }, e.likes) : null),
+          e.likes ? h('p', { style: 'margin:4px 0 0;white-space:pre-wrap;overflow-wrap:anywhere' }, e.likes) : null,
+          e.waiting && actions.splice ? h('div', { style: 'margin-top:4px' }, spliceButton(e, eligiblePairs)) : null),
         h('span', { class: 'chip mono' }, e.id)));
-      holder.appendChild(card('santa-entrants', 'Entrants', active + ' in · ' + (entrants.length - active) + ' out',
+      holder.appendChild(card('santa-entrants', 'Entrants', active + ' in · ' + waiting.length + ' waiting · ' + (entrants.length - active) + ' out',
         entrantRows.length ? h('div', { class: 'kalesh-rows' }, entrantRows) : h('p', { class: 'empty-small' }, 'Nobody has signed up yet.'),
         { cls: 'kalesh-card' }));
 
-      const pairs = d.pairs || [];
       if (pairs.length) {
         const rows = pairs.map((pair) => {
+          const batch = pair.batch ? pair.batch[0].toUpperCase() + pair.batch.slice(1) : '—';
           const src = '/api/santa/gift/' + encodeURIComponent(pair.id);
           const drawing = pair.gift_saved ? h('a', { href: src, target: '_blank', rel: 'noopener noreferrer' },
             h('img', { src, loading: 'lazy', width: 58, height: 58, alt: 'Saved drawing for ' + pair.giftee.name,
               style: 'display:block;object-fit:contain;background:white;border-radius:6px' })) : '—';
           return h('tr', null,
             h('td', null, santaMember(pair.santa)), h('td', null, santaMember(pair.giftee)),
+            h('td', null, batch),
             h('td', null, h('span', { class: 'badge' + (pair.dm_sent ? ' ok' : '') }, pair.dm_sent ? 'Sent' : 'Not sent')),
             h('td', null, h('span', { class: 'badge' + (pair.gift_saved ? ' ok' : '') }, pair.gift_saved ? 'Saved' : 'Waiting')),
             h('td', null, santaDate(pair.updated_at)), h('td', null, drawing),
             h('td', null, actions.reassign && !pair.gift_saved ? reassignButton(pair) : null));
         });
         holder.appendChild(card('santa-pairs', 'Pairings', plural(pairs.length, 'pair'),
-          santaTable(['Santa', 'Giftee', 'Task DM', 'Gift', 'Last saved', 'Drawing', 'Reassign'], rows)));
+          santaTable(['Santa', 'Giftee', 'Batch', 'Task DM', 'Gift', 'Last saved', 'Drawing', 'Reassign'], rows)));
       }
 
       const failures = d.failures || [];
       const dmRows = failures.map((failure) => h('tr', null, h('td', null, santaMember(failure.user)),
-        h('td', null, { assignment: 'Assignment', task: 'Assignment', nudge: 'Reminder', reveal: 'Gift reveal', names_out: 'Names out' }[failure.step] || failure.step),
+        h('td', null, { assignment: 'Assignment', change: 'Changed assignment', task: 'Assignment', nudge: 'Reminder', reveal: 'Gift reveal', names_out: 'Names out' }[failure.step] || failure.step),
         h('td', null, santaDate(failure.at)), h('td', { style: 'white-space:normal;min-width:12rem;overflow-wrap:anywhere' }, failure.reason)));
       holder.appendChild(card('santa-failures', 'DM failures', null, dmRows.length
         ? santaTable(['Member', 'Message', 'When', 'Reason'], dmRows)

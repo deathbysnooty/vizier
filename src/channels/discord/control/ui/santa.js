@@ -13,7 +13,7 @@
   const palette = byId("palette");
   const status = byId("status");
   const url = location.pathname;
-  const draftKey = `santa-draft:${url}`;
+  let draftKey = `santa-draft:${url}`;
   const historyLimit = 31;
   const white = "#ffffff";
   const requestOptions = { credentials: "omit", cache: "no-store" };
@@ -31,6 +31,7 @@
   let previous;
   let due = "";
   let editable = false;
+  let spliced = false;
   let busy = false;
   let draftTimer;
   let draftPending = false;
@@ -290,6 +291,7 @@
       form.append("png", png, "gift.png");
       form.append("note", note.value);
       form.append("show_ok", String(gallery.checked));
+      form.append("spliced", String(spliced));
       const res = await fetch(`${url}/gift`, { ...requestOptions, method: "POST", body: form });
       if (res.status === 404 || res.status === 409) editable = false;
       const data = await res.json().catch(() => null);
@@ -317,6 +319,8 @@
         return;
       }
       const data = await res.json();
+      spliced = data.spliced;
+      if (spliced) draftKey += ":spliced";
       byId("title").textContent = `For ${data.name}`;
       byId("likes").textContent = `They like: ${data.likes}`;
       byId("likes").hidden = !data.likes;

@@ -684,7 +684,7 @@ pub const NEWS: &[News] = &[News {
 }, News {
     id: "secret-santa-2026",
     title: "🎅 Secret Santa sign-ups are open",
-    body: "Join the Secret Santa post in {santa} and tell us three things you like. After the draw, the bot gives you one person to make a picture for. Use the drawing page on your phone or computer. You'll get your own gift on reveal day and can guess who made it. No house points, just for fun.",
+    body: "Join the Secret Santa post in {santa} and tell us three things you like. The first draw is scheduled for {santa_first_draw}. Late joiners are drawn every evening until sign-ups close on {santa_signup_closes}. You'll get one person to draw a picture for. Gifts are due on {santa_gifts_due}.",
 }];
 
 const SANTA_NEWS_ID: &str = "secret-santa-2026";
@@ -692,7 +692,8 @@ const SANTA_NEWS_ID: &str = "secret-santa-2026";
 /// Puts the live channel mentions into a note: `{sudoku}`, `{chess}`,
 /// `{anagram}`, `{guess}`, `{npat}`, `{duel}`, `{movie}`, `{geo}`, `{santa}`
 /// and `{scoreboard}` become `<#id>`, or a plain name when that channel isn't
-/// set, so a note never shows a broken link.
+/// set, so a note never shows a broken link. The Santa note also uses the live
+/// exchange dates.
 pub fn fill_channels(body: &str) -> String {
     let mention = |key: &str, name: &str| match super::control::id(key).filter(|id| *id != 0) {
         Some(id) => format!("<#{}>", id),
@@ -708,8 +709,30 @@ pub fn fill_channels(body: &str) -> String {
         .replace("{geo}", &mention("VIZIER_GEO_CHANNEL", "the geo channel"))
         .replace("{scoreboard}", &mention("VIZIER_SCOREBOARD_CHANNEL", "the game updates channel"));
     if filled.contains("{santa}") {
-        let room = super::santa::signup_channel().map_or_else(|| "**the Secret Santa channel**".into(), |id| format!("<#{id}>"));
-        filled.replace("{santa}", &room)
+        use super::santa;
+
+        let room = santa::signup_channel().map_or_else(
+            || "**the Secret Santa channel**".into(),
+            |id| format!("<#{id}>"),
+        );
+        let settings = santa::settings().ok();
+        let date = |timestamp: Option<i64>, default| {
+            timestamp.map_or_else(|| format!("{default} IST"), santa::date)
+        };
+        filled
+            .replace("{santa}", &room)
+            .replace(
+                "{santa_first_draw}",
+                &date(settings.map(|s| s.first_draw), santa::FIRST_DRAW_DEFAULT),
+            )
+            .replace(
+                "{santa_signup_closes}",
+                &date(settings.map(|s| s.signup_closes), santa::SIGNUP_DEFAULT),
+            )
+            .replace(
+                "{santa_gifts_due}",
+                &date(settings.map(|s| s.gifts_due), santa::DUE_DEFAULT),
+            )
     } else {
         filled
     }

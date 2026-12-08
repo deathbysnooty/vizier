@@ -2394,7 +2394,9 @@ pub fn sections() -> Vec<Section> {
             settings: vec![
                 setting("VIZIER_SANTA", "Secret Santa", "Enable the exchange and its scheduled deliveries.", Kind::Toggle, "off"),
                 setting("VIZIER_SANTA_CHANNEL", "Secret Santa channel", "Choose this before posting sign-ups. The gallery and names go to the same channel as the sign-up message.", Kind::Channel, ""),
+                setting("VIZIER_SANTA_FIRST_DRAW", "First draw", "Use YYYY-MM-DD HH:MM in India time (IST).", Kind::Text, super::super::santa::FIRST_DRAW_DEFAULT),
                 setting("VIZIER_SANTA_SIGNUP_CLOSES", "Sign-ups close", "Use YYYY-MM-DD HH:MM in India time (IST).", Kind::Text, super::super::santa::SIGNUP_DEFAULT),
+                setting("VIZIER_SANTA_LATE_DRAW_TIME", "Evening draw time", "Use HH:MM in India time (IST).", Kind::Text, super::super::santa::LATE_DRAW_TIME_DEFAULT),
                 setting("VIZIER_SANTA_GIFTS_DUE", "Gifts due", "Use YYYY-MM-DD HH:MM in India time (IST).", Kind::Text, super::super::santa::DUE_DEFAULT),
                 setting("VIZIER_SANTA_REVEAL", "Gift reveal", "Use YYYY-MM-DD HH:MM in India time (IST).", Kind::Text, super::super::santa::REVEAL_DEFAULT),
                 setting("VIZIER_SANTA_NAMES_OUT", "Names out", "Use YYYY-MM-DD HH:MM in India time (IST).", Kind::Text, super::super::santa::NAMES_DEFAULT),

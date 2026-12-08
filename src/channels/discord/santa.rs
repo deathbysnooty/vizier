@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use chrono::{DateTime, FixedOffset, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use rand::seq::SliceRandom;
 use serde::Serialize;
@@ -23,11 +23,15 @@ use serenity::all::{
 use serenity::http::{ErrorResponse, HttpError};
 use tokio::sync::Mutex;
 
-use super::santa_store::{self as store, NAMES_STARTED, Pair, Post, REVEAL_STARTED, Store};
+use super::santa_store::{
+    self as store, DrawResult, Entrant, NAMES_STARTED, Pair, Post, REVEAL_STARTED, Store,
+};
 use super::{awards, awards_card, control};
 use crate::{Result, error::VizierError};
 
-pub const SIGNUP_DEFAULT: &str = "2026-12-14 23:59";
+pub const FIRST_DRAW_DEFAULT: &str = "2026-12-10 21:00";
+pub const SIGNUP_DEFAULT: &str = "2026-12-18 23:59";
+pub const LATE_DRAW_TIME_DEFAULT: &str = "21:00";
 pub const DUE_DEFAULT: &str = "2026-12-23 23:59";
 pub const REVEAL_DEFAULT: &str = "2026-12-25 10:00";
 pub const NAMES_DEFAULT: &str = "2026-12-26 10:00";
@@ -36,7 +40,9 @@ const IST_SECONDS: i32 = 19_800;
 const DATE_FORMAT: &str = "%Y-%m-%d %H:%M";
 const NUDGE_LEAD: i64 = 48 * 60 * 60;
 const POST_ATTEMPT: &str = "signup-post";
-const SIGNUPS_CLOSED: &str = "signup-closed";
+pub const FIRST_DRAW_STEP: &str = "draw:first";
+const FINAL_DRAW_STEP: &str = "draw:final";
+pub const CLOSE_DRAW_DONE: &str = "draw:close-done";
 const NUDGE_REQUESTED: &str = "nudge-requested";
 const REVEAL_DONE: &str = "reveal-done";
 const NAMES_DONE: &str = "names-done";
@@ -51,6 +57,7 @@ const ID_PICK: &str = "santa:pick";
 const ID_LIKES: &str = "santa:likes:";
 const FILE: &str = "gift.png";
 const CLOSED: &str = "Sign-ups are closed.";
+const ALREADY_DRAWN: &str = "Your Secret Santa assignment has already been drawn.";
 const UNAVAILABLE: &str = "Secret Santa is unavailable right now. Please tell a mod.";
 
 static ACTION: Mutex<()> = Mutex::const_new(());
@@ -62,7 +69,9 @@ static EDIT_QUEUED: AtomicBool = AtomicBool::new(false);
 pub struct Settings {
     pub enabled: bool,
     pub channel: Option<u64>,
+    pub first_draw: i64,
     pub signup_closes: i64,
+    pub late_draw_time: NaiveTime,
     pub gifts_due: i64,
     pub reveal: i64,
     pub names_out: i64,
@@ -80,6 +89,23 @@ pub enum Phase {
     NamesOut,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrawStep {
+    First,
+    Evening(NaiveDate),
+    Final,
+}
+
+impl DrawStep {
+    fn key(self) -> String {
+        match self {
+            Self::First => FIRST_DRAW_STEP.into(),
+            Self::Evening(day) => format!("draw:late:{day}"),
+            Self::Final => FINAL_DRAW_STEP.into(),
+        }
+    }
+}
+
 impl Settings {
     pub fn phase(
         &self,
@@ -92,20 +118,68 @@ impl Settings {
             Phase::Off
         } else if names_started {
             Phase::NamesOut
+        } else if reveal_started || now >= self.reveal {
+            Phase::Revealed
         } else if !has_pairs {
-            if now < self.signup_closes {
+            if now < self.first_draw {
                 Phase::Signups
             } else {
                 Phase::AwaitingDraw
             }
-        } else if reveal_started || now >= self.reveal {
-            Phase::Revealed
         } else if now >= self.gifts_due {
             Phase::GiftsDue
         } else {
             Phase::Drawing
         }
     }
+
+    fn evening_on(&self, day: NaiveDate) -> i64 {
+        india_timestamp(day, self.late_draw_time)
+    }
+
+    fn scheduled_draw(&self, store: &Store, time: i64) -> Result<Option<(DrawStep, i64)>> {
+        if store.claimed(CLOSE_DRAW_DONE)? {
+            return Ok(None);
+        }
+        let final_draw = Some((DrawStep::Final, self.signup_closes));
+        if time >= self.signup_closes {
+            return Ok(final_draw);
+        }
+        let first_attempted = store.claimed(FIRST_DRAW_STEP)?;
+        if !first_attempted && !store.has_pairs()? {
+            return Ok(Some((DrawStep::First, self.first_draw)));
+        }
+        let mut day = india_day(time).max(india_day(self.first_draw));
+        loop {
+            let evening = self.evening_on(day);
+            if evening >= self.signup_closes {
+                return Ok(final_draw);
+            }
+            // The first automatic draw doubles as that evening's draw when the times coincide.
+            let overlaps_first = first_attempted && evening == self.first_draw;
+            let step = DrawStep::Evening(day);
+            if evening >= self.first_draw && !overlaps_first && !store.claimed(&step.key())? {
+                return Ok(Some((step, evening)));
+            }
+            let Some(tomorrow) = day.succ_opt() else {
+                return Ok(final_draw);
+            };
+            day = tomorrow;
+        }
+    }
+
+    pub fn next_draw(&self, store: &Store, now: i64) -> Result<Option<i64>> {
+        Ok(self.scheduled_draw(store, now)?.map(|(_, at)| at))
+    }
+}
+
+fn india_day(timestamp: i64) -> NaiveDate {
+    DateTime::from_timestamp(timestamp + i64::from(IST_SECONDS), 0)
+        .map_or(NaiveDate::MIN, |dt| dt.date_naive())
+}
+
+fn india_timestamp(day: NaiveDate, time: NaiveTime) -> i64 {
+    day.and_time(time).and_utc().timestamp() - i64::from(IST_SECONDS)
 }
 
 /// India has a fixed UTC+05:30 offset on all the event dates.
@@ -137,11 +211,24 @@ pub fn settings() -> Result<Settings> {
     let config = Settings {
         enabled: control::on("VIZIER_SANTA", false),
         channel: control::id("VIZIER_SANTA_CHANNEL").filter(|id| *id != 0),
+        first_draw: date_setting(
+            control::var("VIZIER_SANTA_FIRST_DRAW"),
+            FIRST_DRAW_DEFAULT,
+            "First draw",
+        )?,
         signup_closes: date_setting(
             control::var("VIZIER_SANTA_SIGNUP_CLOSES"),
             SIGNUP_DEFAULT,
             "Sign-ups close",
         )?,
+        late_draw_time: NaiveTime::parse_from_str(
+            control::var("VIZIER_SANTA_LATE_DRAW_TIME")
+                .as_deref()
+                .unwrap_or(LATE_DRAW_TIME_DEFAULT)
+                .trim(),
+            "%H:%M",
+        )
+        .map_err(|_| VizierError("Set Late draw time to a time like 21:00 (India time).".into()))?,
         gifts_due: date_setting(
             control::var("VIZIER_SANTA_GIFTS_DUE"),
             DUE_DEFAULT,
@@ -158,12 +245,14 @@ pub fn settings() -> Result<Settings> {
             "Names out",
         )?,
     };
-    if !(config.signup_closes < config.gifts_due
+    if !(config.first_draw < config.signup_closes
+        && config.signup_closes < config.gifts_due
         && config.gifts_due < config.reveal
         && config.reveal < config.names_out)
     {
         return Err(VizierError(
-            "Set the dates in order: sign-ups close, gifts due, reveal, then names out.".into(),
+            "Set the dates in order: first draw, sign-ups close, gifts due, reveal, then names out."
+                .into(),
         ));
     }
     Ok(config)
@@ -257,12 +346,13 @@ fn discord_failure(error: &DiscordError) -> String {
 fn sign_up_embed(config: &Settings, count: usize, status: &str) -> CreateEmbed {
     CreateEmbed::new().title("🎅 Secret Santa").color(0xb2303f).description(format!(
         concat!(
-            "Tell us three things you like when you sign up. After the draw, you'll get one person to make a picture for. ",
-            "Use the drawing page on your phone or computer, then open your gift on reveal day. You can guess who made it!\n\n",
-            "**Sign-ups close** {}\n**Gifts due** {}\n**Gift reveal** {}\n**Names out** {}\n\n",
+            "Sign up with three things you like. The bot will DM you who to draw a picture for.\n\n",
+            "**First draw** {}\nLate joiners are drawn every evening at {} IST until sign-ups close on {}.\n",
+            "**Gifts due** {}\n**Gift reveal** {}\n**Names out** {}\n\n",
             "No house points, just for fun.\n\n**{} in**{}",
         ),
-        date(config.signup_closes), date(config.gifts_due), date(config.reveal), date(config.names_out),
+        date(config.first_draw), config.late_draw_time.format("%H:%M"), date(config.signup_closes),
+        date(config.gifts_due), date(config.reveal), date(config.names_out),
         count, status,
     ))
 }
@@ -349,28 +439,9 @@ fn drawing_open(config: &Settings, store: &Store) -> Result<()> {
     Ok(())
 }
 
-pub async fn draw(ctx: &Context) -> Result<()> {
-    let _action = ACTION.lock().await;
-    let config = enabled()?;
-    panel_address()?;
-    if now() < config.signup_closes {
-        return Err(VizierError(
-            "Wait until sign-ups close to draw names.".into(),
-        ));
-    }
-    let db = db()?;
-    let (post, entrants) = {
-        let store = db.lock();
-        drawing_open(&config, &store)?;
-        if store.draw_locked()? {
-            return Err(VizierError(
-                "The draw is locked because an assignment has already gone out.".into(),
-            ));
-        }
-        (event_post(&store)?, store.entrants()?)
-    };
+async fn guild_entrants(ctx: &Context, post: &Post, entrants: Vec<Entrant>) -> Result<Vec<u64>> {
     let guild = GuildId::new(post.guild_id);
-    let members: Vec<Option<u64>> = stream::iter(entrants.into_iter().filter(|entry| !entry.out))
+    let members: Vec<Option<u64>> = stream::iter(entrants)
         .map(|entry| async move {
             match ctx.http.get_member(guild, UserId::new(entry.user)).await {
                 Ok(member) => Ok((!member.user.bot).then_some(entry.user)),
@@ -389,21 +460,154 @@ pub async fn draw(ctx: &Context) -> Result<()> {
         .buffer_unordered(6)
         .try_collect()
         .await?;
-    let pairs = cycle(members.into_iter().flatten().collect())?;
+    Ok(members.into_iter().flatten().collect())
+}
+
+fn draw_members(
+    store: &Store,
+    step: Option<DrawStep>,
+    members: &[u64],
+    time: i64,
+) -> Result<DrawResult> {
+    let assignments = if members.len() < 3 {
+        Vec::new()
+    } else {
+        cycle(members.to_vec())?
+    };
+    let key = step.map(DrawStep::key);
+    let day = match step {
+        Some(DrawStep::Evening(day)) => day,
+        _ => india_day(time),
+    };
+    store.attempt_draw(key.as_deref(), &format!("late {day}"), &assignments, time)
+}
+
+pub async fn draw(ctx: &Context) -> Result<()> {
+    let _action = ACTION.lock().await;
+    let config = enabled()?;
+    panel_address()?;
+    let db = db()?;
+    let (post, entrants) = {
+        let store = db.lock();
+        drawing_open(&config, &store)?;
+        (event_post(&store)?, store.waiting()?)
+    };
+    if entrants.len() < 3 {
+        return Err(VizierError(
+            "At least three members need to be in the draw.".into(),
+        ));
+    }
+    let members = guild_entrants(ctx, &post, entrants).await?;
     {
         let store = db.lock();
-        let config = enabled()?;
-        if now() < config.signup_closes {
+        drawing_open(&enabled()?, &store)?;
+        if draw_members(&store, None, &members, now())? != DrawResult::Drawn {
             return Err(VizierError(
-                "Wait until sign-ups close to draw names.".into(),
+                "At least three members still in the server need to be in the draw.".into(),
             ));
         }
-        drawing_open(&config, &store)?;
-        store.draw(&pairs, now())?;
     }
     queue_edit(ctx);
     kick(ctx);
     Ok(())
+}
+
+pub async fn splice(ctx: &Context, pair_id: i64, entrant_id: u64) -> Result<()> {
+    let _action = ACTION.lock().await;
+    let config = enabled()?;
+    panel_address()?;
+    let db = db()?;
+    let (post, entrant) = {
+        let store = db.lock();
+        drawing_open(&config, &store)?;
+        let entrant = store
+            .entrant(entrant_id)?
+            .filter(|entrant| !entrant.out)
+            .ok_or_else(|| VizierError("Choose someone who is waiting for the draw.".into()))?;
+        (event_post(&store)?, entrant)
+    };
+    if guild_entrants(ctx, &post, vec![entrant]).await?.is_empty() {
+        return Err(VizierError("That member has left the server.".into()));
+    }
+    {
+        let store = db.lock();
+        drawing_open(&enabled()?, &store)?;
+        store.splice(entrant_id, Some(pair_id), now())?;
+    }
+    queue_edit(ctx);
+    kick(ctx);
+    Ok(())
+}
+
+fn due_draw(
+    config: &Settings,
+    store: &Store,
+    time: i64,
+) -> Result<Option<(DrawStep, Vec<Entrant>)>> {
+    if time >= config.reveal || store.claimed(REVEAL_STARTED)? {
+        return Ok(None);
+    }
+    let Some((step, at)) = config.scheduled_draw(store, time)? else {
+        return Ok(None);
+    };
+    if time < at {
+        return Ok(None);
+    }
+    let mut entrants = store.waiting()?;
+    if matches!(step, DrawStep::Evening(_)) {
+        entrants.retain(|entrant| entrant.joined_at < at);
+    }
+    Ok(Some((step, entrants)))
+}
+
+async fn automatic_draw(ctx: &Context, config: &Settings, post: &Post, time: i64) -> Result<()> {
+    let db = db()?;
+    let due = due_draw(config, &db.lock(), time)?;
+    let Some((step, entrants)) = due else {
+        return Ok(());
+    };
+    let members = if step == DrawStep::Final || entrants.len() >= 3 {
+        guild_entrants(ctx, post, entrants).await?
+    } else {
+        Vec::new()
+    };
+    let store = db.lock();
+    drawing_open(&enabled()?, &store)?;
+    if members.len() >= 3
+        || (step == DrawStep::Final && !members.is_empty() && store.has_pairs()?)
+    {
+        panel_address()?;
+    }
+    let outcome = apply_scheduled_draw(&store, step, &members, time)?;
+    if outcome == DrawResult::Drawn || step == DrawStep::Final {
+        queue_edit(ctx);
+    }
+    Ok(())
+}
+
+fn apply_scheduled_draw(
+    store: &Store,
+    step: DrawStep,
+    members: &[u64],
+    time: i64,
+) -> Result<DrawResult> {
+    let outcome = draw_members(store, Some(step), members, time)?;
+    if outcome == DrawResult::TooFew && step == DrawStep::First {
+        tracing::info!(
+            "santa: first draw needs at least three sign-ups; waiting for the evening draw"
+        );
+    }
+    if step == DrawStep::Final {
+        if outcome != DrawResult::Drawn {
+            for &member in members {
+                if !store.splice(member, None, time)? {
+                    tracing::warn!(member, "santa: no eligible pair for a late entrant");
+                }
+            }
+        }
+        store.claim(CLOSE_DRAW_DONE, time)?;
+    }
+    Ok(outcome)
 }
 
 pub async fn reassign(ctx: &Context, pair_id: i64, member: u64) -> Result<()> {
@@ -455,15 +659,15 @@ pub async fn nudge(ctx: &Context) -> Result<()> {
         if db.pairs()?.is_empty() {
             return Err(VizierError("Draw names before sending a reminder.".into()));
         }
-        db.claim(NUDGE_REQUESTED, now())?;
+        db.update_step_time(NUDGE_REQUESTED, now())?;
     }
     kick(ctx);
     Ok(())
 }
 
 fn begin_reveal(store: &Store) -> Result<()> {
-    if store.pairs()?.is_empty() {
-        return Err(VizierError("Draw names before revealing the gifts.".into()));
+    if !store.has_pairs()? && store.waiting()?.is_empty() {
+        return Err(VizierError("No one has signed up for Secret Santa.".into()));
     }
     if !store.claim(REVEAL_STARTED, now())? {
         return Err(VizierError("The gift reveal has already started.".into()));
@@ -473,8 +677,17 @@ fn begin_reveal(store: &Store) -> Result<()> {
 
 pub async fn reveal(ctx: &Context) -> Result<()> {
     let _action = ACTION.lock().await;
-    enabled()?;
-    begin_reveal(&db()?.lock())?;
+    let config = enabled()?;
+    let time = now();
+    if time < config.signup_closes {
+        return Err(VizierError(
+            "Wait until sign-ups close to reveal gifts.".into(),
+        ));
+    }
+    let db = db()?;
+    let post = event_post(&db.lock())?;
+    automatic_draw(ctx, &config, &post, time).await?;
+    begin_reveal(&db.lock())?;
     queue_edit(ctx);
     kick(ctx);
     Ok(())
@@ -492,14 +705,22 @@ async fn update_post(ctx: &Context) -> Result<()> {
             return Ok(());
         };
         let count = store.entrants()?.iter().filter(|entry| !entry.out).count();
+        let has_pairs = store.has_pairs()?;
         let (rows, status) = if store.claimed(REVEAL_STARTED)? {
             (button(ID_GIFT, "🎁 My gift"), " · Gifts are ready")
-        } else if !store.pairs()?.is_empty() {
-            (button(ID_TASK, "🎁 My Santa task"), " · Names are drawn")
-        } else if now() >= config.signup_closes {
-            (sign_up_buttons(), " · Sign-ups closed")
+        } else if now() < config.signup_closes {
+            let mut rows = sign_up_buttons();
+            if has_pairs {
+                rows.extend(button(ID_TASK, "🎁 My Santa task"));
+            }
+            (rows, "")
         } else {
-            (sign_up_buttons(), "")
+            let rows = if has_pairs {
+                button(ID_TASK, "🎁 My Santa task")
+            } else {
+                Vec::new()
+            };
+            (rows, " · Sign-ups closed")
         };
         (post, count, rows, status)
     };
@@ -560,6 +781,19 @@ fn task_text(pair: &Pair, config: &Settings) -> String {
     )
 }
 
+fn assignment_text(pair: &Pair, config: &Settings) -> String {
+    if pair.change_notice {
+        format!(
+            "Change of plan 🎅 you're now Secret Santa for **{}** (they like {}). Same link.\n\nYour drawing is due {}.",
+            plain(&pair.giftee_name),
+            plain(&pair.likes),
+            date(config.gifts_due),
+        )
+    } else {
+        task_text(pair, config)
+    }
+}
+
 struct DeliveryFailure {
     text: String,
     rejected: bool,
@@ -607,7 +841,7 @@ async fn assignments(ctx: &Context, config: &Settings, pairs: &[Pair]) -> Result
             continue;
         }
         let message = CreateMessage::new()
-            .content(task_text(pair, config))
+            .content(assignment_text(pair, config))
             .flags(MessageFlags::SUPPRESS_EMBEDS)
             .components(vec![CreateActionRow::Buttons(vec![task_link(
                 &address, pair,
@@ -620,7 +854,12 @@ async fn assignments(ctx: &Context, config: &Settings, pairs: &[Pair]) -> Result
                 store.record_assignment(pair, Some(&error.text), now())?
             }
             Err(error) => {
-                store.record_dm(pair.id, pair.santa, "assignment", Some(&error.text), now())?
+                let kind = if pair.change_notice {
+                    "change"
+                } else {
+                    "assignment"
+                };
+                store.record_dm(pair.id, pair.santa, kind, Some(&error.text), now())?;
             }
         }
     }
@@ -645,14 +884,17 @@ async fn reminders(ctx: &Context, post: &Post, pairs: &[Pair]) -> Result<()> {
             if drawing_open(&config, &store).is_err() {
                 break;
             }
-            if now() < config.gifts_due - NUDGE_LEAD && !store.claimed(NUDGE_REQUESTED)? {
+            let automatic = now() >= config.gifts_due - NUDGE_LEAD;
+            let requested_at = store.step_time(NUDGE_REQUESTED)?;
+            if !automatic && requested_at.is_none() {
                 break;
             }
             let mut remaining = Vec::new();
             for pair in assignments {
-                if store
-                    .pair(pair.id)?
-                    .is_some_and(|live| live.token == pair.token)
+                if (automatic || requested_at.is_some_and(|at| pair.made_at <= at))
+                    && store
+                        .pair(pair.id)?
+                        .is_some_and(|live| live.token == pair.token && live.giftee == pair.giftee)
                     && store.gift(pair.id)?.is_none()
                 {
                     remaining.push(pair);
@@ -661,7 +903,6 @@ async fn reminders(ctx: &Context, post: &Post, pairs: &[Pair]) -> Result<()> {
             if remaining.is_empty() || !store.claim(&format!("nudge:{santa}"), now())? {
                 continue;
             }
-            store.claim(&format!("nudge-sending:{santa}"), now())?;
             remaining
         };
         let greeting = if now() >= config.gifts_due {
@@ -699,12 +940,7 @@ async fn reminders(ctx: &Context, post: &Post, pairs: &[Pair]) -> Result<()> {
             .flags(MessageFlags::SUPPRESS_EMBEDS)
             .components(vec![CreateActionRow::Buttons(links)]);
         let result = dm(ctx, santa, message).await;
-        let store = db.lock();
-        if !result.as_ref().is_err_and(|error| error.rejected) {
-            store.lock_draw(now())?;
-        }
-        store.unclaim(&format!("nudge-sending:{santa}"))?;
-        store.record_dm(
+        db.lock().record_dm(
             remaining[0].id,
             santa,
             "nudge",
@@ -849,7 +1085,10 @@ async fn drawing(pair: &Pair) -> Result<Drawing> {
     if let Some(present) = present {
         return Ok(present);
     }
-    let name = pair.giftee_name.clone();
+    fallback_drawing(pair.giftee_name.clone()).await
+}
+
+async fn fallback_drawing(name: String) -> Result<Drawing> {
     let png = tokio::task::spawn_blocking(move || christmas_card(&name))
         .await
         .map_err(|error| VizierError(format!("Couldn't render the Christmas card: {error}")))??;
@@ -881,6 +1120,25 @@ fn gift_text(present: &Drawing) -> String {
     )
 }
 
+fn gift_dm(present: &Drawing, post: &Post, can_guess: bool) -> CreateMessage {
+    let copy = format!(
+        "{}\n\nYou can also open it from [the Secret Santa post](https://discord.com/channels/{}/{}/{}).",
+        gift_text(present),
+        post.guild_id,
+        post.channel_id,
+        post.message_id
+    );
+    let message = CreateMessage::new()
+        .content(copy)
+        .flags(MessageFlags::SUPPRESS_EMBEDS)
+        .add_file(CreateAttachment::bytes(present.png.clone(), FILE));
+    if can_guess {
+        message.components(button(ID_GUESS, "Guess your Santa"))
+    } else {
+        message
+    }
+}
+
 async fn reveal_gifts(ctx: &Context, post: &Post, pairs: &[Pair]) -> Result<()> {
     for pair in pairs {
         if !control::on("VIZIER_SANTA", false) {
@@ -904,19 +1162,7 @@ async fn reveal_gifts(ctx: &Context, post: &Post, pairs: &[Pair]) -> Result<()> 
         }
         let present = drawing(pair).await?;
         if send_dm && db.lock().claim(&dm_key, now())? {
-            let copy = format!(
-                "{}\n\nYou can also open it from [the Secret Santa post](https://discord.com/channels/{}/{}/{}).",
-                gift_text(&present),
-                post.guild_id,
-                post.channel_id,
-                post.message_id
-            );
-            let message = CreateMessage::new()
-                .content(copy)
-                .components(button(ID_GUESS, "Guess your Santa"))
-                .flags(MessageFlags::SUPPRESS_EMBEDS)
-                .add_file(CreateAttachment::bytes(present.png.clone(), FILE));
-            let result = dm(ctx, pair.giftee, message).await;
+            let result = dm(ctx, pair.giftee, gift_dm(&present, post, true)).await;
             db.lock().record_dm(
                 pair.id,
                 pair.giftee,
@@ -943,7 +1189,34 @@ async fn reveal_gifts(ctx: &Context, post: &Post, pairs: &[Pair]) -> Result<()> 
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     }
-    db()?.lock().claim(REVEAL_DONE, now())?;
+    let db = db()?;
+    let leftovers = db.lock().waiting()?;
+    for entrant in leftovers {
+        if !control::on("VIZIER_SANTA", false) {
+            return Ok(());
+        }
+        let key = format!("reveal:unpaired:{}", entrant.user);
+        if db.lock().claimed(&key)? {
+            continue;
+        }
+        let present = match fallback_drawing(entrant.name).await {
+            Ok(present) => present,
+            Err(error) => {
+                db.lock()
+                    .record_fallback_dm(entrant.user, Some(&error.0), now())?;
+                continue;
+            }
+        };
+        if db.lock().claim(&key, now())? {
+            let result = dm(ctx, entrant.user, gift_dm(&present, post, false)).await;
+            db.lock().record_fallback_dm(
+                entrant.user,
+                result.as_ref().err().map(|error| error.text.as_str()),
+                now(),
+            )?;
+        }
+    }
+    db.lock().claim(REVEAL_DONE, now())?;
     Ok(())
 }
 
@@ -992,6 +1265,10 @@ fn names_message(pairs: &[(Pair, Option<u64>)]) -> CreateMessage {
 
 async fn publish_names(ctx: &Context, post: &Post, pairs: Vec<Pair>) -> Result<()> {
     let db = db()?;
+    if pairs.is_empty() {
+        db.lock().claim(NAMES_DONE, now())?;
+        return Ok(());
+    }
     let pairs = {
         let store = db.lock();
         pairs
@@ -1053,24 +1330,26 @@ async fn drive(ctx: &Context) -> Result<()> {
         if !config.enabled {
             return Ok(());
         }
-        let store = db.lock();
-        let Some(post) = store.post()? else {
+        let post = db.lock().post()?;
+        let Some(post) = post else {
             return Ok(());
         };
         let time = now();
-        if time >= config.signup_closes && store.claim(SIGNUPS_CLOSED, time)? {
-            queue_edit(ctx);
-        }
+        automatic_draw(ctx, &config, &post, time).await?;
+        let store = db.lock();
         let pairs = store.pairs()?;
-        if pairs.is_empty() {
-            return Ok(());
-        }
-        if time >= config.reveal && store.claim(REVEAL_STARTED, time)? {
+        if time >= config.reveal
+            && (!pairs.is_empty() || !store.waiting()?.is_empty())
+            && store.claim(REVEAL_STARTED, time)?
+        {
             queue_edit(ctx);
         }
         (config, post, pairs, store.claimed(REVEAL_STARTED)?)
     };
     if !revealing {
+        if pairs.is_empty() {
+            return Ok(());
+        }
         assignments(ctx, &config, &pairs).await?;
         let nudge_due =
             settings()?.gifts_due - NUDGE_LEAD <= now() || db.lock().claimed(NUDGE_REQUESTED)?;
@@ -1141,8 +1420,11 @@ fn at_post(post: &Post, guild: Option<GuildId>, channel: ChannelId, message: u64
         && message == post.message_id
 }
 
-fn can_sign_up(config: &Settings, store: &Store) -> Result<()> {
-    if now() >= config.signup_closes || !store.pairs()?.is_empty() {
+fn can_sign_up(config: &Settings, store: &Store, user: u64, time: i64) -> Result<()> {
+    if store.is_drawn(user)? {
+        return Err(VizierError(ALREADY_DRAWN.into()));
+    }
+    if time >= config.signup_closes || store.claimed(REVEAL_STARTED)? {
         return Err(VizierError(CLOSED.into()));
     }
     Ok(())
@@ -1165,8 +1447,8 @@ fn sign_up_response(
             "Use the Secret Santa sign-up post in the server.".into(),
         ));
     }
-    can_sign_up(&config, &store)?;
     let user = component.user.id.get();
+    can_sign_up(&config, &store, user, now())?;
     if joining {
         let mut field =
             CreateInputText::new(InputTextStyle::Paragraph, "3 things you like", "likes")
@@ -1328,7 +1610,26 @@ fn guess_response(
     )
 }
 
-fn lookup_gift(component: &ComponentInteraction) -> Result<(Pair, bool)> {
+enum RevealGift {
+    Assigned(Pair),
+    Fallback(Entrant),
+}
+
+fn gift_for(store: &Store, user: u64) -> Result<RevealGift> {
+    if let Some(pair) = store.pair_for_giftee(user)? {
+        return Ok(RevealGift::Assigned(pair));
+    }
+    if !store.is_drawn(user)?
+        && let Some(entrant) = store.entrant(user)?.filter(|entrant| !entrant.out)
+    {
+        return Ok(RevealGift::Fallback(entrant));
+    }
+    Err(VizierError(
+        "There isn't a Secret Santa gift for you this time.".into(),
+    ))
+}
+
+fn lookup_gift(component: &ComponentInteraction) -> Result<(RevealGift, bool)> {
     let config = enabled()?;
     let store = db()?.lock();
     let post = event_post(&store)?;
@@ -1346,13 +1647,12 @@ fn lookup_gift(component: &ComponentInteraction) -> Result<(Pair, bool)> {
         return Err(VizierError("Gifts haven't been revealed yet.".into()));
     }
     let user = component.user.id.get();
-    let pair = store
-        .pair_for_giftee(user)?
-        .ok_or_else(|| VizierError("There isn't a Secret Santa gift for you this time.".into()))?;
-    let can_guess = now() < config.names_out
+    let gift = gift_for(&store, user)?;
+    let can_guess = matches!(gift, RevealGift::Assigned(_))
+        && now() < config.names_out
         && !store.claimed(NAMES_STARTED)?
         && store.guess_for(user)?.is_none();
-    Ok((pair, can_guess))
+    Ok((gift, can_guess))
 }
 
 async fn gift_response(ctx: &Context, component: &ComponentInteraction) {
@@ -1361,8 +1661,11 @@ async fn gift_response(ctx: &Context, component: &ComponentInteraction) {
         return;
     }
     let result = async {
-        let (pair, can_guess) = lookup_gift(component)?;
-        let present = drawing(&pair).await?;
+        let (gift, can_guess) = lookup_gift(component)?;
+        let present = match gift {
+            RevealGift::Assigned(pair) => drawing(&pair).await?,
+            RevealGift::Fallback(entrant) => fallback_drawing(entrant.name).await?,
+        };
         let mut response = EditInteractionResponse::new()
             .content(gift_text(&present))
             .allowed_mentions(CreateAllowedMentions::new())
@@ -1408,7 +1711,44 @@ pub async fn on_component(ctx: &Context, component: &ComponentInteraction) {
     }
 }
 
-fn save_likes(modal: &ModalInteraction) -> Result<()> {
+fn signup_confirmation(config: &Settings, store: &Store, time: i64) -> Result<String> {
+    let mut text = "You're in! Your likes are saved. 🎅".to_string();
+    if !store.has_pairs()? {
+        return Ok(text);
+    }
+    let today = india_day(time);
+    let tomorrow = today.succ_opt().unwrap_or(today);
+    let search_from = if time >= config.evening_on(today) {
+        india_timestamp(tomorrow, NaiveTime::MIN)
+    } else {
+        time
+    };
+    text.push_str(&format!(
+        " Names are drawn every evening at {} IST.",
+        config.late_draw_time.format("%H:%M")
+    ));
+    match config.scheduled_draw(store, search_from)? {
+        Some((DrawStep::Evening(day), _)) if day == today => {
+            text.push_str(" You'll get your person tonight if at least three people are waiting.");
+        }
+        Some((DrawStep::Evening(day), _)) if day == tomorrow => {
+            text.push_str(
+                " You'll get your person tomorrow evening if at least three people are waiting.",
+            );
+        }
+        Some((DrawStep::Final, at)) => {
+            text.push_str(&format!(
+                " The final draw is when sign-ups close on {}.",
+                date(at)
+            ));
+        }
+        Some((_, at)) => text.push_str(&format!(" The next draw is {}.", date(at))),
+        None => (),
+    }
+    Ok(text)
+}
+
+fn save_likes(modal: &ModalInteraction) -> Result<String> {
     let config = enabled()?;
     let store = db()?.lock();
     let post = event_post(&store)?;
@@ -1422,7 +1762,9 @@ fn save_likes(modal: &ModalInteraction) -> Result<()> {
             "Use the Secret Santa sign-up post in the server.".into(),
         ));
     }
-    can_sign_up(&config, &store)?;
+    let user = modal.user.id.get();
+    let time = now();
+    can_sign_up(&config, &store, user, time)?;
     let likes = modal
         .data
         .components
@@ -1442,10 +1784,10 @@ fn save_likes(modal: &ModalInteraction) -> Result<()> {
         .member
         .as_ref()
         .map_or_else(|| modal.user.display_name(), |member| member.display_name());
-    if !store.join(modal.user.id.get(), name, likes, now())? {
-        return Err(VizierError(CLOSED.into()));
+    if !store.join(user, name, likes, time)? {
+        return Err(VizierError(ALREADY_DRAWN.into()));
     }
-    Ok(())
+    signup_confirmation(&config, &store, time)
 }
 
 pub async fn on_modal(ctx: &Context, modal: &ModalInteraction) {
@@ -1453,10 +1795,7 @@ pub async fn on_modal(ctx: &Context, modal: &ModalInteraction) {
     if result.is_ok() {
         queue_edit(ctx);
     }
-    let text = result.map_or_else(
-        |error| error.0,
-        |()| "You're in! Your likes are saved. 🎅".into(),
-    );
+    let text = result.unwrap_or_else(|error| error.0);
     if let Err(error) = modal
         .create_response(&ctx.http, CreateInteractionResponse::Message(whisper(text)))
         .await
@@ -1470,6 +1809,36 @@ mod tests {
     use std::collections::{HashMap, HashSet};
 
     use super::*;
+
+    fn event_settings() -> Settings {
+        Settings {
+            enabled: true,
+            channel: None,
+            first_draw: parse_date(FIRST_DRAW_DEFAULT).unwrap(),
+            signup_closes: parse_date(SIGNUP_DEFAULT).unwrap(),
+            late_draw_time: NaiveTime::parse_from_str(LATE_DRAW_TIME_DEFAULT, "%H:%M").unwrap(),
+            gifts_due: parse_date(DUE_DEFAULT).unwrap(),
+            reveal: parse_date(REVEAL_DEFAULT).unwrap(),
+            names_out: parse_date(NAMES_DEFAULT).unwrap(),
+        }
+    }
+
+    // Exercise the scheduler and durable draw without Discord's guild-membership lookup.
+    fn tick(settings: &Settings, store: &Store, time: i64) -> Option<DrawResult> {
+        let (step, entrants) = due_draw(settings, store, time).unwrap()?;
+        let members: Vec<_> = entrants.into_iter().map(|entrant| entrant.user).collect();
+        Some(apply_scheduled_draw(store, step, &members, time).unwrap())
+    }
+
+    fn join(store: &Store, users: impl IntoIterator<Item = u64>, time: i64) {
+        for user in users {
+            assert!(
+                store
+                    .join(user, &format!("Member {user}"), "Books", time)
+                    .unwrap()
+            );
+        }
+    }
 
     #[test]
     fn the_draw_is_one_cycle_for_every_supported_size() {
@@ -1499,12 +1868,20 @@ mod tests {
 
     #[test]
     fn settings_dates_use_india_time() {
-        let utc = DateTime::parse_from_rfc3339("2026-12-14T18:29:00Z")
+        let utc = DateTime::parse_from_rfc3339("2026-12-18T18:29:00Z")
             .unwrap()
             .timestamp();
         assert_eq!(parse_date(SIGNUP_DEFAULT), Some(utc));
-        assert_eq!(parse_date("2026-12-14 23:59 IST"), Some(utc));
-        assert_eq!(date(utc), "14 Dec 2026 at 23:59 IST");
+        assert_eq!(parse_date("2026-12-18 23:59 IST"), Some(utc));
+        assert_eq!(date(utc), "18 Dec 2026 at 23:59 IST");
+        assert_eq!(
+            parse_date(FIRST_DRAW_DEFAULT),
+            Some(
+                DateTime::parse_from_rfc3339("2026-12-10T15:30:00Z")
+                    .unwrap()
+                    .timestamp()
+            ),
+        );
         assert_eq!(parse_date("2026-02-30 10:00"), None);
         assert_eq!(parse_date("2026-12-14 23:59 UTC"), None);
     }
@@ -1512,12 +1889,12 @@ mod tests {
     #[test]
     fn phases_follow_the_clock_and_persisted_reveal() {
         let settings = Settings {
-            enabled: true,
-            channel: None,
-            signup_closes: 10,
+            first_draw: 10,
+            signup_closes: 15,
             gifts_due: 20,
             reveal: 30,
             names_out: 40,
+            ..event_settings()
         };
         assert_eq!(settings.phase(9, false, false, false), Phase::Signups);
         assert_eq!(settings.phase(10, false, false, false), Phase::AwaitingDraw);
@@ -1534,6 +1911,162 @@ mod tests {
             .phase(40, true, true, true),
             Phase::Off
         );
+    }
+
+    #[test]
+    fn automatic_first_draw_only_runs_once() {
+        let workspace = tempfile::tempdir().unwrap();
+        let store = Store::in_memory(workspace.path()).unwrap();
+        let settings = event_settings();
+        let first = settings.first_draw;
+        join(&store, 1..=3, first - 1);
+        assert_eq!(settings.next_draw(&store, first - 1).unwrap(), Some(first));
+        assert_eq!(tick(&settings, &store, first - 1), None);
+        assert_eq!(tick(&settings, &store, first), Some(DrawResult::Drawn));
+        let original = store.pairs().unwrap();
+        assert_eq!(original.len(), 3);
+        assert!(original.iter().all(|pair| pair.batch == "first"));
+        join(&store, 4..=6, first + 1);
+        assert_eq!(tick(&settings, &store, first + 30), None);
+        assert_eq!(store.pairs().unwrap(), original);
+        assert_eq!(
+            settings.next_draw(&store, first + 30).unwrap(),
+            Some(first + 86_400)
+        );
+    }
+
+    #[test]
+    fn too_few_at_first_draw_wait_until_the_next_evening() {
+        let workspace = tempfile::tempdir().unwrap();
+        let store = Store::in_memory(workspace.path()).unwrap();
+        let settings = event_settings();
+        let first = settings.first_draw;
+        join(&store, 1..=2, first - 1);
+        assert_eq!(tick(&settings, &store, first), Some(DrawResult::TooFew));
+        assert!(store.claimed(FIRST_DRAW_STEP).unwrap());
+        assert!(!store.has_pairs().unwrap());
+        join(&store, [3], first + 1);
+        assert_eq!(tick(&settings, &store, first + 86_399), None);
+        assert_eq!(
+            tick(&settings, &store, first + 86_400),
+            Some(DrawResult::Drawn)
+        );
+        assert!(
+            store
+                .pairs()
+                .unwrap()
+                .iter()
+                .all(|pair| pair.batch == "first")
+        );
+    }
+
+    #[test]
+    fn evening_cutoff_and_confirmation_follow_ist() {
+        let workspace = tempfile::tempdir().unwrap();
+        let store = Store::in_memory(workspace.path()).unwrap();
+        let settings = event_settings();
+        let first = settings.first_draw;
+        let evening = first + 86_400;
+        join(&store, 1..=3, first - 1);
+        tick(&settings, &store, first);
+        join(&store, 4..=5, evening - 1);
+        join(&store, [6], evening + 1);
+        let before = signup_confirmation(&settings, &store, evening - 1).unwrap();
+        let after = signup_confirmation(&settings, &store, evening + 1).unwrap();
+        assert!(before.contains("21:00 IST") && before.contains("tonight"));
+        assert!(after.contains("21:00 IST") && after.contains("tomorrow evening"));
+        assert_eq!(
+            tick(&settings, &store, evening + 10),
+            Some(DrawResult::TooFew)
+        );
+        assert_eq!(
+            tick(&settings, &store, evening + 86_400),
+            Some(DrawResult::Drawn)
+        );
+        assert_eq!(store.pairs().unwrap()[3].batch, "late 2026-12-12");
+    }
+
+    #[test]
+    fn sign_up_close_draws_one_last_batch_before_splicing() {
+        let workspace = tempfile::tempdir().unwrap();
+        let store = Store::in_memory(workspace.path()).unwrap();
+        let settings = event_settings();
+        join(&store, 1..=3, settings.first_draw - 1);
+        tick(&settings, &store, settings.first_draw);
+        let original = store.pairs().unwrap();
+        assert_eq!(
+            tick(&settings, &store, settings.signup_closes - 3600),
+            Some(DrawResult::TooFew),
+        );
+        join(&store, 4..=6, settings.signup_closes - 1);
+        assert_eq!(tick(&settings, &store, settings.signup_closes - 1), None);
+        assert_eq!(
+            tick(&settings, &store, settings.signup_closes),
+            Some(DrawResult::Drawn)
+        );
+        let pairs = store.pairs().unwrap();
+        assert_eq!(&pairs[..3], original.as_slice());
+        assert!(
+            pairs[3..]
+                .iter()
+                .all(|pair| pair.batch == "late 2026-12-18")
+        );
+        assert!(store.waiting().unwrap().is_empty());
+        assert_eq!(tick(&settings, &store, settings.signup_closes + 1), None);
+    }
+
+    #[tokio::test]
+    async fn reveal_includes_a_fallback_for_an_undrawn_entrant() {
+        let workspace = tempfile::tempdir().unwrap();
+        let store = Store::in_memory(workspace.path()).unwrap();
+        let settings = event_settings();
+        join(&store, 1..=3, settings.first_draw - 1);
+        tick(&settings, &store, settings.first_draw);
+        let pairs = store.pairs().unwrap();
+        for pair in &pairs[..2] {
+            assert_eq!(
+                store
+                    .save_gift(
+                        &pair.token,
+                        b"gift",
+                        "",
+                        false,
+                        settings.first_draw + 1,
+                        settings.reveal
+                    )
+                    .unwrap(),
+                store::SaveGift::Saved,
+            );
+        }
+        join(&store, 4..=6, settings.signup_closes - 1);
+        assert!(store.leave(6).unwrap());
+        assert_eq!(
+            tick(&settings, &store, settings.signup_closes),
+            Some(DrawResult::TooFew)
+        );
+        assert!(store.claimed(CLOSE_DRAW_DONE).unwrap());
+        assert_eq!(
+            store
+                .pair_for_token(&pairs[2].token)
+                .unwrap()
+                .unwrap()
+                .giftee,
+            4
+        );
+        begin_reveal(&store).unwrap();
+        assert!(store.claimed(REVEAL_STARTED).unwrap());
+        assert!(matches!(
+            gift_for(&store, 2).unwrap(),
+            RevealGift::Assigned(_)
+        ));
+        let RevealGift::Fallback(entrant) = gift_for(&store, 5).unwrap() else {
+            panic!("Expected a fallback card recipient");
+        };
+        assert_eq!(store.waiting().unwrap(), vec![entrant.clone()]);
+        let drawing = fallback_drawing(entrant.name).await.unwrap();
+        assert!(!drawing.from_santa && !drawing.show_ok);
+        assert!(image::load_from_memory(&drawing.png).is_ok());
+        assert!(gift_for(&store, 6).is_err());
     }
 
     #[test]
