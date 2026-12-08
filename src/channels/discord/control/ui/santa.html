@@ -147,7 +147,10 @@
     #gif { display: block; width: 100%; padding: 8px; margin: 5px 0; }
     .hint { color: var(--muted); font-size: .85rem; }
     .gallery { display: flex; align-items: center; gap: 7px; margin: 12px 0; }
-    .gallery input { width: 19px; height: 19px; margin: 0; accent-color: var(--evergreen); }
+    /* On/off buttons instead of checkboxes: link scanners take a lone checkbox for a fake "verify you are human" box. */
+    button.toggle { display: inline-flex; align-items: center; gap: 7px; }
+    button.toggle::before { content: ""; width: 15px; height: 15px; border: 2px solid var(--evergreen); border-radius: 3px; flex: none; }
+    button.toggle[aria-pressed="true"]::before { content: "✓"; background: var(--evergreen); color: #fff; font-size: 12px; line-height: 12px; text-align: center; }
     #save, #place-items { color: #fff; background: var(--evergreen); border-color: var(--evergreen); font-weight: 700; }
     #save { width: 100%; }
     #status { margin: 10px 0 0; font-size: .9rem; color: var(--muted); }
@@ -206,8 +209,8 @@
                   <option value="monospace">Monospace</option>
                 </select>
               </label>
-              <label><input type="checkbox" id="text-bold"> Bold</label>
-              <label><input type="checkbox" id="text-outline"> Outline</label>
+              <button type="button" class="toggle" id="text-bold" aria-pressed="true">Bold</button>
+              <button type="button" class="toggle" id="text-outline" aria-pressed="false">Outline</button>
             </div>
             <div id="text-colours"></div>
             <div class="tools">
@@ -251,7 +254,7 @@
               <input type="url" id="gif" aria-describedby="gif-hint">
               <p id="gif-hint" class="hint">Paste a Tenor or Giphy link</p>
             </div>
-            <label class="gallery"><input type="checkbox" id="gallery" checked> OK to show in the server gallery</label>
+            <button type="button" class="toggle gallery" id="gallery" aria-pressed="true">OK to show in the server gallery</button>
             <button type="button" id="save">Save gift</button>
           </div>
         </fieldset>

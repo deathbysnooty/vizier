@@ -29,6 +29,17 @@
   const note = byId("note");
   const gif = byId("gif");
   const gallery = byId("gallery");
+  // On/off buttons that behave like checkboxes (.checked plus a "change" event).
+  for (const el of [textBold, textOutline, gallery]) {
+    Object.defineProperty(el, "checked", {
+      get: () => el.getAttribute("aria-pressed") === "true",
+      set: on => el.setAttribute("aria-pressed", String(Boolean(on))),
+    });
+    el.addEventListener("click", () => {
+      el.checked = !el.checked;
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  }
   const color = byId("color");
   const palette = byId("palette");
   const status = byId("status");
