@@ -681,10 +681,16 @@ pub const NEWS: &[News] = &[News {
     id: "daily-posts-2026-09",
     title: "🗞️ Something to read, twice a day",
     body: "Nine channels now get a post from the bot at **11:00** and **19:00**:\n\n\u{2022} <#1551291423394111599> a true story from history, mostly Indian\n\u{2022} <#1518241428231426098> behind-the-scenes stories and film/TV news\n\u{2022} <#1539692322726613065> the tech or AI story worth knowing\n\u{2022} <#1523780873496035328> mind-blowing music stories\n\u{2022} <#1520362506596520028> a sher (mostly Urdu), translated and explained\n\u{2022} <#1522910442861887498> a story about a book or writer\n\u{2022} <#1519318756420096070> new games and the stories behind classics\n\u{2022} <#1526595367716655104> a sports roundup, cricket and football first\n\u{2022} <#1525136885112897698> a quote to get you moving\n\nEvery story comes from a real source - a Wikipedia article or a news report - linked on the card, and it is fact-checked against that source before it goes up. Poems and quotes always name who wrote them.",
+}, News {
+    id: "secret-santa-2026",
+    title: "🎅 Secret Santa sign-ups are open",
+    body: "Join the Secret Santa post in {santa} and tell us three things you like. After the draw, the bot gives you one person to make a picture for. Use the drawing page on your phone or computer. You'll get your own gift on reveal day and can guess who made it. No house points, just for fun.",
 }];
 
+const SANTA_NEWS_ID: &str = "secret-santa-2026";
+
 /// Puts the live channel mentions into a note: `{sudoku}`, `{chess}`,
-/// `{anagram}`, `{guess}`, `{npat}`, `{duel}`, `{movie}`, `{geo}`
+/// `{anagram}`, `{guess}`, `{npat}`, `{duel}`, `{movie}`, `{geo}`, `{santa}`
 /// and `{scoreboard}` become `<#id>`, or a plain name when that channel isn't
 /// set, so a note never shows a broken link.
 pub fn fill_channels(body: &str) -> String {
@@ -692,7 +698,7 @@ pub fn fill_channels(body: &str) -> String {
         Some(id) => format!("<#{}>", id),
         None => format!("**{}**", name),
     };
-    body.replace("{sudoku}", &mention("VIZIER_SUDOKU_CHANNEL", "the sudoku channel"))
+    let filled = body.replace("{sudoku}", &mention("VIZIER_SUDOKU_CHANNEL", "the sudoku channel"))
         .replace("{chess}", &mention("VIZIER_CHESS_CHANNEL", "the chess channel"))
         .replace("{anagram}", &mention("VIZIER_ANAGRAM_CHANNEL", "the anagrams channel"))
         .replace("{guess}", &mention("VIZIER_GUESS_CHANNEL", "the guess-the-word channel"))
@@ -700,12 +706,20 @@ pub fn fill_channels(body: &str) -> String {
         .replace("{duel}", &mention("VIZIER_DUEL_CHANNEL", "the Letter Duel channel"))
         .replace("{movie}", &mention("VIZIER_MOVIE_CHANNEL", "the guess-the-movie channel"))
         .replace("{geo}", &mention("VIZIER_GEO_CHANNEL", "the geo channel"))
-        .replace("{scoreboard}", &mention("VIZIER_SCOREBOARD_CHANNEL", "the game updates channel"))
+        .replace("{scoreboard}", &mention("VIZIER_SCOREBOARD_CHANNEL", "the game updates channel"));
+    if filled.contains("{santa}") {
+        let room = super::santa::signup_channel().map_or_else(|| "**the Secret Santa channel**".into(), |id| format!("<#{id}>"));
+        filled.replace("{santa}", &room)
+    } else {
+        filled
+    }
 }
 
 /// The oldest available note nobody has been told about yet.
-fn next_news(done: &[String], tempvc_configured: bool) -> Option<&'static News> {
-    NEWS.iter().find(|n| (n.id != TEMPVC_NEWS_ID || tempvc_configured) && !done.iter().any(|d| d == n.id))
+fn next_news(done: &[String], tempvc_configured: bool, santa_open: bool) -> Option<&'static News> {
+    NEWS.iter().find(|n| (n.id != TEMPVC_NEWS_ID || tempvc_configured)
+        && (n.id != SANTA_NEWS_ID || santa_open)
+        && !done.iter().any(|d| d == n.id))
 }
 
 // --- when a batch is ready ------------------------------------------------------------------
@@ -915,7 +929,7 @@ async fn retry(ctx: &Context) -> bool {
 async fn news(ctx: &Context, channels: &[u64]) -> bool {
     let mut done = list(NEWS_DONE);
     let tempvc_configured = control::on("VIZIER_TEMPVC", false) && !control::ids("VIZIER_TEMPVC_HUBS").is_empty();
-    let Some(entry) = next_news(&done, tempvc_configured) else {
+    let Some(entry) = next_news(&done, tempvc_configured, super::santa::signups_are_live()) else {
         return false;
     };
     let post = Post::new(entry.title, &fill_channels(entry.body));
@@ -1194,10 +1208,10 @@ mod tests {
             assert!(!filled.contains('{'), "{} still has a channel mark in it:\n{}", note.id, filled);
             assert!(note.body.chars().count() <= NEWS_LIMIT, "{} is too long", note.id);
         }
-        let first = next_news(&[], true).expect("a seeded note");
+        let first = next_news(&[], true, true).expect("a seeded note");
         assert_eq!(first.id, NEWS[0].id);
         let done: Vec<String> = NEWS.iter().map(|n| n.id.to_string()).collect();
-        assert!(next_news(&done, true).is_none());
+        assert!(next_news(&done, true, true).is_none());
         // Ids are stable and unique, or a note would go out twice.
         let mut ids: Vec<&str> = NEWS.iter().map(|n| n.id).collect();
         ids.sort_unstable();
@@ -1208,8 +1222,8 @@ mod tests {
     #[test]
     fn temp_voice_release_note_waits_until_configured() {
         let done = NEWS.iter().filter(|n| n.id != TEMPVC_NEWS_ID).map(|n| n.id.to_string()).collect::<Vec<_>>();
-        assert!(next_news(&done, false).is_none());
-        assert_eq!(next_news(&done, true).map(|n| n.id), Some(TEMPVC_NEWS_ID));
+        assert!(next_news(&done, false, false).is_none());
+        assert_eq!(next_news(&done, true, false).map(|n| n.id), Some(TEMPVC_NEWS_ID));
     }
 
     #[test]

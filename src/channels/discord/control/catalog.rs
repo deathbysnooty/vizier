@@ -2387,6 +2387,21 @@ pub fn sections() -> Vec<Section> {
             )],
         },
         Section {
+            id: "santa",
+            title: "Secret Santa",
+            icon: "🎅",
+            about: "Members sign up, then draw a picture for someone else. The bot delivers the gifts and opens guessing before it shares the names.",
+            settings: vec![
+                setting("VIZIER_SANTA", "Secret Santa", "Enable the exchange and its scheduled deliveries.", Kind::Toggle, "off"),
+                setting("VIZIER_SANTA_CHANNEL", "Secret Santa channel", "Choose this before posting sign-ups. The gallery and names go to the same channel as the sign-up message.", Kind::Channel, ""),
+                setting("VIZIER_SANTA_SIGNUP_CLOSES", "Sign-ups close", "Use YYYY-MM-DD HH:MM in India time (IST).", Kind::Text, super::super::santa::SIGNUP_DEFAULT),
+                setting("VIZIER_SANTA_GIFTS_DUE", "Gifts due", "Use YYYY-MM-DD HH:MM in India time (IST).", Kind::Text, super::super::santa::DUE_DEFAULT),
+                setting("VIZIER_SANTA_REVEAL", "Gift reveal", "Use YYYY-MM-DD HH:MM in India time (IST).", Kind::Text, super::super::santa::REVEAL_DEFAULT),
+                setting("VIZIER_SANTA_NAMES_OUT", "Names out", "Use YYYY-MM-DD HH:MM in India time (IST).", Kind::Text, super::super::santa::NAMES_DEFAULT),
+            ],
+            commands: vec![],
+        },
+        Section {
             id: "confessions",
             title: "Confessions",
             icon: "🤫",

@@ -2,7 +2,7 @@
 //! otherwise.
 //!
 //! Every page the panel serves (`index.html`, `app.js`, the sudoku, chess and
-//! Letter Duel pages) is built into the binary with `include_str!`, so a release always has
+//! Letter Duel and Secret Santa pages) is built into the binary with `include_str!`, so a release always has
 //! a complete panel. That also meant a one-line change to a stylesheet needed a
 //! full release and a restart. So each of those files is looked for first in
 //! `<workspace>/.runtime/ui/` — the same runtime directory control.db and the
@@ -40,6 +40,8 @@ pub const NAMES: &[&str] = &[
     "index.html",
     "puzzle.html",
     "puzzle.js",
+    "santa.html",
+    "santa.js",
     "sudoku.css",
     "sudoku.html",
     "sudoku.js",

@@ -385,6 +385,7 @@ mod msglog;
 mod posts;
 mod profiles;
 mod rules;
+mod santa;
 mod scorers;
 mod search;
 mod signups;
@@ -1219,6 +1220,7 @@ pub fn router(panel: Panel) -> Router {
         .route("/deepdive/summarise", post(deepdive::summarise))
         .route("/deepdives", get(deepdives::list))
         .route("/signups", get(signups::list))
+        .merge(santa::admin_routes())
         // The Month page: where the egg week stands, and the two writes a mod
         // needs - the hatch (with a dry run) and the cravings.
         .route("/month", get(monthly::overview))
@@ -1269,6 +1271,7 @@ pub fn router(panel: Panel) -> Router {
         .merge(chess::routes())
         .merge(puzzle::routes())
         .merge(duel::routes())
+        .merge(santa::routes())
         .nest("/api", api)
         .fallback(|| async { (StatusCode::NOT_FOUND, "Not found") })
         .layer(axum::extract::DefaultBodyLimit::max(256 * 1024))
@@ -2038,6 +2041,8 @@ async fn audit(State(panel): State<Panel>, Query(q): Query<AuditQuery>) -> ApiRe
                 obj.extend(monthly::audit_entry(e));
             } else if e.key.starts_with("signups:") || e.key.starts_with("signup:") {
                 obj.extend(signups::audit_entry(e));
+            } else if e.key.starts_with("santa:") {
+                obj.extend(santa::audit_entry(e));
             } else if e.key.starts_with("confessions:") || e.key.starts_with("confess:") {
                 obj.extend(confessions::audit_entry(e));
             } else if e.key.starts_with("invites:") {

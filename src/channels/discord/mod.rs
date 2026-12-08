@@ -72,6 +72,9 @@ mod rumor_store;
 // The sign-up button: /signup, the two buttons, and the sheet they fill.
 mod signup;
 mod signup_store;
+// Secret Santa: one exchange, from the sign-up card to the Christmas reveal.
+mod santa;
+mod santa_store;
 // Anonymous confessions: the panel, the review queue, and the numbered posts.
 pub(crate) mod confess;
 pub(crate) mod love_bank;
@@ -302,6 +305,9 @@ impl VizierChannel for DiscordChannelReader {
         // rather than swallow an answer.
         if let Err(err) = signup_store::open(&self.deps.config.workspace) {
             tracing::error!("signup: store not opened ({}) - the sign-up buttons will refuse every press", err);
+        }
+        if let Err(err) = santa_store::open(&self.deps.config.workspace) {
+            tracing::error!(%err, "santa: store could not be opened");
         }
         // Confessions: who sent what, what a mod decided, and the panel message
         // to move. Not opening means every button refuses rather than losing
@@ -1698,6 +1704,7 @@ impl EventHandler for Handler {
         weekly::spawn(ctx.clone(), self.1.clone(), self.0.clone());
         // Daily topic posts: each topic channel's card at its times.
         daily::spawn(ctx.clone(), self.1.clone(), self.0.clone());
+        santa::spawn(ctx.clone());
         // /ship's nightly sheets: one row of counts per active member, rebuilt
         // in the small hours so a ship never has to read the whole log itself.
         ship_sheet::spawn(ctx.clone());
@@ -2162,6 +2169,10 @@ if let Err(e) = Command::set_global_commands(&ctx.http, commands).await {
                 signup::on_component(&ctx, component).await;
                 return;
             }
+            if santa::owns(&id) {
+                santa::on_component(&ctx, component).await;
+                return;
+            }
             // The same for the confessions panel and the review buttons: a
             // review embed from last week is still decidable after a restart.
             if gate::owns_component(&id) {
@@ -2359,6 +2370,10 @@ if let Err(e) = Command::set_global_commands(&ctx.http, commands).await {
 
         // Reply modal submitted: send it back the way it came.
         if let Interaction::Modal(ref modal) = interaction {
+            if santa::owns(&modal.data.custom_id) {
+                santa::on_modal(&ctx, modal).await;
+                return;
+            }
             if rumor::handle_modal(&ctx, modal, &self.1.storage, &self.0).await {
                 return;
             }
