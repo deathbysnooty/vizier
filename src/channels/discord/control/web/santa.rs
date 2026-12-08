@@ -43,6 +43,8 @@ const CHANGED: &str = "Your giftee has changed. Reload this page to see your new
 /// Mounted on the outer panel router, without panel cookies or sign-in.
 pub fn routes() -> Router<Panel> {
     Router::new()
+        .route("/santa/practice", get(practice_page))
+        .route("/santa/practice/state", get(practice_state))
         .route("/santa/{token}", get(page))
         .route("/santa/{token}/state", get(state))
         .route(
@@ -145,29 +147,55 @@ fn valid_token(token: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
 }
 
+/// The practice page: the real drawing page with a made-up person, for trying
+/// the tools on a phone before the draw. Nothing is stored; the page itself
+/// refuses to send a save.
+async fn practice_page() -> Response {
+    canvas_page()
+}
+
+async fn practice_state() -> Response {
+    let due = santa::settings().map(|s| santa::date(s.gifts_due)).unwrap_or_default();
+    private(
+        Json(json!({
+            "name": "a practice person",
+            "likes": "cats, chai, rainy days",
+            "due": due,
+            "editable": true,
+            "closed": null,
+            "spliced": false,
+            "practice": true,
+            "gift": null,
+        }))
+        .into_response(),
+    )
+}
+
 async fn page(Path(token): Path<String>) -> Response {
     let Some(db) = store::db().filter(|_| valid_token(&token)) else {
         return unknown();
     };
     match db.lock().pair_for_token(&token) {
-        Ok(Some(_)) => {
-            let mut res = Response::new(super::text_body(ui::file("santa.html", PAGE_HTML)));
-            res.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("text/html; charset=utf-8"),
-            );
-            res.headers_mut().insert(
-                header::CONTENT_SECURITY_POLICY,
-                HeaderValue::from_static(
-                    "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; \
-                     frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
-                ),
-            );
-            private(res)
-        }
+        Ok(Some(_)) => canvas_page(),
         Ok(None) => unknown(),
         Err(err) => public_error(err),
     }
+}
+
+fn canvas_page() -> Response {
+    let mut res = Response::new(super::text_body(ui::file("santa.html", PAGE_HTML)));
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    res.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; \
+             frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        ),
+    );
+    private(res)
 }
 
 struct CanvasState {
@@ -930,6 +958,22 @@ mod tests {
         assert_eq!(data["name"], "Recipient");
         assert_eq!(data["likes"], "Penguins");
         assert!(!data.to_string().contains("Mystery Santa"));
+
+        // The practice page opens with a made-up person and can never store anything.
+        assert_eq!(get(&app, "/santa/practice").await.status(), StatusCode::OK);
+        let practice = get(&app, "/santa/practice/state").await;
+        let raw = to_bytes(practice.into_body(), 4096).await.unwrap();
+        let data: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(data["practice"], true);
+        assert!(data["gift"].is_null());
+        assert_eq!(
+            app.clone()
+                .oneshot(save_request("/santa/practice", b"not an image", false))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
         assert!(!data.to_string().contains(&pair.token));
 
         let art = png(400, 400);

@@ -33,6 +33,7 @@
   let editable = false;
   let spliced = false;
   let busy = false;
+  let practice = false;
   let draftTimer;
   let draftPending = false;
   let draftWarning = false;
@@ -292,6 +293,10 @@
       form.append("note", note.value);
       form.append("show_ok", String(gallery.checked));
       form.append("spliced", String(spliced));
+      if (practice) {
+        message("Practice page: nothing is saved here. Your real link comes after the draw.", "good");
+        return;
+      }
       const res = await fetch(`${url}/gift`, { ...requestOptions, method: "POST", body: form });
       if (res.status === 404 || res.status === 409) editable = false;
       const data = await res.json().catch(() => null);
@@ -320,6 +325,7 @@
       }
       const data = await res.json();
       spliced = data.spliced;
+      practice = data.practice === true;
       if (spliced) draftKey += ":spliced";
       byId("title").textContent = `For ${data.name}`;
       byId("likes").textContent = `They like: ${data.likes}`;
