@@ -571,6 +571,7 @@
       navItem('#/deepdives', icon('flask'), 'Deep dives'),
       navItem('#/topics', icon('tag'), 'Topics'),
       navItem('#/automod', icon('shield'), 'Moderation'),
+      navItem('#/modcases', icon('shield'), 'Mod cases'),
       navItem('#/left', icon('userminus'), 'Left the server', S.status && S.status.left_recently ? h('span', { class: 'nav-count', 'aria-label': plural(S.status.left_recently, 'member') + ' left recently', 'data-tip': 'Left in the last ' + ((S.status && S.status.left_days) || 30) + ' days' }, String(S.status.left_recently)) : null),
       navItem('#/invites', icon('userplus'), 'Invites'),
       navItem('#/signups', icon('check'), 'Sign-ups'),
@@ -635,6 +636,7 @@
       ['Confessions', '#/confessions', 'message', 'Every anonymous confession and reply: its number, when it came, whether it was approved or rejected, who sent it, who decided and the text'],
       ['Confessions waiting', '#/confessions?status=pending', 'clock', 'Confessions nobody has approved or rejected yet'],
       ['Moderation', '#/automod', 'shield', 'Spam the bot removed, and messages it has asked a moderator to look at'],
+      ['Mod cases', '#/modcases', 'shield', 'Warnings, timeouts, bans and other moderator actions'],
       ['Possibly AI flags', '#/automod?kind=ai', 'bot', 'Messages that might have been written by an AI — flagged only, never deleted'],
       ['Insights', '#/insights', 'spark', 'Who replies to whom, duos, back-and-forths'],
       ['Scorers today', '#/houses/scorers', 'zap', 'Today’s points and daily limits'],
@@ -786,6 +788,7 @@
       case 'santa': renderSanta(page); break;
       case 'confessions': renderConfessions(page, r.q); break;
       case 'automod': renderAutomod(page, r.q); break;
+      case 'modcases': renderModCases(page, r.q); break;
       case 'settings': renderSettings(page); break;
       default: renderOverview(page);
     }
@@ -1116,6 +1119,11 @@
     page.appendChild(h('div', { class: 'section-title' }, h('h2', null, 'Features'), h('span', null, switchable + ' with an on/off switch')));
     const grid = h('div', { class: 'features' });
     st.sections.forEach((s) => grid.appendChild(featureCard(s)));
+    grid.appendChild(h('div', { class: 'feature' },
+      h('div', { class: 'feature-top' }, h('span', { class: 'emoji', 'aria-hidden': 'true' }, '🛡️'),
+        h('div', { class: 'grow' }, h('a', { href: '#/modcases' }, 'Mod cases'),
+          h('span', { class: 'meta' }, 'Warnings, timeouts and bans'))),
+      h('div', { class: 'feature-foot' }, h('a', { class: 'open-link', href: '#/modcases' }, 'Open cases', icon('right')))));
     page.appendChild(grid);
 
     const changes = h('ul', { class: 'changes' });
@@ -4273,6 +4281,180 @@
       if (!holder.isConnected) return;
       clear(holder).appendChild(h('div', { class: 'card empty' }, icon('user'), h('h3', null, e.status === 404 ? 'Nothing for this member' : 'Couldn’t load this inviter'), h('p', null, e.message)));
     });
+  }
+
+  // --- mod cases ----------------------------------------------------------------------
+
+  function modCaseIdPicker(label, current, onPick) {
+    const button = h('button', { class: 'picker-btn', type: 'button', 'aria-haspopup': 'listbox', 'aria-label': label });
+    const empty = 'Any ' + label.toLowerCase();
+    const draw = (person) => {
+      clear(button);
+      append(button, [person ? avatar(person.avatar, person.name, 'xs') : icon(current ? 'user' : 'users'),
+        h('span', { class: 'value' + (current ? '' : ' placeholder') }, current ? (person ? person.name : label + ' ' + current) : empty),
+        icon('chevron')]);
+    };
+    draw(null);
+    if (current) memberById(current).then((person) => { if (button.isConnected) draw(person); });
+    button.addEventListener('click', () => openPicker(button, {
+      title: label, placeholder: 'Search by name or paste a Discord ID', debounce: 180,
+      load: async (query) => {
+        const q = query.trim();
+        const people = await memberItems(q);
+        if (!q) people.unshift({ id: '', label: empty, lead: icon('users') });
+        if (/^[1-9]\d{0,19}$/.test(q) && !people.some((p) => p.id === q)) {
+          people.unshift({ id: q, label: 'Use ID ' + q, lead: icon('user') });
+        }
+        return people;
+      },
+      onPick: (item) => onPick(item.id),
+    }));
+    return button;
+  }
+
+  function renderModCases(page, query) {
+    document.title = 'Mod cases · Loduchand';
+    const filters = {
+      member: query.get('member') || '', moderator: query.get('moderator') || '', kind: query.get('kind') || '',
+    };
+    const currentPage = Math.max(1, Number.parseInt(query.get('page'), 10) || 1);
+    const params = (values, pageNumber) => {
+      const p = new URLSearchParams();
+      Object.keys(values).forEach((key) => { if (values[key]) p.set(key, values[key]); });
+      if (pageNumber > 1) p.set('page', pageNumber);
+      return p.toString();
+    };
+    const go = (over, pageNumber = 1) => {
+      const qs = params(Object.assign({}, filters, over), pageNumber);
+      navigate('#/modcases' + (qs ? '?' + qs : ''));
+    };
+    const refresh = h('button', { class: 'btn', type: 'button', onclick: load }, icon('restart'), 'Refresh');
+    page.appendChild(pageHead('Mod cases', null, [
+      sectionById('modcmd') ? h('a', { class: 'btn', href: '#/s/modcmd' }, icon('sliders'), 'Settings') : null,
+      refresh,
+    ]));
+    const summary = h('div', null);
+    page.appendChild(summary);
+
+    const kind = h('select', { class: 'select', style: 'width:auto;min-width:10rem', 'aria-label': 'Case kind', disabled: true,
+      onchange: () => go({ kind: kind.value }) }, h('option', { value: '' }, 'Any kind'));
+    page.appendChild(h('div', { class: 'card msg-search' }, h('div', { class: 'msg-search-filters' },
+      modCaseIdPicker('Member', filters.member, (member) => go({ member })),
+      modCaseIdPicker('Moderator', filters.moderator, (moderator) => go({ moderator })), kind,
+      Object.values(filters).some(Boolean) ? h('button', { class: 'btn ghost', type: 'button', onclick: () => go({ member: '', moderator: '', kind: '' }) }, 'Clear filters') : null)));
+
+    const holder = h('div', { class: 'card', 'aria-live': 'polite' });
+    page.appendChild(holder);
+    let busy = false;
+    function setBusy(value) {
+      busy = value;
+      refresh.disabled = value;
+      holder.querySelectorAll('button[data-case-action]').forEach((button) => { button.disabled = value; });
+    }
+
+    function linkedPerson(person, filter) {
+      const qs = params({ [filter]: person.id }, 1);
+      return h('div', null,
+        h('a', { href: '#/modcases?' + qs, title: 'Filter by ' + person.name }, person.name),
+        h('div', { class: 'sub' }, person.id));
+    }
+
+    function table(columns, rows) {
+      return h('div', { class: 'table-wrap' }, h('table', { class: 'mini-table' },
+        h('thead', null, h('tr', null, columns.map((column) => h('th', { scope: 'col' }, column)))),
+        h('tbody', null, rows)));
+    }
+
+    function draw(data) {
+      clear(summary);
+      const s = data.summary;
+      const moderators = s.moderators.map((person) => h('tr', null,
+        h('td', null, linkedPerson(person, 'moderator')), h('td', { class: 'num' }, numberFmt.format(person.count))));
+      append(summary, [h('div', { class: 'tiles' },
+        tile('Active temp bans', 'shield', numberFmt.format(s.active_temp_bans)),
+        tile('Active timeouts', 'clock', numberFmt.format(s.active_timeouts)),
+        tile('Warnings this month', 'alert', numberFmt.format(s.warnings_this_month))),
+      card('modcases-moderators', 'Cases per moderator', 'Last 30 days', moderators.length
+        ? table(['Moderator', 'Cases'], moderators)
+        : h('div', { class: 'pad sub' }, 'No cases in the last 30 days.'))]);
+
+      clear(kind);
+      append(kind, [h('option', { value: '' }, 'Any kind'), data.kinds.map((item) => h('option', { value: item.id }, item.label))]);
+      kind.value = filters.kind;
+      kind.disabled = false;
+
+      clear(holder);
+      if (data.results.length) {
+        holder.appendChild(table(['#', 'When (IST)', 'Kind', 'Member', 'Moderator', 'Reason', 'Duration / expiry', 'Status', 'Actions'], data.results.map(caseRow)));
+      } else {
+        holder.appendChild(h('div', { class: 'empty' }, icon('shield'), h('h3', null, 'No cases on this page')));
+      }
+
+      const pageCount = Math.max(1, Math.ceil(data.total / data.limit));
+      holder.appendChild(h('div', { class: 'msg-foot' },
+        h('button', { class: 'btn sm', type: 'button', disabled: data.page <= 1, onclick: () => go({}, data.page - 1) }, 'Previous'),
+        h('span', null, 'Page ' + data.page + ' of ' + pageCount + ' · ' + plural(data.total, 'case')),
+        h('button', { class: 'btn sm', type: 'button', disabled: data.page >= pageCount, onclick: () => go({}, data.page + 1) }, 'Next')));
+    }
+
+    function caseRow(row) {
+      const date = (ts) => h('time', { datetime: iso(ts), title: fmtFull.format(new Date(ts * 1000)) + ' IST' }, when(ts));
+      const action = (actionName, label) => h('button', {
+        class: 'btn sm', type: 'button', dataset: { caseAction: '' },
+        'aria-label': label + ' for case #' + row.id, onclick: () => act(row, actionName, label),
+      }, label);
+      return h('tr', null,
+        h('td', null, '#' + row.id), h('td', null, date(row.created_at)),
+        h('td', null, row.kind_label, row.related_case_id ? h('div', { class: 'sub' }, 'Case #' + row.related_case_id) : null),
+        h('td', null, linkedPerson(row.member, 'member')),
+        h('td', null, linkedPerson(row.moderator, 'moderator')),
+        h('td', { style: 'white-space:pre-wrap;min-width:12rem;overflow-wrap:anywhere' }, row.reason || '—',
+          row.dm_delivered === false ? h('div', { class: 'sub' }, 'DM failed') : null),
+        h('td', null, row.duration_label || (row.kind === 'ban' ? 'Permanent' : '—'),
+          row.expires_at !== null ? h('div', { class: 'sub' }, date(row.expires_at)) : null),
+        h('td', null, h('span', { class: 'badge' + (row.can_lift || row.can_unwarn ? ' on' : '') }, row.status)),
+        h('td', null, h('div', { class: 'row gap wrap' }, action('reason', 'Edit reason'),
+          row.can_unwarn ? action('unwarn', 'Remove warning') : null,
+          row.can_lift ? action('lift', row.kind === 'ban' ? 'Unban' : 'Lift timeout') : null)));
+    }
+
+    async function load() {
+      if (busy || !holder.isConnected) return;
+      clear(holder).appendChild(h('div', { class: 'cup-loading', role: 'status' }, h('span', { class: 'spinner' }), 'Loading mod cases…'));
+      setBusy(true);
+      try {
+        const data = await api('GET', '/modcases?' + params(filters, currentPage));
+        if (holder.isConnected) draw(data);
+      } catch (err) {
+        if (holder.isConnected) clear(holder).appendChild(h('div', { class: 'empty', role: 'alert' },
+          icon('alert'), h('h3', null, 'Couldn’t load mod cases'), h('p', null, err.message)));
+      } finally { setBusy(false); }
+    }
+
+    async function act(row, action, label) {
+      if (busy || !holder.isConnected) return;
+      const reason = action === 'reason' ? h('textarea', {
+        class: 'textarea', rows: 4, maxlength: 800, value: row.reason, 'aria-label': 'Case reason',
+      }) : null;
+      const confirmed = await confirmDialog({ title: label + ' for case #' + row.id + '?',
+        body: reason ? h('div', null, row.has_log_post ? h('p', null, 'This also updates the case’s mod-log post.') : null, reason)
+          : row.member.name + ' · ' + row.kind_label,
+        confirm: reason ? 'Save reason' : label, danger: !reason, icon: reason ? 'edit' : 'shield' });
+      if (!confirmed || busy || !holder.isConnected) return;
+      const text = reason && reason.value.trim();
+      if (reason && !text) { toast('Enter a reason.', 'error'); return; }
+      if (text && Array.from(text).length > 400) { toast('Keep the reason to 400 characters.', 'error'); return; }
+      setBusy(true);
+      try {
+        const result = await api('POST', '/modcases/' + row.id + '/' + action, reason ? { reason: text } : undefined);
+        toast(result.message);
+        refreshAudit();
+      } catch (err) { toast(err.message, 'error'); }
+      finally { setBusy(false); }
+      await load();
+    }
+
+    load();
   }
 
   // --- moderation ---------------------------------------------------------------------

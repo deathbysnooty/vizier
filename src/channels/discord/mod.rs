@@ -58,6 +58,8 @@ mod tempvc_panel;
 mod tempvc_store;
 mod msglog;
 mod msglog_gone;
+mod modcmd;
+mod modcmd_store;
 mod member_facts;
 mod message_text;
 mod roast;
@@ -308,6 +310,9 @@ impl VizierChannel for DiscordChannelReader {
         }
         if let Err(err) = santa_store::open(&self.deps.config.workspace) {
             tracing::error!(%err, "santa: store could not be opened");
+        }
+        if let Err(err) = modcmd_store::open(&self.deps.config.workspace) {
+            tracing::error!(%err, "mod cases: store could not be opened");
         }
         // Confessions: who sent what, what a mod decided, and the panel message
         // to move. Not opening means every button refuses rather than losing
@@ -1705,6 +1710,7 @@ impl EventHandler for Handler {
         // Daily topic posts: each topic channel's card at its times.
         daily::spawn(ctx.clone(), self.1.clone(), self.0.clone());
         santa::spawn(ctx.clone());
+        modcmd::spawn(ctx.clone());
         // /ship's nightly sheets: one row of counts per active member, rebuilt
         // in the small hours so a ship never has to read the whole log itself.
         ship_sheet::spawn(ctx.clone());
@@ -2026,6 +2032,7 @@ impl EventHandler for Handler {
         // carries the other dozen as subcommands and those cost nothing against
         // Discord's hundred.
         commands.extend(marriage_cmd::builders());
+        commands.push(modcmd::builder());
         
 // While the Cup is paused the house and points commands come off the list
 // entirely - a command nobody can use is worse than no command, because
@@ -2187,6 +2194,10 @@ if let Err(e) = Command::set_global_commands(&ctx.http, commands).await {
             // button's own id, so a restart cannot orphan an offer.
             if marriage_cmd::owns_component(&id) {
                 marriage_cmd::on_component(&ctx, component).await;
+                return;
+            }
+            if modcmd::owns_component(&id) {
+                modcmd::on_component(&ctx, component).await;
                 return;
             }
             if id.starts_with("qstyle:") || id.starts_with("qsave:") {
@@ -2404,6 +2415,10 @@ if let Err(e) = Command::set_global_commands(&ctx.http, commands).await {
                 confess::on_modal(&ctx, modal).await;
                 return;
             }
+            if modcmd::owns_component(&modal.data.custom_id) {
+                modcmd::on_modal(&ctx, modal).await;
+                return;
+            }
             if let Some(orig_id) = modal.data.custom_id.strip_prefix("lrmodal:") {
                 let body = modal
                     .data
@@ -2484,6 +2499,10 @@ if let Err(e) = Command::set_global_commands(&ctx.http, commands).await {
             // Control panel: /panel sends an admin a one-use sign-in link.
             if matches!(command.data.name.as_str(), "marry" | "divorce" | "family" | "love") {
                 marriage_cmd::on_command(&ctx, &command).await;
+                return;
+            }
+            if command.data.name == modcmd::COMMAND {
+                modcmd::on_command(&ctx, &command).await;
                 return;
             }
             if command.data.name == "panel" {
@@ -4207,7 +4226,14 @@ if let Err(e) = Command::set_global_commands(&ctx.http, commands).await {
 
 #[cfg(test)]
 mod paused_commands_tests {
-    use super::{PAUSED_OFF, RETIRED_COMMANDS};
+    use super::{MONTH_OFF, PAUSED_OFF, RETIRED_COMMANDS};
+
+    #[test]
+    fn moderation_survives_the_month_and_cup_pause() {
+        assert!(!MONTH_OFF.contains(&super::modcmd::COMMAND));
+        assert!(!PAUSED_OFF.contains(&super::modcmd::COMMAND));
+        assert!(!RETIRED_COMMANDS.contains(&super::modcmd::COMMAND));
+    }
 
     /// The cards outlive the Cup: people keep their collections and go on
     /// trading, so those commands must never be taken off the list.

@@ -1501,6 +1501,7 @@ pub fn store() {
         super::super::super::duel_words::open(dir.path().to_str().unwrap());
         // Automatic moderation, with a few flags to draw the Moderation page.
         super::super::super::automod_store::start(dir.path().to_str().unwrap()).expect("automod store");
+        super::super::super::modcmd_store::open(dir.path().to_str().unwrap()).expect("mod cases store");
         // The Kalesh page's detections and summaries.
         super::super::super::kalesh_store::open(dir.path().to_str().unwrap()).expect("kalesh store");
         // Invite tracking, with three weeks of joins to draw the Invites page.
@@ -4652,6 +4653,243 @@ async fn the_moderation_page_is_admin_only_and_every_look_is_logged() {
     assert_eq!(mine.len(), 1, "{audit}");
     assert_eq!(mine[0]["label"], "Looked at the moderation flags");
     assert_eq!(mine[0]["change"], "last 7 days · possibly AI");
+}
+
+// --- mod cases ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn modcases_filters_and_pages_case_history() {
+    use super::super::super::modcmd_store::{Kind, NewCase, db};
+
+    let app = panel();
+    let session = session_for(ADMIN);
+    let (warning, timeout) = {
+        let mut db = db().unwrap().lock();
+        let mut draft = NewCase {
+            guild_id: 900,
+            kind: Kind::Warn,
+            target_id: 21_101,
+            target_name: "Stored member name".into(),
+            moderator_id: 21_201,
+            moderator_name: "Stored moderator name".into(),
+            reason: "Case reason".into(),
+            created_at: chrono::Utc::now().timestamp(),
+            duration_secs: None,
+            dm_delivered: Some(false),
+            related_case_id: None,
+            ban_audit_reason: None,
+        };
+        let warning = db.record(&draft).unwrap();
+        draft.kind = Kind::Timeout;
+        draft.duration_secs = Some(3600);
+        let timeout = db.record(&draft).unwrap();
+        draft.kind = Kind::Warn;
+        draft.duration_secs = None;
+        draft.target_id = 21_102;
+        draft.moderator_id = 21_202;
+        db.record(&draft).unwrap();
+        draft.guild_id = 901;
+        draft.target_id = 21_101;
+        draft.moderator_id = 21_201;
+        db.record(&draft).unwrap();
+        (warning.id, timeout.id)
+    };
+
+    let query = "/api/modcases?member=21101&moderator=21201&limit=1";
+    let (status, first, _) = call(&app, "GET", query, Some(&session), None, false).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(
+        first["total"], 2,
+        "excluded other members, moderators and guilds"
+    );
+    assert_eq!(first["results"][0]["id"], timeout, "newest first");
+    assert_eq!(first["results"][0]["member"]["id"], "21101");
+    assert_eq!(first["results"][0]["member"]["name"], "Stored member name");
+    assert_eq!(first["results"][0]["moderator"]["id"], "21201");
+    assert_eq!(first["results"][0]["duration_label"], "1 hour");
+    assert_eq!(first["results"][0]["can_lift"], true);
+    assert!(first["summary"]["active_timeouts"].as_i64().unwrap() >= 1);
+    assert!(first["summary"]["warnings_this_month"].as_i64().unwrap() >= 1);
+    assert!(
+        first["summary"]["moderators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|modstat| { modstat["id"] == "21201" && modstat["count"] == 2 })
+    );
+
+    let (_, second, _) = call(
+        &app,
+        "GET",
+        &format!("{query}&page=2"),
+        Some(&session),
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(second["results"][0]["id"], warning);
+    assert_eq!(second["results"][0]["dm_delivered"], false);
+    let (_, only_warn, _) = call(
+        &app,
+        "GET",
+        &format!("{query}&kind=warn"),
+        Some(&session),
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(only_warn["total"], 1);
+    assert_eq!(only_warn["results"][0]["id"], warning);
+
+    for bad in [
+        "member=0",
+        "moderator=abc",
+        "kind=bogus",
+        "page=0",
+        "limit=101",
+    ] {
+        let (status, _, _) = call(
+            &app,
+            "GET",
+            &format!("/api/modcases?{bad}"),
+            Some(&session),
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn modcases_panel_changes_keep_history_and_audit_the_admin() {
+    use super::super::super::modcmd_store::{Kind, NewCase, db};
+
+    let app = panel();
+    let session = session_for(ADMIN);
+    let original = db()
+        .unwrap()
+        .lock()
+        .record(&NewCase {
+            guild_id: 900,
+            kind: Kind::Warn,
+            target_id: 21_103,
+            target_name: "Warned member".into(),
+            moderator_id: ADMIN_TWO,
+            moderator_name: "Meera".into(),
+            reason: "Original reason".into(),
+            created_at: chrono::Utc::now().timestamp(),
+            duration_secs: None,
+            dm_delivered: None,
+            related_case_id: None,
+            ban_audit_reason: None,
+        })
+        .unwrap()
+        .id;
+
+    let route = format!("/api/modcases/{original}");
+    let reason = format!("{route}/reason");
+    let unwarn = format!("{route}/unwarn");
+    let lift = format!("{route}/lift");
+    let edit = json!({ "reason": "Updated case reason" });
+    for (method, path) in [
+        ("GET", "/api/modcases"),
+        ("POST", reason.as_str()),
+        ("POST", unwarn.as_str()),
+        ("POST", lift.as_str()),
+    ] {
+        let (status, _, _) = call(&app, method, path, None, None, true).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+        let (status, _, _) = call(&app, method, path, Some(&session_for(MEMBER)), None, true).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+    }
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        &reason,
+        Some(&session),
+        Some(edit.clone()),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        "/api/modcases/0/unwarn",
+        Some(&session),
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        &reason,
+        Some(&session),
+        Some(json!({ "reason": "   " })),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, edited, _) = call(&app, "POST", &reason, Some(&session), Some(edit), true).await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    let edit_case = edited["case_number"].as_i64().unwrap();
+    assert!(edit_case > original);
+    let (status, removed, _) = call(&app, "POST", &unwarn, Some(&session), None, true).await;
+    assert_eq!(status, StatusCode::OK, "{removed}");
+    let unwarn_case = removed["case_number"].as_i64().unwrap();
+    assert!(unwarn_case > edit_case);
+    let (status, _, _) = call(&app, "POST", &unwarn, Some(&session), None, true).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (_, history, _) = call(
+        &app,
+        "GET",
+        "/api/modcases?member=21103",
+        Some(&session),
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(history["total"], 3, "{history}");
+    let rows = history["results"].as_array().unwrap();
+    assert_eq!(rows[2]["reason"], "Updated case reason");
+    assert_eq!(rows[2]["status"], "Removed");
+    assert_eq!(rows[2]["can_unwarn"], false);
+    for row in &rows[..2] {
+        assert_eq!(row["related_case_id"], original);
+        assert_eq!(row["moderator"]["name"], "panel: Kabir");
+        assert_eq!(row["moderator"]["id"], ADMIN.to_string());
+    }
+
+    let (_, audit, _) = call(
+        &app,
+        "GET",
+        "/api/audit?limit=1000",
+        Some(&session),
+        None,
+        false,
+    )
+    .await;
+    let entries = audit.as_array().unwrap();
+    for (action, case, label) in [
+        ("reason", edit_case, "Edited a moderation case reason"),
+        ("unwarn", unwarn_case, "Removed a warning"),
+    ] {
+        let key = format!("modcases:{action}:{original}");
+        let rows: Vec<_> = entries.iter().filter(|entry| entry["key"] == key).collect();
+        assert_eq!(rows.len(), 1, "{key}");
+        assert_eq!(rows[0]["label"], label);
+        assert_eq!(rows[0]["user_id"], ADMIN.to_string());
+        assert_eq!(
+            rows[0]["change"],
+            format!("Case #{original} · recorded as #{case}")
+        );
+    }
+    assert!(!audit.to_string().contains("Updated case reason"));
 }
 
 // --- the Month page ----------------------------------------------------------------------

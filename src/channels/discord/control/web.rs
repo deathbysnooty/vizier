@@ -386,6 +386,7 @@ mod posts;
 mod profiles;
 mod rules;
 mod santa;
+mod modcases;
 mod scorers;
 mod search;
 mod signups;
@@ -1221,6 +1222,7 @@ pub fn router(panel: Panel) -> Router {
         .route("/deepdives", get(deepdives::list))
         .route("/signups", get(signups::list))
         .merge(santa::admin_routes())
+        .merge(modcases::admin_routes())
         // The Month page: where the egg week stands, and the two writes a mod
         // needs - the hatch (with a dry run) and the cravings.
         .route("/month", get(monthly::overview))
@@ -2043,6 +2045,8 @@ async fn audit(State(panel): State<Panel>, Query(q): Query<AuditQuery>) -> ApiRe
                 obj.extend(signups::audit_entry(e));
             } else if e.key.starts_with("santa:") {
                 obj.extend(santa::audit_entry(e));
+            } else if e.key.starts_with("modcases:") {
+                obj.extend(modcases::audit_entry(e));
             } else if e.key.starts_with("confessions:") || e.key.starts_with("confess:") {
                 obj.extend(confessions::audit_entry(e));
             } else if e.key.starts_with("invites:") {
