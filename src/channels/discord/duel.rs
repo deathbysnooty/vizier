@@ -1,6 +1,6 @@
 //! Letter Duel: a tile game in its own channel (`VIZIER_DUEL_CHANNEL`).
 //!
-//! Two to four people share a board. `/duel`, or the ⚔️ button on the idle
+//! Two to four people share a board. The ⚔️ button on the idle
 //! card, puts a LOBBY up with a Join button and a countdown the bot edits onto
 //! the card every few seconds — Discord's own relative timestamps do not
 //! refresh where anybody is looking, so the seconds are written out in words
@@ -44,7 +44,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use serenity::all::{
     ButtonStyle, ChannelId, CommandInteraction, ComponentInteraction, Context, CreateActionRow, CreateAllowedMentions,
-    CreateAttachment, CreateButton, CreateCommand, CreateCommandOption, CreateEmbed, CreateEmbedFooter,
+    CreateAttachment, CreateButton, CreateEmbed, CreateEmbedFooter,
     CreateInteractionResponse, CreateInteractionResponseMessage, CreateMessage, EditAttachments, EditMessage,
     GetMessages, Message, MessageId, UserId,
 };
@@ -282,7 +282,7 @@ pub fn left_words(until: i64, now: i64) -> String {
 pub fn worth_words(p: Prizes) -> String {
     // Paused: the house prizes do not exist, so the line is only about the game.
     if super::house_cup::paused() {
-        return "🎯 Duel points for everybody who plays to the end - no limit, and the board is `/dueltop`.".to_string();
+        return "🎯 Duel points for everybody who plays to the end, with no daily limit.".to_string();
     }
     let limit = match p.cap {
         Some(n) => format!(" · max **{}** a day", n),
@@ -462,9 +462,9 @@ async fn board_attachment(view: View) -> Option<CreateAttachment> {
 
 pub fn idle_text(min: usize, max: usize, turn: i64, p: Prizes) -> String {
     format!(
-        "🔠 **No game running** — press **⚔️ Start a duel** below, or use `/duel`.\n\
+        "🔠 **No game running** — press **⚔️ Start a duel** below.\n\
          **{}** to **{}** players share one board: make words with your seven tiles, and the premium squares \
-         are worth having. **{}** a turn.\n\n{}\n-# Press **❓ How to play** for the rules · `/dueltop` for the board.",
+         are worth having. **{}** a turn.\n\n{}\n-# Press **❓ How to play** for the rules.",
         min,
         max,
         clock_words(turn),
@@ -552,7 +552,7 @@ pub fn result_text(game: &Game, places: &[usize], lasted: i64, why_nothing: &str
     let worth: Vec<String> =
         game.players.iter().filter(|p| p.worth > 0).map(|p| format!("<@{}> **+{}**", p.user, p.worth)).collect();
     if !worth.is_empty() {
-        body.push_str(&format!("\n🔠 Duel points: {} -# (no daily limit · `/dueltop`)", worth.join(" · ")));
+        body.push_str(&format!("\n🔠 Duel points: {} (no daily limit)", worth.join(" · ")));
     }
     body.push_str(&format!("\n-# {} · the game lasted {}", plural(game.turns, "turn", "turns"), span_words(lasted)));
     (title, body)
@@ -1445,28 +1445,6 @@ pub fn run_clocks(now: i64, woke_at: i64) {
 
 // --- commands -------------------------------------------------------------------------------------
 
-pub fn command() -> CreateCommand {
-    CreateCommand::new("duel").description("open a Letter Duel lobby - a game of tiles for two to four players")
-}
-
-pub fn help_builder() -> CreateCommand {
-    CreateCommand::new("duelhelp").description("how Letter Duel works: the board, the words, the clock and the points")
-}
-
-pub fn top_builder() -> CreateCommand {
-    CreateCommand::new("dueltop")
-        .description("the duel points board, today or this month")
-        .add_option(
-            CreateCommandOption::new(serenity::all::CommandOptionType::String, "period", "which days to count")
-                .add_string_choice("Today", "today")
-                .add_string_choice("This month", "month"),
-        )
-}
-
-pub fn stop_builder() -> CreateCommand {
-    CreateCommand::new("duelstop").description("admin only: stop the Letter Duel game or lobby that is running, with no points")
-}
-
 /// `/duel` — everyone.
 pub async fn command_handler(ctx: &Context, command: &CommandInteraction) {
     let text = match open_lobby(ctx, command.user.id.get()).await {
@@ -1476,8 +1454,8 @@ pub async fn command_handler(ctx: &Context, command: &CommandInteraction) {
     let _ = command.create_response(&ctx.http, whisper_command(text)).await;
 }
 
-/// The rules as a card, for both `/duelhelp` and the ❓ button.
-fn help_embed() -> CreateEmbed {
+/// The rules as a card, for both `/help` and the ❓ button.
+pub(super) fn help_embed() -> CreateEmbed {
     CreateEmbed::new()
         .title("🔠 How Letter Duel works")
         .description(help_text(min_players(), max_players(), lobby_secs(), turn_secs(), prizes()))
@@ -1487,7 +1465,7 @@ fn help_embed() -> CreateEmbed {
 /// The rules in words, written from the settings as they are now.
 pub fn help_text(min: usize, max: usize, lobby: i64, turn: i64, p: Prizes) -> String {
     format!(
-        "**Getting in.** `/duel`, or **⚔️ Start a duel** on the card, puts a lobby up for **{}**. Press **⚔️ Join** \
+        "**Getting in.** Press **⚔️ Start a duel** on the card to put a lobby up for **{}**. Press **⚔️ Join** \
          to take a seat — **{}** to **{}** players. It starts early when it fills, and is called off with nothing \
          lost if too few turn up.\n\n\
          **Your tiles.** Press **🔤 Open my rack** for a page of your own: your seven tiles along the bottom, tap a \
@@ -1503,7 +1481,7 @@ pub fn help_text(min: usize, max: usize, lobby: i64, turn: i64, p: Prizes) -> St
          you let run out is a pass, and **{}** missed turns take you out of the game.\n\n\
          **The end.** The bag empties and somebody puts their last tile down: they gain what everybody else is still \
          holding, and everybody else loses theirs. Or everybody passes twice in a row, and each player loses what \
-         they are holding.\n\n{}\n-# `/dueltop` is the duel points board — those have no daily limit, and everybody \
+         they are holding.\n\n{}\n-# Duel points have no daily limit, and everybody \
          scores them.",
         clock_words(lobby),
         min,
@@ -1513,13 +1491,6 @@ pub fn help_text(min: usize, max: usize, lobby: i64, turn: i64, p: Prizes) -> St
         MAX_MISSES,
         worth_words(p)
     )
-}
-
-/// `/duelhelp` — everyone, shown only to them.
-pub async fn help_command(ctx: &Context, command: &CommandInteraction) {
-    let message =
-        CreateInteractionResponseMessage::new().embed(help_embed()).ephemeral(true).allowed_mentions(CreateAllowedMentions::new());
-    let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(message)).await;
 }
 
 /// How many names `/dueltop` lists.
@@ -1546,7 +1517,7 @@ pub fn ordinal(n: usize) -> String {
 pub fn top_text(period: &str, rows: &[store::Tally], me: u64) -> String {
     let mut text = format!("🔠 **Duel points** · {}", period);
     if rows.is_empty() {
-        text.push_str("\nNobody has finished a game yet. `/duel` starts one.");
+        text.push_str("\nNobody has finished a game yet. Press **⚔️ Start a duel** on the game card to open a lobby.");
         return text;
     }
     for (i, row) in rows.iter().take(TOP_LIST).enumerate() {

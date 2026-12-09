@@ -539,7 +539,7 @@ fn today_paused_text(who: Option<&str>) -> String {
     super::month::with_live(format!(
         "🏆 **The House Cup is paused**, so {} not earning house points today - nobody is, and the daily limits are not \
          running.\nThe games all still keep their own scores: `/anagramtop`, `/guesstop`, `/movietop`, `/geotop`, `/sudokutop`, \
-         `/chesstop`, `/dueltop`, `/puzzletop` and `/quiztop` are each their own board.\n{}",
+         `/puzzletop` and `/quizleaderboard` are each their own board.\n{}",
         subject,
         super::house_cup::NOTE
     ))

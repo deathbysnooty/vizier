@@ -390,23 +390,13 @@ mod tests {
 
 use chrono::Utc;
 use serenity::all::{
-    CommandDataOptionValue, CommandInteraction, CommandOptionType, Context, CreateAllowedMentions, CreateCommand,
-    CreateAttachment, CreateCommandOption, CreateInteractionResponse, CreateInteractionResponseMessage, CreateMessage,
-    UserId,
+    CommandDataOptionValue, CommandInteraction, Context, CreateAllowedMentions, CreateAttachment,
+    CreateInteractionResponse, CreateInteractionResponseMessage, CreateMessage, UserId,
 };
 
 use super::egg_store::{self as store};
 use super::month;
 use super::points::{self as ledger};
-
-pub fn builder() -> CreateCommand {
-    CreateCommand::new("hatch")
-        .description("admin only: open every egg, deal the houses and post the reveal")
-        .add_option(
-            CreateCommandOption::new(CommandOptionType::Boolean, "dry", "show the split without applying it")
-                .required(false),
-        )
-}
 
 fn whisper(text: impl Into<String>) -> CreateInteractionResponse {
     CreateInteractionResponse::Message(CreateInteractionResponseMessage::new().content(text).ephemeral(true))
@@ -433,7 +423,7 @@ fn weights(eggs: &[store::Egg], now: i64) -> Vec<(u64, i64)> {
 /// twice would re-deal everybody's house out from under them.
 pub const ALREADY: &str =
     "🔥 The eggs have already hatched. Nothing has been changed - re-running it would deal every house out from \
-     under everybody. `/hatch dry:true` still shows what the split looked like.";
+     under everybody.";
 
 pub async fn command(ctx: &Context, command: &CommandInteraction) {
     let by = command.user.id.get();

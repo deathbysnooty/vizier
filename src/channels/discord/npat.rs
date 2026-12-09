@@ -31,7 +31,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use serenity::all::{
     ButtonStyle, ChannelId, CommandInteraction, ComponentInteraction, ComponentInteractionDataKind, Context, CreateActionRow,
-    CreateAllowedMentions, CreateButton, CreateCommand, CreateEmbed, CreateEmbedFooter, CreateInteractionResponse,
+    CreateAllowedMentions, CreateButton, CreateEmbed, CreateEmbedFooter, CreateInteractionResponse,
     CreateInteractionResponseMessage, CreateMessage, CreateSelectMenu, CreateSelectMenuKind, CreateSelectMenuOption, EditMessage,
     GetMessages, GuildId, Message, MessageId, ModalInteraction, UserId,
 };
@@ -814,10 +814,6 @@ fn results_rows(round_id: i64, challenged: usize, open: bool) -> Vec<CreateActio
         CreateButton::new(format!("npatchal:{}", round_id)).label("⚖️ Challenge").style(ButtonStyle::Secondary).disabled(!open),
         CreateButton::new(format!("npatrev:{}", round_id)).label(review).style(ButtonStyle::Secondary).disabled(!open),
     ])]
-}
-
-pub fn stop_builder() -> CreateCommand {
-    CreateCommand::new("npatstop").description("admin only: stop the Name Place Animal Thing game, no points, back to the lobby")
 }
 
 // --- Discord helpers ------------------------------------------------------------------------

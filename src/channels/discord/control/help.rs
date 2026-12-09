@@ -3,11 +3,44 @@
 //! can use; bot admins also see the admin ones.
 
 use serenity::all::{
-    CommandDataOptionValue, CommandInteraction, CommandOptionType, Context, CreateCommand, CreateCommandOption,
-    CreateEmbed, CreateEmbedFooter, CreateInteractionResponse, CreateInteractionResponseMessage,
+    CommandDataOptionValue, CommandInteraction, CommandOptionType, ComponentInteraction,
+    ComponentInteractionDataKind, Context, CreateActionRow, CreateAllowedMentions, CreateCommand,
+    CreateCommandOption, CreateEmbed, CreateEmbedFooter, CreateInteractionResponse,
+    CreateInteractionResponseMessage, CreateSelectMenu, CreateSelectMenuKind, CreateSelectMenuOption,
 };
 
 use super::catalog::{self, Command, Section};
+use super::super::{anagram, chess, duel, geo, guess, movie, puzzle, sudoku};
+
+pub const GAME_GUIDE: &str = "help:game";
+const GAME_GUIDES: [(&str, &str, fn() -> CreateEmbed); 8] = [
+    ("anagram", "Anagrams", anagram::help_embed),
+    ("chess", "Chess", chess::help_embed),
+    ("puzzle", "Chess Puzzle", puzzle::help_embed),
+    ("geo", "Geo", geo::help_embed),
+    ("movie", "Guess the Movie", movie::help_embed),
+    ("guess", "Guess the Word", guess::help_embed),
+    ("duel", "Letter Duel", duel::help_embed),
+    ("sudoku", "Sudoku", sudoku::help_embed),
+];
+
+fn game_guide_menu() -> Vec<CreateActionRow> {
+    let options = GAME_GUIDES.iter().map(|(id, label, _)| CreateSelectMenuOption::new(*label, *id)).collect();
+    vec![CreateActionRow::SelectMenu(
+        CreateSelectMenu::new(GAME_GUIDE, CreateSelectMenuKind::String { options }).placeholder("Choose a game guide"),
+    )]
+}
+
+pub async fn on_game_guide(ctx: &Context, component: &ComponentInteraction) {
+    let ComponentInteractionDataKind::StringSelect { values } = &component.data.kind else { return };
+    let Some((_, _, guide)) = GAME_GUIDES.iter().find(|(id, _, _)| values.first().is_some_and(|v| v.as_str() == *id)) else { return };
+    let message = CreateInteractionResponseMessage::new()
+        .content("")
+        .embed(guide())
+        .components(game_guide_menu())
+        .allowed_mentions(CreateAllowedMentions::new());
+    let _ = component.create_response(&ctx.http, CreateInteractionResponse::UpdateMessage(message)).await;
+}
 
 /// Discord's limit on one embed's description, kept clear of.
 const DESCRIPTION_LIMIT: usize = 3900;
@@ -114,7 +147,8 @@ pub async fn command(ctx: &Context, command: &CommandInteraction) {
             .content("That area has no commands you can use. Here's everything:")
             .embed(overview(&sections, is_admin)),
     };
-    let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(message.ephemeral(true))).await;
+    let message = message.ephemeral(true).components(game_guide_menu());
+    let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(message)).await;
 }
 
 #[cfg(test)]
@@ -134,8 +168,21 @@ mod tests {
     #[test]
     fn every_command_the_bot_registers_is_explained() {
         let names: Vec<&str> = catalog::sections().iter().flat_map(|s| s.commands.iter().map(|c| c.name)).collect();
-        for needed in ["help", "today", "mypoints", "housetop", "modpoints", "modgive", "fight", "battle", "quiz", "frogdrop", "frogs", "frogcard", "housecards", "trade", "trades", "sellset", "panel", "guiderefresh", "npatstop", "sudoku", "sudokutop", "sudokuhelp", "sudokunew", "chess", "chesshelp", "chessstop", "anagram", "anagramhelp", "anagramskip", "anagramstop", "guess", "guesshelp", "guessskip", "guessstop", "movie", "moviehelp", "movieskip", "moviestop", "vcinvite", "pair", "rumor", "rumoroptout", "noroast"] {
+        for needed in ["help", "today", "mypoints", "housetop", "modpoints", "modgive", "fight", "battle", "quiz", "frogdrop", "frogs", "frogcard", "housecards", "trade", "trades", "sellset", "panel", "guiderefresh", "sudoku", "sudokutop", "sudokunew", "anagram", "anagramskip", "anagramstop", "guess", "guessskip", "guessstop", "movie", "movieskip", "moviestop", "vcinvite", "pair", "rumor", "rumoroptout", "noroast"] {
             assert!(names.contains(&needed), "/{} is missing from the catalog", needed);
+        }
+    }
+
+    #[test]
+    fn game_guides_are_in_the_help_menu() {
+        let menu = serde_json::to_value(game_guide_menu()).unwrap();
+        let options = menu[0]["components"][0]["options"].as_array().unwrap();
+        assert_eq!(options.len(), 8);
+        for ((id, name, guide), option) in GAME_GUIDES.into_iter().zip(options) {
+            assert_eq!(option["value"], id);
+            assert_eq!(option["label"], name);
+            let embed = serde_json::to_value(guide()).unwrap();
+            assert!(!embed["description"].as_str().unwrap().is_empty());
         }
     }
 

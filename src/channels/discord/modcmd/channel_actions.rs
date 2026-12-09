@@ -1,4 +1,4 @@
-//! Message and channel changes for the human-run `/mod` commands.
+//! Message and channel changes for the human-run moderation commands.
 
 use std::collections::HashSet;
 
@@ -26,13 +26,13 @@ type Overwrite = Option<(u64, u64)>;
 pub(super) async fn run(
     ctx: &Context,
     command: &CommandInteraction,
-    subcommand: &str,
+    command_name: &str,
     options: &[CommandDataOption],
 ) -> Result<String, String> {
     let guild_id = command
         .guild_id
         .ok_or_else(|| "Use this command in the server.".to_string())?;
-    let required = permission(subcommand)
+    let required = permission(command_name)
         .ok_or_else(|| "That moderation command is unavailable.".to_string())?;
     let moderator = Moderator::load(ctx, guild_id, command.user.id)
         .await
@@ -42,7 +42,7 @@ pub(super) async fn run(
         _ => command.channel_id,
     };
     let name = moderator.name();
-    match subcommand {
+    match command_name {
         "purge" => {
             let count = purge_count(integer(options, "count").unwrap_or_default())?;
             let contains = string(options, "contains");
@@ -57,7 +57,14 @@ pub(super) async fn run(
                     Some(CommandDataOptionValue::Boolean(true))
                 ),
             };
-            checked_channel(ctx, &moderator, command.channel_id, channel_id, required).await?;
+            checked_channel(
+                ctx,
+                &moderator,
+                Some(command.channel_id),
+                channel_id,
+                required,
+            )
+            .await?;
             purge(
                 ctx,
                 channel_id,
@@ -68,14 +75,20 @@ pub(super) async fn run(
             .await
         }
         "lock" | "unlock" => {
-            let lock = subcommand == "lock";
+            let lock = command_name == "lock";
             let reason = string(options, "reason").unwrap_or(if lock {
                 "Lock channel"
             } else {
                 "Unlock channel"
             });
-            let channel =
-                checked_channel(ctx, &moderator, command.channel_id, channel_id, required).await?;
+            let channel = checked_channel(
+                ctx,
+                &moderator,
+                Some(command.channel_id),
+                channel_id,
+                required,
+            )
+            .await?;
             let changed = set_lock(ctx, &channel, lock, &audit_reason(name, reason)).await?;
             Ok(match (lock, changed) {
                 (true, true) => format!("Locked <#{channel_id}>."),
@@ -84,28 +97,19 @@ pub(super) async fn run(
                 (false, false) => format!("Loduchand has no saved lock for <#{channel_id}>."),
             })
         }
-        "lockdown" => {
-            let lock = match string(options, "state") {
-                Some("on") => true,
-                Some("off") => false,
-                _ => return Err("Choose whether to turn lockdown on or off.".into()),
-            };
-            lockdown(
-                ctx,
-                &moderator,
-                command.channel_id,
-                lock,
-                &audit_reason(name, if lock { "Lockdown on" } else { "Lockdown off" }),
-            )
-            .await
-        }
         "slowmode" => {
             let seconds = integer(options, "seconds")
                 .filter(|secs| (0..=21_600).contains(secs))
                 .ok_or_else(|| "Choose a slowmode between 0 and 21,600 seconds.".to_string())?
                 as u16;
-            let channel =
-                checked_channel(ctx, &moderator, command.channel_id, channel_id, required).await?;
+            let channel = checked_channel(
+                ctx,
+                &moderator,
+                Some(command.channel_id),
+                channel_id,
+                required,
+            )
+            .await?;
             slowmode(
                 ctx,
                 &channel,
@@ -193,7 +197,7 @@ async fn guild_channel(
 async fn checked_channel(
     ctx: &Context,
     moderator: &Moderator,
-    invocation_channel: ChannelId,
+    invocation_channel: Option<ChannelId>,
     channel_id: ChannelId,
     required: Permissions,
 ) -> Result<GuildChannel, String> {
@@ -224,7 +228,7 @@ async fn checked_channel(
         ));
     }
     if channel.kind == ChannelType::PrivateThread
-        && channel_id != invocation_channel
+        && Some(channel_id) != invocation_channel
         && !perms.manage_threads()
     {
         channel_id
@@ -428,10 +432,9 @@ async fn set_lock(
     Ok(next != current || restored)
 }
 
-async fn lockdown(
+pub(super) async fn lockdown(
     ctx: &Context,
     moderator: &Moderator,
-    invocation_channel: ChannelId,
     lock: bool,
     reason: &str,
 ) -> Result<String, String> {
@@ -449,18 +452,11 @@ async fn lockdown(
     let mut unchanged = 0;
     let mut failures = Vec::new();
     for id in channels {
-        let result = match checked_channel(
-            ctx,
-            moderator,
-            invocation_channel,
-            id,
-            Permissions::MANAGE_CHANNELS,
-        )
-        .await
-        {
-            Ok(channel) => set_lock(ctx, &channel, lock, reason).await,
-            Err(error) => Err(error),
-        };
+        let result =
+            match checked_channel(ctx, moderator, None, id, Permissions::MANAGE_CHANNELS).await {
+                Ok(channel) => set_lock(ctx, &channel, lock, reason).await,
+                Err(error) => Err(error),
+            };
         match result {
             Ok(true) => changed += 1,
             Ok(false) => unchanged += 1,

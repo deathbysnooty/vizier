@@ -137,7 +137,7 @@ fn topic_on() -> bool {
     control::on("VIZIER_ANAGRAM_TOPIC", true)
 }
 
-/// Everything `/anagramhelp` and the House Cup posts say about the game.
+/// Everything `/help` and the House Cup posts say about the game.
 pub fn anagram_rules() -> AnagramRules {
     AnagramRules {
         channel: live_channel(),
@@ -225,7 +225,7 @@ pub fn card_text(live: &Live) -> String {
     text
 }
 
-pub const CARD_FOOTER: &str = "Type your answer here · !hint for the first letter · !skip once a hint is out · /anagramhelp";
+pub const CARD_FOOTER: &str = "Type your answer here · !hint for the first letter · !skip once a hint is out · /help for the game guide";
 
 /// The channel's own topic: the letters as a header that never scrolls away,
 /// however much is said under it. Discord shows it at the top of the channel
@@ -410,7 +410,7 @@ pub fn mine_text(live: Option<&store::Row>, today: &[store::Tally], month: &[sto
         lines.push(format!("-# **This month:** {}", mine));
     }
     if let Some(c) = channel {
-        lines.push(format!("-# The card lives in <#{}> · `/anagramtop` for the board · `/anagramhelp` explains the rest.", c));
+        lines.push(format!("-# The card lives in <#{}> · `/anagramtop` for the board · Choose Anagrams in the `/help` game guide menu.", c));
     }
     lines.join("\n")
 }
@@ -1303,10 +1303,6 @@ pub fn top_builder() -> CreateCommand {
         )
 }
 
-pub fn help_builder() -> CreateCommand {
-    CreateCommand::new("anagramhelp").description("how the anagrams game works, from the settings as they are now")
-}
-
 pub fn skip_builder() -> CreateCommand {
     CreateCommand::new("anagramskip").description("admin only: drop the anagram that's up and set a fresh one, no points")
 }
@@ -1358,16 +1354,11 @@ pub fn month_label(day: &str) -> String {
 
 /// The rules as a card, the same words for the command and anything else that
 /// wants them.
-fn help_embed() -> CreateEmbed {
+pub(super) fn help_embed() -> CreateEmbed {
     CreateEmbed::new()
         .title(rules_text::ANAGRAM_RULES_TITLE)
         .description(rules_text::anagram_help_text(&anagram_rules(), super::house_cup::running()))
         .colour(COLOUR)
-}
-
-/// `/anagramhelp` — everyone.
-pub async fn help_command(ctx: &Context, command: &CommandInteraction) {
-    reply(ctx, command, CreateInteractionResponseMessage::new().embed(help_embed())).await;
 }
 
 /// `/anagramskip` — admins only.

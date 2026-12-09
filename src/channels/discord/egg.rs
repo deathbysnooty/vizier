@@ -8,7 +8,7 @@
 //! the first day every egg has wanted every game at least once.
 //!
 //! WHY NOT RANDOM. A random pick per call is three bad things at once: it can't
-//! be shown in advance (so `/egg` could never say "and at six it wants the
+//! be shown in advance (so an egg card could never say "and at six it wants the
 //! quiz"), it can't be checked afterwards (so "my answer should have counted"
 //! has no answer), and it clumps - half the server can end up hungry for the
 //! same game while nobody is playing the other six. So the hunger is a *seat*
@@ -290,7 +290,7 @@ fn games_words(games: &[Source]) -> String {
     games.iter().map(|g| g.label().to_string()).collect::<Vec<_>>().join(" and ")
 }
 
-/// Everything `/dragon` says, whichever half of the month it is asked in.
+/// Details to show on an egg or dragon card.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Card {
     /// Who it is about. Used for one thing only: the link to their own page on
@@ -319,7 +319,7 @@ pub struct Card {
     pub frozen: bool,
 }
 
-/// The one reply `/dragon` and `/egg` both give.
+/// Format the egg or dragon card.
 ///
 /// Before the hatch it is about the egg - its stage, its warmth, the days left.
 /// After it, the same numbers read as a dragon. Either way it ends with what
@@ -424,7 +424,7 @@ fn clock12(ts: i64) -> String {
     if minutes == 0 { format!("{} {}", h, suffix) } else { format!("{}:{:02} {}", h, minutes, suffix) }
 }
 
-/// What `/egg` says while the egg is still an egg.
+/// Egg card before the hatch.
 pub fn waiting_text(user: u64, name: &str, points: i64, hungry: &[Source], changes_at: i64, hatch_at: i64, now: i64) -> String {
     let (at, next) = stage(points);
     let (icon, label) = STAGES[at];
@@ -447,7 +447,7 @@ pub fn waiting_text(user: u64, name: &str, points: i64, hungry: &[Source], chang
     month::with_live_for(user, text)
 }
 
-/// What `/egg` says once the egg has opened: the dragon, not the egg.
+/// Dragon card after the hatch.
 pub fn hatched_text(user: u64, name: &str, dragon: &str, house: &str, points: i64, hungry: &[Source], changes_at: i64, now: i64) -> String {
     let text = format!(
         "🐉 **{}** — {}'s dragon, of **{}**.\nCraving **{}** for the next {} · **double** points there.\n**{}** point{} this month.",
@@ -467,7 +467,7 @@ fn gate_channel() -> u64 {
     super::control::id("VIZIER_GAMES_GATE_CHANNEL").unwrap_or(1_549_295_943_751_307_324)
 }
 
-/// What `/dragon` says to somebody who hasn't got one: a nudge towards the
+/// What to tell somebody who hasn't got an egg: a nudge towards the
 /// button, never an error. They have done nothing wrong - the month is
 /// something you join.
 pub fn no_egg_text() -> String {
@@ -479,7 +479,7 @@ pub fn no_egg_text() -> String {
     ))
 }
 
-/// What `/egg` says while the month isn't running.
+/// What to say while the month is off.
 pub const MONTH_OFF: &str = "There's no themed month running right now. The games all still pay their own points.";
 
 /// What `/livepoints` says: the page, and enough of the numbers to be worth
@@ -511,20 +511,7 @@ fn whisper(text: impl Into<String>) -> CreateInteractionResponse {
     CreateInteractionResponse::Message(CreateInteractionResponseMessage::new().content(text).ephemeral(true))
 }
 
-/// `/dragon` — the one command the whole month is read through.
-pub fn dragon_builder() -> CreateCommand {
-    CreateCommand::new("dragon")
-        .description("your egg, then your dragon: what it craves, its size, your rank and today's limits")
-}
-
-/// `/egg` — the same command under the name people will type in the first week.
-/// Registered as a command of its own rather than a Discord alias, because
-/// Discord has no aliases, and handled by the same function.
-pub fn egg_builder() -> CreateCommand {
-    CreateCommand::new("egg").description("the same as /dragon: your egg while it is an egg, your dragon after")
-}
-
-/// Everything `/egg` needs, read in one pass so the reply is one lock each.
+/// Read the egg, its cravings and the next rotation together.
 fn egg_state(user: u64, now: i64) -> Option<(Egg, Vec<Source>, i64)> {
     let db = store::db()?;
     let conn = db.lock();
@@ -553,8 +540,7 @@ fn egg_day(egg: &super::egg_store::Egg, now: i64) -> i64 {
     ((through * 7.0).floor() as i64 + 1).clamp(1, 7)
 }
 
-/// `/dragon` and `/egg`, which are one command. Whispered, so a channel is
-/// never cluttered by fifty people checking their own egg.
+/// The egg and dragon card interaction.
 pub async fn egg_command(ctx: &Context, command: &CommandInteraction) {
     if !month::running() {
         let _ = command.create_response(&ctx.http, whisper(MONTH_OFF)).await;
@@ -1469,10 +1455,10 @@ mod tests {
         let mine = month::live_url_for(ZOYA).expect("their page");
         let now = month::parse_ist("2026-10-02 19:00").unwrap();
         let replies = [
-            ("/egg", card_text(&a_card(), now)),
-            ("/dragon", card_text(&Card { hatched: true, ..a_card() }, now)),
-            ("/egg while waiting", waiting_text(ZOYA, "Zoya", 30, &[Source::Anagram], 3_600, 86_400, 0)),
-            ("/egg once hatched", hatched_text(ZOYA, "Zoya", "Vhagaryx", "Stark", 400, &[Source::Geo], 7_200, 0)),
+            ("egg card", card_text(&a_card(), now)),
+            ("dragon card", card_text(&Card { hatched: true, ..a_card() }, now)),
+            ("waiting egg", waiting_text(ZOYA, "Zoya", 30, &[Source::Anagram], 3_600, 86_400, 0)),
+            ("hatched egg", hatched_text(ZOYA, "Zoya", "Vhagaryx", "Stark", 400, &[Source::Geo], 7_200, 0)),
             ("/livepoints", livepoints_text(ZOYA, "Zoya", Some("Stark"), 412, Some(3), &[("Quick games", 12, 20)])),
             ("/mycards", mycards_text(ZOYA, "Zoya", &[("House Stark".to_string(), "Common", 42)])),
             ("/mycards with none", mycards_text(ZOYA, "Zoya", &[])),

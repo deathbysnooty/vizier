@@ -1,6 +1,7 @@
 //! Human-run moderation commands, numbered case notices, and temporary ban expiry.
 
 mod channel_actions;
+mod notices;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -11,17 +12,16 @@ use serenity::all::{
     CommandOptionType, ComponentInteraction, Context, CreateActionRow, CreateAllowedMentions,
     CreateButton, CreateCommand, CreateCommandOption, CreateEmbed, CreateEmbedFooter,
     CreateInteractionResponse, CreateInteractionResponseMessage, CreateMessage,
-    EditInteractionResponse, EditMember, EditMessage, Error as DiscordError, GuildId,
-    InteractionContext, Member, MessageId, ModalInteraction, PartialGuild, Permissions, Timestamp,
-    UserId,
+    EditInteractionResponse, EditMember, Error as DiscordError, GuildId, InteractionContext,
+    Member, ModalInteraction, PartialGuild, Permissions, Timestamp, UserId,
 };
 use serenity::http::{HttpError, LightMethod, Request, Route};
 use tokio::sync::Mutex;
 
-use super::control::{self, members};
-use super::modcmd_store::{self as store, Case, Filter, Kind, NewCase, Store};
+use super::control;
+use super::modcmd_store::{self as store, Case, Filter, Kind, NewCase, Store, TargetProfile};
+use notices::{post_command_log, post_log, public_notice, update_log};
 
-pub const COMMAND: &str = "mod";
 const PREFIX: &str = "modcmd:";
 const OFF: &str = "Moderation commands are switched off on the panel.";
 const DAY: i64 = 86_400;
@@ -74,6 +74,13 @@ fn db() -> ModResult<&'static parking_lot::Mutex<Store>> {
         .ok_or_else(|| ModError::Unavailable("The moderation case store is unavailable.".into()))
 }
 
+fn case_start() -> i64 {
+    control::var("VIZIER_MOD_CASE_START")
+        .and_then(|value| value.parse().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(store::DEFAULT_CASE_START)
+}
+
 fn option<'a>(options: &'a [CommandDataOption], name: &str) -> Option<&'a CommandDataOptionValue> {
     options
         .iter()
@@ -102,9 +109,9 @@ fn user_option(options: &[CommandDataOption]) -> Option<UserId> {
     }
 }
 
-fn user_arg(sub: &str, options: &[CommandDataOption]) -> ModResult<UserId> {
+fn user_arg(name: &str, options: &[CommandDataOption]) -> ModResult<UserId> {
     let selected = user_option(options);
-    let pasted = (sub == "unban")
+    let pasted = (name == "unban")
         .then(|| string(options, "user_id"))
         .flatten();
     match (selected, pasted) {
@@ -216,8 +223,8 @@ pub(super) fn duration_words(mut seconds: i64) -> String {
     }
 }
 
-pub fn builder() -> CreateCommand {
-    use CommandOptionType::{Boolean, Channel, Integer, String, SubCommand, User};
+pub fn builders() -> Vec<CreateCommand> {
+    use CommandOptionType::{Boolean, Channel, Integer, String, User};
 
     let user = || CreateCommandOption::new(User, "user", "The member").required(true);
     let channel = || CreateCommandOption::new(Channel, "channel", "Default is this channel");
@@ -236,10 +243,13 @@ pub fn builder() -> CreateCommand {
             .required(true)
             .min_int_value(1)
     };
-    let sub = |name: &str, description: &str, options: Vec<CreateCommandOption>| {
+    let command = |name: &str, description: &str, options: Vec<CreateCommandOption>| {
         options.into_iter().fold(
-            CreateCommandOption::new(SubCommand, name, description),
-            CreateCommandOption::add_sub_option,
+            CreateCommand::new(name)
+                .description(description)
+                .default_member_permissions(permission(name).unwrap_or_else(Permissions::empty))
+                .contexts(vec![InteractionContext::Guild]),
+            CreateCommand::add_option,
         )
     };
     let delete_messages = CreateCommandOption::new(
@@ -251,27 +261,37 @@ pub fn builder() -> CreateCommand {
     .add_int_choice("1 hour", 3600)
     .add_int_choice("1 day", DAY as i32)
     .add_int_choice("7 days", (7 * DAY) as i32);
-    let options = [
-        sub("warn", "Warn a member", vec![user(), reason(true)]),
-        sub("warnings", "Show a member’s active warnings", vec![user()]),
-        sub("unwarn", "Remove a warning by case number", vec![number()]),
-        sub(
+    vec![
+        command("warn", "Warn a member", vec![user(), reason(true)]),
+        command("warnings", "Show a member’s active warnings", vec![user()]),
+        command("unwarn", "Remove a warning by case number", vec![number()]),
+        command(
             "timeout",
             "Time out a member",
             vec![user(), duration(true), reason(false)],
         ),
-        sub(
+        command(
             "untimeout",
             "Lift a member’s timeout",
             vec![user(), reason(false)],
         ),
-        sub("kick", "Kick a member", vec![user(), reason(false)]),
-        sub(
+        command("kick", "Kick a member", vec![user(), reason(false)]),
+        command(
             "ban",
-            "Ban a user. Leave duration empty for a permanent ban",
-            vec![user(), reason(false), duration(false), delete_messages],
+            "Ban a user permanently, temporarily or as a softban",
+            vec![
+                user(),
+                reason(false),
+                duration(false),
+                delete_messages,
+                CreateCommandOption::new(
+                    Boolean,
+                    "softban",
+                    "Remove the ban immediately after deleting messages",
+                ),
+            ],
         ),
-        sub(
+        command(
             "unban",
             "Unban a user. Pick a user or enter their ID",
             vec![
@@ -285,22 +305,7 @@ pub fn builder() -> CreateCommand {
                 reason(false),
             ],
         ),
-        sub(
-            "softban",
-            "Kick a member and delete one day of their messages",
-            vec![user(), reason(false)],
-        ),
-        sub(
-            "duration",
-            "Change a timeout or temporary ban’s length",
-            vec![number(), duration(true)],
-        ),
-        sub(
-            "moderations",
-            "Show active temporary bans and timeouts",
-            vec![],
-        ),
-        sub(
+        command(
             "purge",
             "Delete recent messages",
             vec![
@@ -318,27 +323,17 @@ pub fn builder() -> CreateCommand {
                 CreateCommandOption::new(Boolean, "bots_only", "Only delete messages from bots"),
             ],
         ),
-        sub(
+        command(
             "lock",
             "Stop everyone from sending messages in a channel",
             vec![channel(), reason(false)],
         ),
-        sub(
+        command(
             "unlock",
             "Restore the channel’s permissions from before the lock",
             vec![channel()],
         ),
-        sub(
-            "lockdown",
-            "Lock or unlock the configured channels",
-            vec![
-                CreateCommandOption::new(String, "state", "Lock or unlock")
-                    .required(true)
-                    .add_string_choice("On", "on")
-                    .add_string_choice("Off", "off"),
-            ],
-        ),
-        sub(
+        command(
             "slowmode",
             "Set the delay between messages. Use zero to turn it off",
             vec![
@@ -349,44 +344,32 @@ pub fn builder() -> CreateCommand {
                 channel(),
             ],
         ),
-        sub("case", "Show one moderation case", vec![number()]),
-        sub(
+        command("case", "Show one moderation case", vec![number()]),
+        command(
             "reason",
             "Edit a case’s reason",
             vec![number(), reason(true)],
         ),
-        sub(
+        command(
             "modlogs",
             "Show a member’s moderation history",
             vec![user()],
         ),
-        sub(
-            "note",
-            "Append a private note about a member",
-            vec![
-                user(),
-                CreateCommandOption::new(String, "text", "Your note")
-                    .required(true)
-                    .max_length(members::MAX_NOTE_CHARS as u16),
-            ],
-        ),
-    ];
-
-    let command = CreateCommand::new(COMMAND)
-        .description("Moderate members, manage channels and look up cases")
-        .default_member_permissions(Permissions::MODERATE_MEMBERS)
-        .contexts(vec![InteractionContext::Guild]);
-    options.into_iter().fold(command, CreateCommand::add_option)
+    ]
 }
 
-fn permission(sub: &str) -> Option<Permissions> {
-    Some(match sub {
-        "warn" | "unwarn" | "warnings" | "timeout" | "untimeout" | "note" | "case" | "reason"
-        | "modlogs" | "moderations" | "duration" => Permissions::MODERATE_MEMBERS,
+pub fn owns_command(name: &str) -> bool {
+    permission(name).is_some()
+}
+
+fn permission(name: &str) -> Option<Permissions> {
+    Some(match name {
+        "warn" | "unwarn" | "warnings" | "timeout" | "untimeout" | "case" | "reason"
+        | "modlogs" => Permissions::MODERATE_MEMBERS,
         "kick" => Permissions::KICK_MEMBERS,
-        "ban" | "unban" | "softban" => Permissions::BAN_MEMBERS,
+        "ban" | "unban" => Permissions::BAN_MEMBERS,
         "purge" => Permissions::MANAGE_MESSAGES,
-        "lock" | "unlock" | "lockdown" | "slowmode" => Permissions::MANAGE_CHANNELS,
+        "lock" | "unlock" | "slowmode" => Permissions::MANAGE_CHANNELS,
         _ => return None,
     })
 }
@@ -618,12 +601,17 @@ impl Moderator {
         let administrator = member
             .as_ref()
             .is_some_and(|member| self.guild.member_permissions(member).administrator());
+        let profile = TargetProfile {
+            username: user.name.clone(),
+            avatar: member.as_ref().map_or_else(|| user.face(), Member::face),
+        };
         let timeout_until = member
             .and_then(|member| member.communication_disabled_until)
             .map(|end| end.unix_timestamp());
         Ok(Target {
             id,
             name,
+            profile,
             administrator,
             timeout_until,
         })
@@ -633,6 +621,7 @@ impl Moderator {
 struct Target {
     id: UserId,
     name: String,
+    profile: TargetProfile,
     administrator: bool,
     timeout_until: Option<i64>,
 }
@@ -689,6 +678,7 @@ fn draft(guild: u64, kind: Kind, target: (u64, &str), by: (u64, &str), reason: &
         dm_delivered: None,
         related_case_id: None,
         ban_audit_reason: None,
+        target_profile: None,
     }
 }
 
@@ -701,12 +691,13 @@ fn followup(case: &Case, kind: Kind, by: (u64, &str), reason: &str) -> NewCase {
         reason,
     );
     result.related_case_id = Some(case.id);
+    result.target_profile.clone_from(&case.target_profile);
     result
 }
 
 fn case_embed(case: &Case) -> CreateEmbed {
     let reason = if case.reason.is_empty() {
-        format!("No reason given — use /mod reason {}", case.id)
+        format!("No reason given — use /reason number: {}", case.id)
     } else {
         case.reason.clone()
     };
@@ -753,66 +744,8 @@ fn case_embed(case: &Case) -> CreateEmbed {
     embed
 }
 
-async fn post_log(ctx: &Context, case: &Case) {
-    let Some(id) = control::id("VIZIER_MOD_LOG_CHANNEL").filter(|id| *id != 0) else {
-        return;
-    };
-    let channel = ChannelId::new(id);
-    match channel.to_channel(ctx).await {
-        Ok(Channel::Guild(channel)) if channel.guild_id.get() == case.guild_id => {}
-        _ => {
-            tracing::warn!(case = case.id, %channel, "mod: log channel is unavailable in this server");
-            return;
-        }
-    }
-    let message = channel
-        .send_message(
-            &ctx.http,
-            CreateMessage::new()
-                .embed(case_embed(case))
-                .allowed_mentions(quiet_mentions()),
-        )
-        .await;
-    match message {
-        Ok(message) => {
-            if let Err(error) =
-                db().and_then(|db| Ok(db.lock().set_log(case.id, id, message.id.get())?))
-            {
-                tracing::error!(case = case.id, %error, "mod: could not save the log message");
-            }
-        }
-        Err(error) => tracing::warn!(case = case.id, %error, "mod: could not post the case log"),
-    }
-}
-
-async fn update_log(ctx: Option<&Context>, case: &Case) -> ModResult<()> {
-    let (Some(channel), Some(message)) = (case.log_channel_id, case.log_message_id) else {
-        return Ok(());
-    };
-    let ctx = ctx.ok_or_else(|| {
-        ModError::Unavailable("Discord is unavailable. Try again to update the case log.".into())
-    })?;
-    let result = ChannelId::new(channel)
-        .edit_message(
-            &ctx.http,
-            MessageId::new(message),
-            EditMessage::new()
-                .embed(case_embed(case))
-                .allowed_mentions(quiet_mentions()),
-        )
-        .await;
-    match result {
-        Ok(_) => Ok(()),
-        Err(error) if matches!(discord_status(&error), Some((404, 10003 | 10008))) => {
-            tracing::warn!(case = case.id, "mod: the original case log post is gone");
-            Ok(())
-        }
-        Err(error) => Err(failed(error)),
-    }
-}
-
 async fn record(ctx: Option<&Context>, draft: &NewCase) -> ModResult<Case> {
-    let case = db()?.lock().record(draft)?;
+    let case = db()?.lock().record(draft, case_start())?;
     if let Some(ctx) = ctx {
         post_log(ctx, &case).await;
     }
@@ -867,35 +800,6 @@ async fn send_dm(ctx: &Context, draft: &NewCase) -> Option<bool> {
         tracing::debug!(target = draft.target_id, %error, "mod: member DM failed");
     }
     Some(result.is_ok())
-}
-
-async fn public_line(ctx: &Context, channel: ChannelId, case: &Case) {
-    if !control::on("VIZIER_MOD_PUBLIC", true) {
-        return;
-    }
-    let name = clean_name(&case.target_name);
-    let line = match case.kind {
-        Kind::Warn => format!("⚠️ **{name}** was warned."),
-        Kind::Unwarn => format!("A warning for **{name}** was removed."),
-        Kind::Timeout => format!("**{name}** was timed out."),
-        Kind::Untimeout => format!("**{name}**’s timeout was lifted."),
-        Kind::Kick => format!("**{name}** was kicked."),
-        Kind::Ban => format!("**{name}** was banned."),
-        Kind::Unban => format!("**{name}** was unbanned."),
-        Kind::Softban => format!("**{name}** was softbanned."),
-        _ => return,
-    };
-    if let Err(error) = channel
-        .send_message(
-            &ctx.http,
-            CreateMessage::new()
-                .content(line)
-                .allowed_mentions(quiet_mentions()),
-        )
-        .await
-    {
-        tracing::warn!(case = case.id, %error, "mod: could not post the public line");
-    }
 }
 
 async fn timeout_discord(
@@ -981,7 +885,8 @@ async fn member_action(ctx: &Context, draft: &mut NewCase, delete_seconds: u32) 
     };
     if was_banned && (draft.duration_secs.is_some() || draft.kind == Kind::Softban) {
         return Err(ModError::Conflict(
-            "That user is already banned. Use /mod duration to change a temporary ban.".into(),
+            "That user is already banned. To change a temporary ban, open its case in the panel."
+                .into(),
         ));
     }
 
@@ -1053,10 +958,8 @@ async fn member_action(ctx: &Context, draft: &mut NewCase, delete_seconds: u32) 
 }
 
 fn delete_seconds(kind: Kind, options: &[CommandDataOption]) -> ModResult<u32> {
-    if kind == Kind::Softban {
-        return Ok(DAY as u32);
-    }
-    let seconds = integer(options, "delete_messages").unwrap_or(0);
+    let default = if kind == Kind::Softban { DAY } else { 0 };
+    let seconds = integer(options, "delete_messages").unwrap_or(default);
     match seconds {
         0 | 3600 | DAY | 604_800 => Ok(seconds as u32),
         _ => Err(ModError::Invalid(
@@ -1065,19 +968,47 @@ fn delete_seconds(kind: Kind, options: &[CommandDataOption]) -> ModResult<u32> {
     }
 }
 
+fn member_action_options(
+    name: &str,
+    options: &[CommandDataOption],
+) -> ModResult<(Kind, Option<i64>, u32)> {
+    let softban = name == "ban"
+        && matches!(
+            option(options, "softban"),
+            Some(CommandDataOptionValue::Boolean(true))
+        );
+    let kind = if softban {
+        Kind::Softban
+    } else {
+        Kind::from_key(name)
+            .ok_or_else(|| ModError::Invalid("Choose a moderation action.".into()))?
+    };
+    let length = string(options, "duration").unwrap_or_default().trim();
+    let length = match kind {
+        Kind::Timeout => Some(duration(length, true)?),
+        Kind::Ban if !length.is_empty() => Some(duration(length, false)?),
+        Kind::Softban if !length.is_empty() => {
+            return Err(ModError::Invalid(
+                "Leave duration empty for a softban.".into(),
+            ));
+        }
+        _ => None,
+    };
+    Ok((kind, length, delete_seconds(kind, options)?))
+}
+
 async fn run_member(
     ctx: &Context,
     moderator: &Moderator,
-    sub: &str,
+    name: &str,
     options: &[CommandDataOption],
 ) -> ModResult<Case> {
-    let kind = Kind::from_key(sub)
-        .ok_or_else(|| ModError::Invalid("Choose a moderation action.".into()))?;
+    let (kind, length, delete_seconds) = member_action_options(name, options)?;
     let guild = moderator.guild.id.get();
     let target = moderator
         .target(
             ctx,
-            user_arg(sub, options)?,
+            user_arg(name, options)?,
             !matches!(kind, Kind::Ban | Kind::Unban),
         )
         .await?;
@@ -1090,12 +1021,6 @@ async fn run_member(
         string(options, "reason").unwrap_or_default(),
         kind == Kind::Warn,
     )?;
-    let length = string(options, "duration").unwrap_or_default().trim();
-    let length = match kind {
-        Kind::Timeout => Some(duration(length, true)?),
-        Kind::Ban if !length.is_empty() => Some(duration(length, false)?),
-        _ => None,
-    };
     let mut draft = draft(
         guild,
         kind,
@@ -1104,6 +1029,7 @@ async fn run_member(
         reason,
     );
     draft.duration_secs = length;
+    draft.target_profile = Some(target.profile);
     let prior = match kind {
         Kind::Untimeout => Some(Kind::Timeout),
         Kind::Unban => Some(Kind::Ban),
@@ -1115,7 +1041,7 @@ async fn run_member(
             .active_case(guild, target.id.get(), prior)?
             .map(|case| case.id);
     }
-    member_action(ctx, &mut draft, delete_seconds(kind, options)?).await
+    member_action(ctx, &mut draft, delete_seconds).await
 }
 
 async fn edit_reason(
@@ -1134,7 +1060,7 @@ async fn edit_reason(
             let draft = followup(case, Kind::Reason, actor, reason);
             store
                 .lock()
-                .edit_reason_record(case.id, reason, &draft)
+                .edit_reason_record(case.id, reason, &draft, case_start())
                 .map(|records| records.map(|(_, action)| action))
         } else {
             store.lock().edit_reason(case.id, reason)
@@ -1160,7 +1086,7 @@ async fn unwarn(ctx: Option<&Context>, case: &Case, by: (u64, &str)) -> ModResul
     let draft = followup(case, Kind::Unwarn, by, "Warning removed");
     let action = db()?
         .lock()
-        .unwarn(case.id, &draft)?
+        .unwarn(case.id, &draft, case_start())?
         .ok_or_else(|| ModError::Conflict("That case is not an active warning.".into()))?;
     if let Some(ctx) = ctx {
         post_log(ctx, &action).await;
@@ -1218,40 +1144,6 @@ async fn change_duration(
     Ok(updated)
 }
 
-async fn note(
-    ctx: &Context,
-    moderator: &Moderator,
-    target: &Target,
-    text: &str,
-) -> ModResult<Case> {
-    let text = text.trim();
-    if text.is_empty() {
-        return Err(ModError::Invalid("Enter a note first.".into()));
-    }
-    let mut note = members::get(target.id.get())
-        .unwrap_or_else(|| members::MemberNote::blank(target.id.get(), &target.name))
-        .marked_by_mod();
-    if !note.notes.is_empty() {
-        note.notes.push('\n');
-    }
-    note.notes.push_str(text);
-    note.name.clone_from(&target.name);
-    note.use_in_replies = false;
-    members::validate(&note).map_err(ModError::Invalid)?;
-    members::save(&note, moderator.id()).map_err(|error| {
-        tracing::error!(%error, "mod: could not save the member note");
-        ModError::Store
-    })?;
-    let draft = draft(
-        moderator.guild.id.get(),
-        Kind::Note,
-        (target.id.get(), &target.name),
-        (moderator.id(), moderator.name()),
-        "Private member note added",
-    );
-    record(Some(ctx), &draft).await
-}
-
 fn warning_threshold(
     guild: u64,
     target: u64,
@@ -1302,7 +1194,7 @@ async fn escalate(ctx: &Context, warning: &Case, channel: ChannelId) -> ModResul
     );
     draft.duration_secs = Some(length);
     let case = member_action(ctx, &mut draft, 0).await?;
-    public_line(ctx, channel, &case).await;
+    public_notice(ctx, channel, &case).await;
     Ok(())
 }
 
@@ -1386,6 +1278,53 @@ pub(super) async fn panel_lift(
     member_action(ctx, &mut draft, 0).await
 }
 
+pub(super) async fn panel_change_duration(
+    ctx: &Context,
+    guild: u64,
+    id: i64,
+    by: u64,
+    value: &str,
+) -> ModResult<Case> {
+    let _mutation = MUTATIONS.lock().await;
+    let case = case_for(guild, id)?;
+    let required = match case.kind {
+        Kind::Ban => Permissions::BAN_MEMBERS,
+        Kind::Timeout => Permissions::MODERATE_MEMBERS,
+        _ => {
+            return Err(ModError::Conflict(
+                "Choose an active timeout or temporary ban case.".into(),
+            ));
+        }
+    };
+    let moderator =
+        Moderator::check(ctx, GuildId::new(guild), UserId::new(by), None, required).await?;
+    let target = moderator
+        .target(ctx, UserId::new(case.target_id), false)
+        .await?;
+    change_duration(ctx, &case, value, &moderator, &target).await
+}
+
+pub(super) async fn panel_lockdown(
+    ctx: &Context,
+    guild: u64,
+    by: u64,
+    lock: bool,
+) -> ModResult<String> {
+    let _mutation = MUTATIONS.lock().await;
+    let moderator = Moderator::load(ctx, GuildId::new(guild), UserId::new(by)).await?;
+    channel_actions::lockdown(
+        ctx,
+        &moderator,
+        lock,
+        &audit_reason(
+            moderator.name(),
+            if lock { "Lockdown on" } else { "Lockdown off" },
+        ),
+    )
+    .await
+    .map_err(ModError::Invalid)
+}
+
 async fn panel_target(
     ctx: &Context,
     case: &Case,
@@ -1426,7 +1365,6 @@ async fn check_live_sanction(ctx: &Context, case: &Case, target: &Target) -> Mod
 enum Listing {
     Warnings(UserId),
     History(UserId),
-    Timed,
 }
 
 impl Listing {
@@ -1434,14 +1372,12 @@ impl Listing {
         match self {
             Self::Warnings(_) => "warnings",
             Self::History(_) => "modlogs",
-            Self::Timed => "moderations",
         }
     }
 
-    fn id(self) -> u64 {
+    fn user(self) -> UserId {
         match self {
-            Self::Warnings(user) | Self::History(user) => user.get(),
-            Self::Timed => 0,
+            Self::Warnings(user) | Self::History(user) => user,
         }
     }
 
@@ -1449,7 +1385,6 @@ impl Listing {
         match self {
             Self::Warnings(user) => format!("Warnings for <@{user}>"),
             Self::History(user) => format!("Moderation history for <@{user}>"),
-            Self::Timed => "Active bans and timeouts".into(),
         }
     }
 }
@@ -1463,34 +1398,16 @@ fn listing_page(
     let offset = page
         .checked_mul(PAGE_SIZE)
         .ok_or_else(|| ModError::Invalid("That page is unavailable.".into()))?;
-    let now = Utc::now().timestamp();
-    let (cases, total) = {
-        let db = db()?.lock();
-        match listing {
-            Listing::Warnings(user) | Listing::History(user) => db.list(
-                &Filter {
-                    guild_id: guild,
-                    target_id: Some(user.get()),
-                    active_warnings: matches!(listing, Listing::Warnings(_)),
-                    ..Filter::default()
-                },
-                PAGE_SIZE,
-                offset,
-            )?,
-            Listing::Timed => {
-                let cases = db.active_timed(guild, now)?;
-                let total = cases.len() as i64;
-                (
-                    cases
-                        .into_iter()
-                        .skip(offset as usize)
-                        .take(PAGE_SIZE as usize)
-                        .collect(),
-                    total,
-                )
-            }
-        }
-    };
+    let (cases, total) = db()?.lock().list(
+        &Filter {
+            guild_id: guild,
+            target_id: Some(listing.user().get()),
+            active_warnings: matches!(listing, Listing::Warnings(_)),
+            ..Filter::default()
+        },
+        PAGE_SIZE,
+        offset,
+    )?;
     let mut header = listing.title();
     if cases.is_empty() {
         header.push_str(if total == 0 {
@@ -1502,30 +1419,17 @@ fn listing_page(
     // Mentions in the heading render as names without sending a ping.
     let mut embed = CreateEmbed::new().description(header);
     for case in &cases {
-        let details = match listing {
-            Listing::Timed => {
-                let end = case.expires_at.unwrap_or(now);
-                let left = if end <= now {
-                    "Unban due".into()
-                } else {
-                    format!("{} left", duration_words(end - now))
-                };
-                format!("<@{}> · {left}", case.target_id)
-            }
-            _ => {
-                let reason = if case.reason.is_empty() {
-                    "No reason given"
-                } else {
-                    &case.reason
-                };
-                let removed = if case.deleted { " · Removed" } else { "" };
-                format!(
-                    "<t:{}:f> · {}{removed}\n{reason}",
-                    case.created_at,
-                    clean_name(&case.moderator_name)
-                )
-            }
+        let reason = if case.reason.is_empty() {
+            "No reason given"
+        } else {
+            &case.reason
         };
+        let removed = if case.deleted { " · Removed" } else { "" };
+        let details = format!(
+            "<t:{}:f> · {}{removed}\n{reason}",
+            case.created_at,
+            clean_name(&case.moderator_name)
+        );
         embed = embed.field(
             format!("#{} · {}", case.id, case.kind.label()),
             details,
@@ -1540,7 +1444,7 @@ fn listing_page(
             CreateButton::new(format!(
                 "{PREFIX}{}:{viewer}:{}:{target}",
                 listing.kind(),
-                listing.id()
+                listing.user()
             ))
             .label(label)
             .disabled(disabled)
@@ -1566,13 +1470,13 @@ async fn execute(
     ctx: &Context,
     command: &CommandInteraction,
     guild: GuildId,
-    sub: &str,
-    options: &[CommandDataOption],
 ) -> ModResult<Outcome> {
+    let name = command.data.name.as_str();
+    let options = &command.data.options;
     let required =
-        permission(sub).ok_or_else(|| ModError::Invalid("Choose a moderation action.".into()))?;
-    if matches!(sub, "purge" | "lock" | "unlock" | "lockdown" | "slowmode") {
-        let message = channel_actions::run(ctx, command, sub, options)
+        permission(name).ok_or_else(|| ModError::Invalid("Choose a moderation action.".into()))?;
+    if matches!(name, "purge" | "lock" | "unlock" | "slowmode") {
+        let message = channel_actions::run(ctx, command, name, options)
             .await
             .map_err(ModError::Invalid)?;
         return Ok(Outcome::View(reply(message)));
@@ -1587,42 +1491,29 @@ async fn execute(
     .await?;
     let guild = guild.get();
     let by = (moderator.id(), moderator.name());
-    let view = match sub {
-        "warn" | "timeout" | "untimeout" | "kick" | "ban" | "unban" | "softban" => {
+    let view = match name {
+        "warn" | "timeout" | "untimeout" | "kick" | "ban" | "unban" => {
             return Ok(Outcome::Action(
-                run_member(ctx, &moderator, sub, options).await?,
-            ));
-        }
-        "note" => {
-            let target = moderator.target(ctx, user_arg(sub, options)?, true).await?;
-            return Ok(Outcome::Action(
-                note(
-                    ctx,
-                    &moderator,
-                    &target,
-                    string(options, "text").unwrap_or_default(),
-                )
-                .await?,
+                run_member(ctx, &moderator, name, options).await?,
             ));
         }
         "warnings" | "modlogs" => {
             let target = moderator
-                .target(ctx, user_arg(sub, options)?, false)
+                .target(ctx, user_arg(name, options)?, false)
                 .await?;
-            let listing = if sub == "warnings" {
+            let listing = if name == "warnings" {
                 Listing::Warnings(target.id)
             } else {
                 Listing::History(target.id)
             };
             listing_page(guild, moderator.id(), listing, 0)?
         }
-        "moderations" => listing_page(guild, moderator.id(), Listing::Timed, 0)?,
-        "case" | "reason" | "unwarn" | "duration" => {
+        "case" | "reason" | "unwarn" => {
             let case = case_for(guild, case_id(options)?)?;
-            let target = moderator
+            moderator
                 .target(ctx, UserId::new(case.target_id), false)
                 .await?;
-            match sub {
+            match name {
                 "reason" => {
                     let updated = edit_reason(
                         Some(ctx),
@@ -1634,18 +1525,6 @@ async fn execute(
                     reply(format!("Updated the reason for case #{}.", updated.id))
                 }
                 "unwarn" => return Ok(Outcome::Action(unwarn(Some(ctx), &case, by).await?)),
-                "duration" => {
-                    let case = change_duration(
-                        ctx,
-                        &case,
-                        string(options, "duration").unwrap_or_default(),
-                        &moderator,
-                        &target,
-                    )
-                    .await?;
-                    let duration = case.duration_secs.map(duration_words).unwrap_or_default();
-                    reply(format!("Updated case #{} to {duration}.", case.id))
-                }
                 _ => reply("").embed(case_embed(&case)),
             }
         }
@@ -1655,30 +1534,25 @@ async fn execute(
 }
 
 pub async fn on_command(ctx: &Context, command: &CommandInteraction) {
-    if !control::on("VIZIER_MOD", false) {
-        let _ = command.create_response(&ctx.http, ephemeral(OFF)).await;
-        return;
-    }
     let Some(guild) = command.guild_id else {
         let _ = command
             .create_response(&ctx.http, ephemeral("Use this command in the server."))
             .await;
         return;
     };
-    let Some(sub) = command.data.options.first() else {
+    let (log_ctx, log_command) = (ctx.clone(), command.clone());
+    tokio::spawn(async move { post_command_log(&log_ctx, &log_command, guild).await });
+    if !control::on("VIZIER_MOD", false) {
+        let _ = command.create_response(&ctx.http, ephemeral(OFF)).await;
         return;
-    };
-    let CommandDataOptionValue::SubCommand(options) = &sub.value else {
-        return;
-    };
-    let sub = sub.name.as_str();
+    }
     if let Err(error) = command.defer_ephemeral(&ctx.http).await {
         tracing::warn!(%error, "mod: could not acknowledge the command");
         return;
     }
     let _mutation = if matches!(
-        sub,
-        "warnings" | "moderations" | "case" | "modlogs" | "purge" | "slowmode"
+        command.data.name.as_str(),
+        "warnings" | "case" | "modlogs" | "purge" | "slowmode"
     ) {
         None
     } else {
@@ -1686,13 +1560,13 @@ pub async fn on_command(ctx: &Context, command: &CommandInteraction) {
     };
 
     let result = match db() {
-        Ok(_) => execute(ctx, command, guild, sub, options).await,
+        Ok(_) => execute(ctx, command, guild).await,
         Err(error) => Err(error),
     };
     let (response, warning) = match result {
         Ok(Outcome::View(response)) => (response, None),
         Ok(Outcome::Action(case)) => {
-            public_line(ctx, command.channel_id, &case).await;
+            public_notice(ctx, command.channel_id, &case).await;
             let response = reply(format!(
                 "Case #{} · {} recorded.",
                 case.id,
@@ -1728,7 +1602,6 @@ fn page_button(id: &str) -> Option<(u64, Listing, u32)> {
     let listing = match (kind, target) {
         ("warnings", target) if target != 0 => Listing::Warnings(UserId::new(target)),
         ("modlogs", target) if target != 0 => Listing::History(UserId::new(target)),
-        ("moderations", 0) => Listing::Timed,
         _ => return None,
     };
     Some((owner, listing, page))
@@ -1751,9 +1624,7 @@ async fn move_page(
         Permissions::MODERATE_MEMBERS,
     )
     .await?;
-    if let Listing::Warnings(user) | Listing::History(user) = listing {
-        moderator.target(ctx, user, false).await?;
-    }
+    moderator.target(ctx, listing.user(), false).await?;
     listing_page(guild.get(), moderator.id(), listing, page)
 }
 
@@ -1873,7 +1744,7 @@ async fn tracked_ban(ctx: &Context, case: &Case) -> ModResult<TrackedBan> {
 }
 
 async fn finish_ban(ctx: &Context, draft: &NewCase) -> ModResult<Case> {
-    let case = db()?.lock().record_pending_ban(draft)?;
+    let case = db()?.lock().record_pending_ban(draft, case_start())?;
     post_log(ctx, &case).await;
     Ok(case)
 }
@@ -1972,7 +1843,9 @@ async fn expire_ban(ctx: &Context, original: &Case) -> ModResult<()> {
         // saving the case. Do not issue another unban for a missing ban.
         TrackedBan::Gone => {}
     }
-    let recorded = db()?.lock().expire_ban(state.id, now, &draft)?;
+    let recorded = db()?
+        .lock()
+        .expire_ban(state.id, now, &draft, case_start())?;
     if let Some(recorded) = recorded {
         post_log(ctx, &recorded).await;
     }
@@ -2091,7 +1964,9 @@ mod tests {
     }
 
     #[test]
-    fn subcommands_have_expected_permissions_and_discord_limits() {
+    fn moderation_commands_are_guild_only_with_their_own_permissions() {
+        use super::super::{MONTH_OFF, PAUSED_OFF, RETIRED_COMMANDS};
+
         let expected = [
             ("warn", Permissions::MODERATE_MEMBERS),
             ("warnings", Permissions::MODERATE_MEMBERS),
@@ -2101,42 +1976,91 @@ mod tests {
             ("kick", Permissions::KICK_MEMBERS),
             ("ban", Permissions::BAN_MEMBERS),
             ("unban", Permissions::BAN_MEMBERS),
-            ("softban", Permissions::BAN_MEMBERS),
-            ("duration", Permissions::MODERATE_MEMBERS),
-            ("moderations", Permissions::MODERATE_MEMBERS),
             ("purge", Permissions::MANAGE_MESSAGES),
             ("lock", Permissions::MANAGE_CHANNELS),
             ("unlock", Permissions::MANAGE_CHANNELS),
-            ("lockdown", Permissions::MANAGE_CHANNELS),
             ("slowmode", Permissions::MANAGE_CHANNELS),
             ("case", Permissions::MODERATE_MEMBERS),
             ("reason", Permissions::MODERATE_MEMBERS),
             ("modlogs", Permissions::MODERATE_MEMBERS),
-            ("note", Permissions::MODERATE_MEMBERS),
         ];
-        let command = serde_json::to_value(builder()).unwrap();
-        let subs = command["options"].as_array().unwrap();
-        assert_eq!(command["name"], "mod");
-        assert_eq!(command["contexts"], serde_json::json!([0]));
-        assert_eq!(
-            command["default_member_permissions"],
-            Permissions::MODERATE_MEMBERS.bits().to_string()
-        );
-        assert_eq!(subs.len(), expected.len());
-        assert!(subs.len() <= 25);
-        fn valid_descriptions(command: &serde_json::Value) {
-            let description = command["description"].as_str().unwrap();
-            assert!((1..=100).contains(&description.chars().count()));
-            if let Some(options) = command["options"].as_array() {
-                options.iter().for_each(valid_descriptions);
-            }
-        }
-        valid_descriptions(&command);
+        let commands = serde_json::to_value(builders()).unwrap();
+        let commands = commands.as_array().unwrap();
+        assert_eq!(commands.len(), expected.len());
         for (name, required) in expected {
+            let command = commands
+                .iter()
+                .find(|command| command["name"] == name)
+                .unwrap();
+            assert_eq!(command["contexts"], serde_json::json!([0]));
+            assert_eq!(
+                command["default_member_permissions"],
+                required.bits().to_string()
+            );
             assert_eq!(permission(name), Some(required));
-            assert!(subs.iter().any(|sub| sub["name"] == name));
+            assert!(!MONTH_OFF.contains(&name));
+            assert!(!PAUSED_OFF.contains(&name));
+            assert!(!RETIRED_COMMANDS.contains(&name));
         }
-        assert_eq!(permission("unknown"), None);
+        for removed in [
+            "mod",
+            "softban",
+            "note",
+            "duration",
+            "moderations",
+            "lockdown",
+        ] {
+            assert!(!owns_command(removed));
+        }
+        let options = |name| {
+            commands
+                .iter()
+                .find(|command| command["name"] == name)
+                .unwrap()["options"]
+                .as_array()
+                .unwrap()
+        };
+        let timeout_duration = options("timeout")
+            .iter()
+            .find(|option| option["name"] == "duration")
+            .unwrap();
+        assert_eq!(timeout_duration["required"], true);
+        for (name, kind) in [("duration", 3), ("delete_messages", 4), ("softban", 5)] {
+            let option = options("ban")
+                .iter()
+                .find(|option| option["name"] == name)
+                .unwrap();
+            assert_eq!(option["type"], kind);
+            assert_ne!(option["required"], true);
+        }
+    }
+
+    #[test]
+    fn top_level_ban_options_select_permanent_temporary_and_soft_bans() {
+        let option = |value| serde_json::from_value::<CommandDataOption>(value).unwrap();
+        let duration = || option(serde_json::json!({"name": "duration", "type": 3, "value": "2h"}));
+        let softban = || option(serde_json::json!({"name": "softban", "type": 5, "value": true}));
+        let deletion =
+            || option(serde_json::json!({"name": "delete_messages", "type": 4, "value": 3600}));
+
+        assert_eq!(
+            member_action_options("ban", &[]).unwrap(),
+            (Kind::Ban, None, 0)
+        );
+        assert_eq!(
+            member_action_options("ban", &[duration(), deletion()]).unwrap(),
+            (Kind::Ban, Some(7200), 3600)
+        );
+        assert_eq!(
+            member_action_options("ban", &[softban()]).unwrap(),
+            (Kind::Softban, None, DAY as u32)
+        );
+        assert_eq!(
+            member_action_options("ban", &[softban(), deletion()]).unwrap(),
+            (Kind::Softban, None, 3600)
+        );
+        assert!(member_action_options("ban", &[softban(), duration()]).is_err());
+        assert!(member_action_options("timeout", &[]).is_err());
     }
 
     #[test]

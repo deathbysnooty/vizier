@@ -4316,6 +4316,7 @@
     document.title = 'Mod cases · Loduchand';
     const filters = {
       member: query.get('member') || '', moderator: query.get('moderator') || '', kind: query.get('kind') || '',
+      active_timed: query.get('active_timed') === 'true' ? 'true' : '',
     };
     const currentPage = Math.max(1, Number.parseInt(query.get('page'), 10) || 1);
     const params = (values, pageNumber) => {
@@ -4329,8 +4330,13 @@
       navigate('#/modcases' + (qs ? '?' + qs : ''));
     };
     const refresh = h('button', { class: 'btn', type: 'button', onclick: load }, icon('restart'), 'Refresh');
+    const lockdownButtons = [true, false].map((lock) => {
+      const label = lock ? 'Lock all lockdown channels' : 'Unlock all';
+      return h('button', { class: 'btn', type: 'button', onclick: () => lockdown(lock, label) }, label);
+    });
     page.appendChild(pageHead('Mod cases', null, [
       sectionById('modcmd') ? h('a', { class: 'btn', href: '#/s/modcmd' }, icon('sliders'), 'Settings') : null,
+      ...lockdownButtons,
       refresh,
     ]));
     const summary = h('div', null);
@@ -4338,10 +4344,14 @@
 
     const kind = h('select', { class: 'select', style: 'width:auto;min-width:10rem', 'aria-label': 'Case kind', disabled: true,
       onchange: () => go({ kind: kind.value }) }, h('option', { value: '' }, 'Any kind'));
+    const status = h('select', { class: 'select', style: 'width:auto', 'aria-label': 'Case status',
+      onchange: () => go({ active_timed: status.value }) },
+    h('option', { value: '' }, 'Any status'), h('option', { value: 'true' }, 'Active timed cases'));
+    status.value = filters.active_timed;
     page.appendChild(h('div', { class: 'card msg-search' }, h('div', { class: 'msg-search-filters' },
       modCaseIdPicker('Member', filters.member, (member) => go({ member })),
-      modCaseIdPicker('Moderator', filters.moderator, (moderator) => go({ moderator })), kind,
-      Object.values(filters).some(Boolean) ? h('button', { class: 'btn ghost', type: 'button', onclick: () => go({ member: '', moderator: '', kind: '' }) }, 'Clear filters') : null)));
+      modCaseIdPicker('Moderator', filters.moderator, (moderator) => go({ moderator })), kind, status,
+      Object.values(filters).some(Boolean) ? h('button', { class: 'btn ghost', type: 'button', onclick: () => go({ member: '', moderator: '', kind: '', active_timed: '' }) }, 'Clear filters') : null)));
 
     const holder = h('div', { class: 'card', 'aria-live': 'polite' });
     page.appendChild(holder);
@@ -4349,6 +4359,7 @@
     function setBusy(value) {
       busy = value;
       refresh.disabled = value;
+      lockdownButtons.forEach((button) => { button.disabled = value; });
       holder.querySelectorAll('button[data-case-action]').forEach((button) => { button.disabled = value; });
     }
 
@@ -4414,6 +4425,7 @@
           row.expires_at !== null ? h('div', { class: 'sub' }, date(row.expires_at)) : null),
         h('td', null, h('span', { class: 'badge' + (row.can_lift || row.can_unwarn ? ' on' : '') }, row.status)),
         h('td', null, h('div', { class: 'row gap wrap' }, action('reason', 'Edit reason'),
+          row.can_change_duration ? action('duration', 'Change length') : null,
           row.can_unwarn ? action('unwarn', 'Remove warning') : null,
           row.can_lift ? action('lift', row.kind === 'ban' ? 'Unban' : 'Lift timeout') : null)));
     }
@@ -4436,22 +4448,45 @@
       const reason = action === 'reason' ? h('textarea', {
         class: 'textarea', rows: 4, maxlength: 800, value: row.reason, 'aria-label': 'Case reason',
       }) : null;
+      const duration = action === 'duration' ? h('input', {
+        class: 'input', type: 'text', maxlength: 60, value: row.duration_label, 'aria-label': 'Total duration',
+      }) : null;
       const confirmed = await confirmDialog({ title: label + ' for case #' + row.id + '?',
         body: reason ? h('div', null, row.has_log_post ? h('p', null, 'This also updates the case’s mod-log post.') : null, reason)
+          : duration ? h('label', null, 'Total time from when the case started (for example, 2h or 1 day)', duration)
           : row.member.name + ' · ' + row.kind_label,
-        confirm: reason ? 'Save reason' : label, danger: !reason, icon: reason ? 'edit' : 'shield' });
+        confirm: reason ? 'Save reason' : label, danger: !reason && !duration, icon: reason || duration ? 'edit' : 'shield' });
       if (!confirmed || busy || !holder.isConnected) return;
       const text = reason && reason.value.trim();
       if (reason && !text) { toast('Enter a reason.', 'error'); return; }
       if (text && Array.from(text).length > 400) { toast('Keep the reason to 400 characters.', 'error'); return; }
+      const length = duration && duration.value.trim();
+      if (duration && !length) { toast('Enter a duration.', 'error'); return; }
       setBusy(true);
       try {
-        const result = await api('POST', '/modcases/' + row.id + '/' + action, reason ? { reason: text } : undefined);
+        const body = reason ? { reason: text } : duration ? { duration: length } : undefined;
+        const result = await api('POST', '/modcases/' + row.id + '/' + action, body);
         toast(result.message);
         refreshAudit();
       } catch (err) { toast(err.message, 'error'); }
       finally { setBusy(false); }
       await load();
+    }
+
+    async function lockdown(lock, label) {
+      if (busy || !holder.isConnected) return;
+      const confirmed = await confirmDialog({ title: label + '?',
+        body: lock ? 'Stop members from sending messages in the configured lockdown channels.'
+          : 'Restore the previous channel permissions in the configured lockdown channels.',
+        confirm: label, danger: lock, icon: 'shield' });
+      if (!confirmed || busy || !holder.isConnected) return;
+      setBusy(true);
+      try {
+        const result = await api('POST', '/modcases/lockdown', { lock });
+        toast(result.message);
+        refreshAudit();
+      } catch (err) { toast(err.message, 'error'); }
+      finally { setBusy(false); }
     }
 
     load();

@@ -27,6 +27,7 @@ use crate::storage::state::StateStorage;
 use crate::transport::VizierTransport;
 use crate::utils::remove_think_tags;
 
+mod afk;
 mod announce;
 mod automod;
 mod automod_store;
@@ -198,6 +199,9 @@ impl VizierChannel for DiscordChannelReader {
         // saved from the panel has to win over the environment from the start.
         if let Err(err) = control::open(&self.deps.config.workspace) {
             tracing::warn!("control: store not opened: {}", err);
+        }
+        if let Err(err) = afk::open(&self.deps.config.workspace) {
+            tracing::warn!("afk: store not opened: {err}");
         }
         // Where the "this restart was asked for" note is left and read.
         updates::open(&self.deps.config.workspace);
@@ -1402,7 +1406,10 @@ const RETIRED_COMMANDS: &[&str] = &[
     // it - registering fewer commands is not the same as removing any.
     "dare", "darehelp", "dareskip", "darestop",
     "announce", "image", "invitedby", "invites", "about", "forgetme", "samebanda", "remind",
-    "reminders", "snitchdrop", "weeklyscan",
+    "reminders", "snitchdrop", "weeklyscan", "mod",
+    "chess", "chesshelp", "chessstop", "chesstop", "duel", "duelhelp", "duelstop", "dueltop",
+    "anagramhelp", "geohelp", "guesshelp", "moviehelp", "puzzlehelp", "sudokuhelp",
+    "egg", "hatch", "dragon", "quizadd", "npatstop",
 ];
 
 /// Hides an admin command from members' / menu: only people with Manage Server
@@ -1434,6 +1441,272 @@ fn is_game_channel(channel: u64) -> bool {
 
 fn admin_command(command: CreateCommand) -> CreateCommand {
     command.default_member_permissions(serenity::all::Permissions::MANAGE_GUILD)
+}
+
+fn global_command_builders(cup_running: bool, month_running: bool) -> Vec<CreateCommand> {
+    let stop = CreateCommand::new("stop")
+        .description("admin only: silence the bot everywhere until /resume");
+    let mut commands: Vec<CreateCommand> = Vec::new();
+
+    commands.push(admin_command(stop));
+
+    let resume =
+        CreateCommand::new("resume").description("admin only: bring the bot back after /stop");
+    commands.push(admin_command(resume));
+
+    let help = control::help::builder();
+    commands.push(help);
+
+    let letter = CreateCommand::new("letter")
+        .description("send someone an anonymous letter")
+        .add_option(
+            CreateCommandOption::new(
+                serenity::all::CommandOptionType::User,
+                "recipient",
+                "who it is for",
+            )
+            .required(true),
+        )
+        .add_option(
+            CreateCommandOption::new(
+                serenity::all::CommandOptionType::String,
+                "message",
+                "what you want to say",
+            )
+            .required(true),
+        );
+    commands.push(letter);
+
+    let inbox = CreateCommand::new("letterbox")
+        .description("check your unopened anonymous letters (only you see this)");
+    commands.push(inbox);
+
+    // Right-click a message -> Apps -> Quote.
+    let quote_cmd = CreateCommand::new("Quote").kind(serenity::all::CommandType::Message);
+    commands.push(quote_cmd);
+
+    // Right-click a message -> Apps -> Biski: a screenshot of it in the biski channel.
+    commands.push(CreateCommand::new("Biski").kind(serenity::all::CommandType::Message));
+    commands.push(dragme::invite_command());
+    commands.push(dragme::command());
+    commands.push(dragme::invite_slash_command());
+    commands.push(afk::builder());
+    commands.push(tempvc_panel::command());
+
+    let rejoinstats = CreateCommand::new("rejoinstats")
+        .description("who keeps leaving and coming back");
+    commands.push(rejoinstats);
+
+    let quiz_cmd = CreateCommand::new("quiz").description("start the never-ending quiz (quiz channel only)");
+    commands.push(quiz_cmd);
+
+    let quiz_board = CreateCommand::new("quizleaderboard").description("top quiz scorers - all time or this week");
+    commands.push(quiz_board);
+
+    let quiz_news = CreateCommand::new("quiznews")
+        .description("admin only: make this week's Bollywood news questions now");
+    commands.push(admin_command(quiz_news));
+
+    let quiz_stop = CreateCommand::new("quizstop").description("admin only: stop the quiz until someone runs /quiz again");
+    commands.push(admin_command(quiz_stop));
+
+    let fight_cmd = CreateCommand::new("fight")
+        .description("call someone out for a duel - the fight happens in the fight channel")
+        .add_option(
+            CreateCommandOption::new(serenity::all::CommandOptionType::User, "who", "Who to challenge")
+                .required(true),
+        );
+    commands.push(fight_cmd);
+
+    let battle_cmd = CreateCommand::new("battle")
+        .description("admin only: open a melee lobby and call the games role to the lists")
+        .add_option(
+            CreateCommandOption::new(
+                serenity::all::CommandOptionType::Integer,
+                "minutes",
+                format!(
+                    "how long joining stays open (1-{}, default {})",
+                    battle::max_lobby_minutes(),
+                    battle::default_lobby_minutes()
+                ),
+            )
+            .min_int_value(1)
+            .max_int_value(battle::max_lobby_minutes() as u64),
+        );
+    commands.push(battle_cmd);
+
+    let fight_board = CreateCommand::new("fightboard").description("who has won the most duels and melees");
+    commands.push(fight_board);
+
+    let battle_stop =
+        CreateCommand::new("battlestop").description("admin only: clear a melee that got stuck mid-fight");
+    commands.push(admin_command(battle_stop));
+
+    // The four houses. There is no self-serve sorting command: the bot
+    // assigns everyone, so the only way in is the draft or a mod's hand.
+    let house_points = CreateCommand::new("housepoints")
+        .description("admin only: award points to a house (a negative number takes them away)")
+        .add_option(house::house_option("house", "which house").required(true))
+        .add_option(
+            // No min_int_value: it takes an unsigned number, so a negative
+            // floor can't be expressed here. The handler bounds it instead.
+            CreateCommandOption::new(
+                serenity::all::CommandOptionType::Integer,
+                "points",
+                "how many points (negative takes them away)",
+            )
+            .required(true),
+        )
+        .add_option(CreateCommandOption::new(
+            serenity::all::CommandOptionType::String,
+            "reason",
+            "what they are for",
+        ));
+    commands.push(admin_command(house_points));
+    commands.push(admin_command(movie::reload_builder()));
+    commands.push(admin_command(house::pool_builder()));
+    commands.push(admin_command(house::give_builder()));
+
+    commands.push(frog::command());
+    commands.push(frog::card_command());
+    commands.push(admin_command(frog::drop_command_builder()));
+    commands.push(frog_trade::command());
+    commands.push(frog_sell::command());
+    commands.push(admin_command(sudoku::new_builder()));
+    commands.push(sudoku::mine_builder());
+    commands.push(sudoku::top_builder());
+    commands.push(puzzle::mine_builder());
+    commands.push(puzzle::top_builder());
+    commands.push(admin_command(puzzle::skip_builder()));
+    commands.push(anagram::mine_builder());
+    commands.push(anagram::top_builder());
+    commands.push(admin_command(anagram::skip_builder()));
+    commands.push(admin_command(anagram::stop_builder()));
+    commands.push(guess::mine_builder());
+    commands.push(guess::top_builder());
+    commands.push(admin_command(guess::skip_builder()));
+    commands.push(admin_command(guess::stop_builder()));
+    commands.push(movie::mine_builder());
+    commands.push(movie::top_builder());
+    commands.push(admin_command(movie::skip_builder()));
+    commands.push(admin_command(movie::stop_builder()));
+    commands.push(geo::mine_builder());
+    commands.push(geo::top_builder());
+    commands.push(admin_command(geo::skip_builder()));
+    commands.push(admin_command(geo::stop_builder()));
+    commands.push(frog_trade::trades_command_builder());
+    commands.push(admin_command(daily::command()));
+    commands.push(standings::mypoints_builder());
+    commands.push(roast::ship_builder());
+    commands.push(pair::builder());
+    commands.push(rumor::command_builder());
+    commands.push(rumor::optout_command_builder());
+    commands.push(roast::noroast_builder());
+    commands.push(standings::today_builder());
+    commands.push(standings::housetop_builder());
+    commands.push(standings::housecup_builder());
+    commands.push(admin_command(standings::draw_builder()));
+    commands.push(admin_command(scoreboard::refresh_builder()));
+    commands.push(admin_command(signup::builder()));
+    commands.push(admin_command(confess::whosent_builder()));
+    // Everyone's: the door that does not depend on a card existing.
+    commands.push(confess::confess_builder());
+    // Keep themed-month commands off the menu after the event ends.
+    if month_running {
+        commands.push(egg::livepoints_builder());
+        commands.push(egg::mycards_builder());
+        commands.push(admin_command(egg::craving_builder()));
+    }
+
+    let house_opt = CreateCommand::new("houseopt")
+        .description("step out of the houses and become a Muggle - or back in to your own house");
+    commands.push(house_opt);
+
+    let house_channels = CreateCommand::new("housechannels")
+        .description("admin only: make a private common room for each house");
+    commands.push(admin_command(house_channels));
+
+    let house_draft = CreateCommand::new("housedraft")
+        .description("admin only: work out who goes in which house, and show the plan before anything happens");
+    commands.push(admin_command(house_draft));
+
+    let house_roles = CreateCommand::new("houseroles")
+        .description("admin only: make the four house roles and put the crests on them");
+    commands.push(admin_command(house_roles));
+
+    let house_list = CreateCommand::new("houselist")
+        .description("who is in a house - shown only to you, a page at a time")
+        .add_option(house::house_option("house", "which house").required(true));
+    commands.push(house_list);
+
+    // Not an admin_command: anyone in a house may look at their own house's
+    // cards. Naming another house is the mods' part, and refused inside.
+    commands.push(frog_house::command());
+
+    // Not an admin_command: the captains are members, and a command they
+    // can't see is a command they can't use.
+    let house_ping = CreateCommand::new("houseping")
+        .description("house captains: tag your own house with a message")
+        .add_option(
+            CreateCommandOption::new(
+                serenity::all::CommandOptionType::String,
+                "message",
+                "what to say to your house",
+            )
+            .required(true),
+        )
+        .add_option(house::house_option("house", "which house (mods only - a captain always rallies their own)"));
+    commands.push(house_ping);
+
+    let houses = CreateCommand::new("houses").description("the four houses, their points, sizes and captains");
+    commands.push(houses);
+
+    let captain = CreateCommand::new("housecaptain")
+        .description("admin only: make someone captain of their house")
+        .add_option(
+            CreateCommandOption::new(serenity::all::CommandOptionType::User, "who", "who becomes captain")
+                .required(true),
+        );
+    commands.push(admin_command(captain));
+
+    let sort = CreateCommand::new("sort")
+        .description("admin only: put someone in a house by hand")
+        .add_option(
+            CreateCommandOption::new(serenity::all::CommandOptionType::User, "who", "who to sort")
+                .required(true),
+        )
+        .add_option(house::house_option("house", "which house").required(true));
+    commands.push(admin_command(sort));
+
+    let toggle = CreateCommand::new("nochitthi")
+        .description("stop or resume anonymous letters coming to you");
+    commands.push(toggle);
+
+    let trace = CreateCommand::new("letter_trace")
+        .description("admin only: who sent a letter")
+        .add_option(
+            CreateCommandOption::new(
+                serenity::all::CommandOptionType::String,
+                "letter_id",
+                "the id shown at the bottom of the letter",
+            )
+            .required(true),
+        );
+    // The panel's own sign-in command. It has had a handler since the
+    // panel was built and was never once registered, so /panel has never
+    // appeared in Discord - the only way in was a cookie from an older
+    // session.
+    commands.push(admin_command(control::web::command()));
+    commands.push(admin_command(trace));
+    commands.extend(marriage_cmd::builders());
+    commands.extend(modcmd::builders());
+
+    commands.retain(|command| {
+        let Ok(value) = serde_json::to_value(command) else { return true };
+        let Some(name) = value["name"].as_str() else { return true };
+        !(month_running && MONTH_OFF.contains(&name) || !cup_running && PAUSED_OFF.contains(&name))
+    });
+    commands
 }
 
 #[async_trait]
@@ -1634,15 +1907,8 @@ impl EventHandler for Handler {
         let lobotomy = CreateCommand::new("lobotomy")
             .description("save checkpoint without handover (clean break)");
 
-        // The background tasks come up FIRST, before a single slash command is
-        // registered. Registering the global commands below is ~100 awaited HTTP
-        // calls, and Discord rate-limits global command creation hard: a few
-        // restarts in one day is enough to stall that run for hours. When it
-        // stalled here, `ready` never reached this point, so every game task -
-        // every card, every round, every timer - silently never started while
-        // buttons and messages carried on working, because those are event
-        // handlers and need no task. The games do not depend on the commands
-        // existing, so they must not wait on them.
+        // Start game tasks before registering commands so a slow Discord
+        // response cannot keep any timers or game cards from coming back.
         quiz::spawn_weekly_news(ctx.clone(), self.1.clone(), self.0.clone());
         // Reminders made on the panel, posted on their schedules.
         control::scheduler::spawn(ctx.clone());
@@ -1725,355 +1991,11 @@ impl EventHandler for Handler {
 
         let tool_calls = CreateCommand::new("tool_calls").description("toggle showing tool call details");
 
-        let stop = CreateCommand::new("stop")
-            .description("admin only: silence the bot everywhere until /resume");
-        // Every slash command in one list, registered with a single call below.
-// Discord counts each command *create* against a daily limit for the whole
-// app, and the bot restarts often enough to burn through it - which silently
-// lost the newest commands at the end of the list. One overwrite costs one
-// call, however many commands it carries.
-        let mut commands: Vec<CreateCommand> = Vec::new();
-
-        commands.push(admin_command(stop));
-
-        let resume =
-            CreateCommand::new("resume").description("admin only: bring the bot back after /stop");
-        commands.push(admin_command(resume));
-
-        let admin_only = CreateCommand::new("adminonly")
-            .description("admin only: toggle whether the bot answers admins and nobody else");
-
-        // Upstream handles /help but never registers it, so it never appears.
-        let help = control::help::builder();
-        commands.push(help);
-
-        let letter = CreateCommand::new("letter")
-            .description("send someone an anonymous letter")
-            .add_option(
-                CreateCommandOption::new(
-                    serenity::all::CommandOptionType::User,
-                    "recipient",
-                    "who it is for",
-                )
-                .required(true),
-            )
-            .add_option(
-                CreateCommandOption::new(
-                    serenity::all::CommandOptionType::String,
-                    "message",
-                    "what you want to say",
-                )
-                .required(true),
-            );
-        commands.push(letter);
-
-        let inbox = CreateCommand::new("letterbox")
-            .description("check your unopened anonymous letters (only you see this)");
-        commands.push(inbox);
-
-        // Right-click a message -> Apps -> Quote.
-        let quote_cmd = CreateCommand::new("Quote").kind(serenity::all::CommandType::Message);
-        commands.push(quote_cmd);
-
-        // Right-click a message -> Apps -> Biski: a screenshot of it in the biski channel.
-        commands.push(CreateCommand::new("Biski").kind(serenity::all::CommandType::Message));
-        commands.push(dragme::invite_command());
-        commands.push(dragme::command());
-        commands.push(dragme::invite_slash_command());
-        commands.push(tempvc_panel::command());
-
-        let awards_cmd = CreateCommand::new("awards")
-            .description("the server's awards - all time, or last week");
-
-        let rejoinstats = CreateCommand::new("rejoinstats")
-            .description("who keeps leaving and coming back");
-        commands.push(rejoinstats);
-
-        let quiz_cmd = CreateCommand::new("quiz").description("start the never-ending quiz (quiz channel only)");
-        commands.push(quiz_cmd);
-
-        let quiz_board = CreateCommand::new("quizleaderboard").description("top quiz scorers - all time or this week");
-        commands.push(quiz_board);
-
-        let text_option = |name: &str, about: &str, max: u16| {
-            CreateCommandOption::new(serenity::all::CommandOptionType::String, name, about).max_length(max)
-        };
-        let quiz_add = CreateCommand::new("quizadd")
-            .description("send a question for the quiz - an admin approves it first")
-            .add_option(text_option("question", "the question", 300).required(true))
-            .add_option(text_option("answer", "the correct answer", 100).required(true))
-            .add_option(text_option("also", "other answers that should also count, comma separated", 200))
-            .add_option(text_option("wrong1", "multiple choice: a wrong option (give all three)", 80))
-            .add_option(text_option("wrong2", "multiple choice: a second wrong option", 80))
-            .add_option(text_option("wrong3", "multiple choice: a third wrong option", 80));
-        commands.push(quiz_add);
-
-        let quiz_news = CreateCommand::new("quiznews")
-            .description("admin only: make this week's Bollywood news questions now");
-        commands.push(admin_command(quiz_news));
-
-        let quiz_stop = CreateCommand::new("quizstop").description("admin only: stop the quiz until someone runs /quiz again");
-        commands.push(admin_command(quiz_stop));
-
-        let fight_cmd = CreateCommand::new("fight")
-            .description("call someone out for a duel - the fight happens in the fight channel")
-            .add_option(
-                CreateCommandOption::new(serenity::all::CommandOptionType::User, "who", "Who to challenge")
-                    .required(true),
-            );
-        commands.push(fight_cmd);
-
-        let battle_cmd = CreateCommand::new("battle")
-            .description("admin only: open a melee lobby and call the games role to the lists")
-            .add_option(
-                CreateCommandOption::new(
-                    serenity::all::CommandOptionType::Integer,
-                    "minutes",
-                    format!(
-                        "how long joining stays open (1-{}, default {})",
-                        battle::max_lobby_minutes(),
-                        battle::default_lobby_minutes()
-                    ),
-                )
-                .min_int_value(1)
-                .max_int_value(battle::max_lobby_minutes() as u64),
-            );
-        commands.push(battle_cmd);
-
-        let fight_board = CreateCommand::new("fightboard").description("who has won the most duels and melees");
-        commands.push(fight_board);
-
-        let battle_stop =
-            CreateCommand::new("battlestop").description("admin only: clear a melee that got stuck mid-fight");
-        commands.push(admin_command(battle_stop));
-
-        // The four houses. There is no self-serve sorting command: the bot
-        // assigns everyone, so the only way in is the draft or a mod's hand.
-        let house_points = CreateCommand::new("housepoints")
-            .description("admin only: award points to a house (a negative number takes them away)")
-            .add_option(house::house_option("house", "which house").required(true))
-            .add_option(
-                // No min_int_value: it takes an unsigned number, so a negative
-                // floor can't be expressed here. The handler bounds it instead.
-                CreateCommandOption::new(
-                    serenity::all::CommandOptionType::Integer,
-                    "points",
-                    "how many points (negative takes them away)",
-                )
-                .required(true),
-            )
-            .add_option(CreateCommandOption::new(
-                serenity::all::CommandOptionType::String,
-                "reason",
-                "what they are for",
-            ));
-        commands.push(admin_command(house_points));
-        commands.push(admin_command(movie::reload_builder()));
-        commands.push(admin_command(house::pool_builder()));
-        commands.push(admin_command(house::give_builder()));
-
-        commands.push(frog::command());
-        commands.push(frog::card_command());
-        commands.push(admin_command(frog::drop_command_builder()));
-        commands.push(frog_trade::command());
-        commands.push(frog_sell::command());
-        commands.push(admin_command(npat::stop_builder()));
-        commands.push(admin_command(sudoku::new_builder()));
-        commands.push(sudoku::mine_builder());
-        commands.push(sudoku::top_builder());
-        commands.push(sudoku::help_builder());
-        commands.push(chess::command());
-        commands.push(chess::top_builder());
-        commands.push(puzzle::mine_builder());
-        commands.push(puzzle::top_builder());
-        commands.push(puzzle::help_builder());
-        commands.push(admin_command(puzzle::skip_builder()));
-        commands.push(chess::help_builder());
-        commands.push(admin_command(chess::stop_builder()));
-        commands.push(duel::command());
-        commands.push(duel::help_builder());
-        commands.push(duel::top_builder());
-        commands.push(admin_command(duel::stop_builder()));
-        commands.push(anagram::mine_builder());
-        commands.push(anagram::top_builder());
-        commands.push(anagram::help_builder());
-        commands.push(admin_command(anagram::skip_builder()));
-        commands.push(admin_command(anagram::stop_builder()));
-        commands.push(guess::mine_builder());
-        commands.push(guess::top_builder());
-        commands.push(guess::help_builder());
-        commands.push(admin_command(guess::skip_builder()));
-        commands.push(admin_command(guess::stop_builder()));
-        commands.push(movie::mine_builder());
-        commands.push(movie::top_builder());
-        commands.push(movie::help_builder());
-        commands.push(admin_command(movie::skip_builder()));
-        commands.push(admin_command(movie::stop_builder()));
-        commands.push(geo::mine_builder());
-        commands.push(geo::top_builder());
-        commands.push(geo::help_builder());
-        commands.push(admin_command(geo::skip_builder()));
-        commands.push(admin_command(geo::stop_builder()));
-        commands.push(frog_trade::trades_command_builder());
-        commands.push(admin_command(daily::command()));
-        commands.push(standings::mypoints_builder());
-        commands.push(roast::ship_builder());
-        commands.push(pair::builder());
-        commands.push(rumor::command_builder());
-        commands.push(rumor::optout_command_builder());
-        commands.push(roast::noroast_builder());
-        commands.push(standings::today_builder());
-        commands.push(standings::housetop_builder());
-        commands.push(standings::housecup_builder());
-        commands.push(admin_command(standings::draw_builder()));
-        commands.push(admin_command(scoreboard::refresh_builder()));
-        commands.push(admin_command(signup::builder()));
-        commands.push(admin_command(confess::whosent_builder()));
-        // Everyone's: the door that does not depend on a card existing.
-        commands.push(confess::confess_builder());
-        // The themed month, and only while one is running. These were once
-        // registered whatever the switch said, so that an off month answered
-        // "there's no themed month running" rather than vanishing. A month
-        // that has ENDED is a different thing from one that never started:
-        // Fire & Blood finished on 31 October and six commands went on sitting
-        // in everyone's / menu with nothing behind them. They come back with
-        // the next month, the same way the house commands come back with the
-        // Cup.
-        if month::running() {
-            commands.push(egg::dragon_builder());
-            commands.push(egg::egg_builder());
-            commands.push(egg::livepoints_builder());
-            commands.push(egg::mycards_builder());
-            commands.push(admin_command(hatch::builder()));
-            commands.push(admin_command(egg::craving_builder()));
+        // Bulk overwrite keeps command registration to a single request.
+        let commands = global_command_builders(house_cup::running(), month::running());
+        if let Err(e) = Command::set_global_commands(&ctx.http, commands).await {
+            tracing::error!("discord: could not register the slash commands: {e}");
         }
-
-        let house_opt = CreateCommand::new("houseopt")
-            .description("step out of the houses and become a Muggle - or back in to your own house");
-        commands.push(house_opt);
-
-        let house_channels = CreateCommand::new("housechannels")
-            .description("admin only: make a private common room for each house");
-        commands.push(admin_command(house_channels));
-
-        let house_draft = CreateCommand::new("housedraft")
-            .description("admin only: work out who goes in which house, and show the plan before anything happens");
-        commands.push(admin_command(house_draft));
-
-        let house_roles = CreateCommand::new("houseroles")
-            .description("admin only: make the four house roles and put the crests on them");
-        commands.push(admin_command(house_roles));
-
-        let house_list = CreateCommand::new("houselist")
-            .description("who is in a house - shown only to you, a page at a time")
-            .add_option(house::house_option("house", "which house").required(true));
-        commands.push(house_list);
-
-        // Not an admin_command: anyone in a house may look at their own house's
-        // cards. Naming another house is the mods' part, and refused inside.
-        commands.push(frog_house::command());
-
-        // Not an admin_command: the captains are members, and a command they
-        // can't see is a command they can't use.
-        let house_ping = CreateCommand::new("houseping")
-            .description("house captains: tag your own house with a message")
-            .add_option(
-                CreateCommandOption::new(
-                    serenity::all::CommandOptionType::String,
-                    "message",
-                    "what to say to your house",
-                )
-                .required(true),
-            )
-            .add_option(house::house_option("house", "which house (mods only - a captain always rallies their own)"));
-        commands.push(house_ping);
-
-        let houses = CreateCommand::new("houses").description("the four houses, their points, sizes and captains");
-        commands.push(houses);
-
-        let captain = CreateCommand::new("housecaptain")
-            .description("admin only: make someone captain of their house")
-            .add_option(
-                CreateCommandOption::new(serenity::all::CommandOptionType::User, "who", "who becomes captain")
-                    .required(true),
-            );
-        commands.push(admin_command(captain));
-
-        let sort = CreateCommand::new("sort")
-            .description("admin only: put someone in a house by hand")
-            .add_option(
-                CreateCommandOption::new(serenity::all::CommandOptionType::User, "who", "who to sort")
-                    .required(true),
-            )
-            .add_option(house::house_option("house", "which house").required(true));
-        commands.push(admin_command(sort));
-
-        let toggle = CreateCommand::new("nochitthi")
-            .description("stop or resume anonymous letters coming to you");
-        commands.push(toggle);
-
-        let trace = CreateCommand::new("letter_trace")
-            .description("admin only: who sent a letter")
-            .add_option(
-                CreateCommandOption::new(
-                    serenity::all::CommandOptionType::String,
-                    "letter_id",
-                    "the id shown at the bottom of the letter",
-                )
-                .required(true),
-            );
-        // The panel's own sign-in command. It has had a handler since the
-        // panel was built and was never once registered, so /panel has never
-        // appeared in Discord - the only way in was a cookie from an older
-        // session.
-        commands.push(admin_command(control::web::command()));
-        commands.push(admin_command(trace));
-        // Marriages, adoptions and the gestures: four commands, because /love
-        // carries the other dozen as subcommands and those cost nothing against
-        // Discord's hundred.
-        commands.extend(marriage_cmd::builders());
-        commands.push(modcmd::builder());
-        
-// While the Cup is paused the house and points commands come off the list
-// entirely - a command nobody can use is worse than no command, because
-// Discord still offers it and it only answers with a refusal. The card
-// commands stay: people keep their collections and go on trading.
-// Apply the themed month's exclusions before the Cup's.
-let commands = match month::running() {
-    false => commands,
-    true => {
-        let kept: Vec<CreateCommand> = commands
-            .into_iter()
-            .filter(|c| {
-                serde_json::to_value(c)
-                    .ok()
-                    .and_then(|v| v["name"].as_str().map(|n| !MONTH_OFF.contains(&n)))
-                    .unwrap_or(true)
-            })
-            .collect();
-        tracing::info!("commands: the month is running, so {} commands it replaces are off the list", MONTH_OFF.len());
-        kept
-    }
-};
-let commands = match house_cup::running() {
-    true => commands,
-    false => {
-        let kept: Vec<CreateCommand> = commands
-            .into_iter()
-            .filter(|c| {
-                serde_json::to_value(c)
-                    .ok()
-                    .and_then(|v| v["name"].as_str().map(|n| !PAUSED_OFF.contains(&n)))
-                    .unwrap_or(true)
-            })
-            .collect();
-        tracing::info!("commands: the Cup is paused, so {} house and points commands are off the list", PAUSED_OFF.len());
-        kept
-    }
-};
-if let Err(e) = Command::set_global_commands(&ctx.http, commands).await {
-    tracing::error!("discord: could not register the slash commands: {e}");
-}
 
         // Commands the owner retired: a bulk overwrite above already drops
         // anything left out, but an older build may have registered these
@@ -2095,6 +2017,9 @@ if let Err(e) = Command::set_global_commands(&ctx.http, commands).await {
                 return;
             }
             let id = component.data.custom_id.clone();
+            if id == control::help::GAME_GUIDE {
+                return control::help::on_game_guide(&ctx, component).await;
+            }
             if id.starts_with(tempvc_panel::PREFIX) {
                 return tempvc_panel::on_component(&ctx, component).await;
             }
@@ -2487,6 +2412,9 @@ if let Err(e) = Command::set_global_commands(&ctx.http, commands).await {
         }
 
         if let Interaction::Command(command) = interaction {
+            if command.data.name == afk::COMMAND {
+                return afk::on_command(&ctx, &command).await;
+            }
             if command.data.name == tempvc_panel::COMMAND {
                 return tempvc_panel::on_command(&ctx, &command).await;
             }
@@ -2501,7 +2429,7 @@ if let Err(e) = Command::set_global_commands(&ctx.http, commands).await {
                 marriage_cmd::on_command(&ctx, &command).await;
                 return;
             }
-            if command.data.name == modcmd::COMMAND {
+            if modcmd::owns_command(&command.data.name) {
                 modcmd::on_command(&ctx, &command).await;
                 return;
             }
@@ -2672,9 +2600,6 @@ if let Err(e) = Command::set_global_commands(&ctx.http, commands).await {
             if command.data.name == "quizleaderboard" {
                 quiz::leaderboard_command(&ctx, &command).await;
             }
-            if command.data.name == "quizadd" {
-                quiz::add_command(&ctx, &command).await;
-            }
             if command.data.name == "quizstop" {
                 quiz::stop_command(&ctx, &command).await;
             }
@@ -2697,10 +2622,6 @@ if let Err(e) = Command::set_global_commands(&ctx.http, commands).await {
                 frog::frogs_command(&ctx, &command).await;
                 return;
             }
-            if command.data.name == "npatstop" {
-                npat::stop_command(&ctx, &command).await;
-                return;
-            }
             if command.data.name == "sudokunew" {
                 sudoku::new_command(&ctx, &command).await;
                 return;
@@ -2713,14 +2634,6 @@ if let Err(e) = Command::set_global_commands(&ctx.http, commands).await {
                 sudoku::top_command(&ctx, &command).await;
                 return;
             }
-            if command.data.name == "sudokuhelp" {
-                sudoku::help_command(&ctx, &command).await;
-                return;
-            }
-            if command.data.name == "chess" {
-                chess::command_handler(&ctx, &command).await;
-                return;
-            }
             if command.data.name == "puzzle" {
                 puzzle::mine_command(&ctx, &command).await;
                 return;
@@ -2729,40 +2642,8 @@ if let Err(e) = Command::set_global_commands(&ctx.http, commands).await {
                 puzzle::top_command(&ctx, &command).await;
                 return;
             }
-            if command.data.name == "puzzlehelp" {
-                puzzle::help_command(&ctx, &command).await;
-                return;
-            }
             if command.data.name == "puzzleskip" {
                 puzzle::skip_command(&ctx, &command).await;
-                return;
-            }
-            if command.data.name == "chesstop" {
-                chess::top_command(&ctx, &command).await;
-                return;
-            }
-            if command.data.name == "chesshelp" {
-                chess::help_command(&ctx, &command).await;
-                return;
-            }
-            if command.data.name == "chessstop" {
-                chess::stop_command(&ctx, &command).await;
-                return;
-            }
-            if command.data.name == "duel" {
-                duel::command_handler(&ctx, &command).await;
-                return;
-            }
-            if command.data.name == "duelhelp" {
-                duel::help_command(&ctx, &command).await;
-                return;
-            }
-            if command.data.name == "dueltop" {
-                duel::top_command(&ctx, &command).await;
-                return;
-            }
-            if command.data.name == "duelstop" {
-                duel::stop_command(&ctx, &command).await;
                 return;
             }
             if command.data.name == "anagram" {
@@ -2771,10 +2652,6 @@ if let Err(e) = Command::set_global_commands(&ctx.http, commands).await {
             }
             if command.data.name == "anagramtop" {
                 anagram::top_command(&ctx, &command).await;
-                return;
-            }
-            if command.data.name == "anagramhelp" {
-                anagram::help_command(&ctx, &command).await;
                 return;
             }
             if command.data.name == "anagramskip" {
@@ -2793,10 +2670,6 @@ if let Err(e) = Command::set_global_commands(&ctx.http, commands).await {
                 guess::top_command(&ctx, &command).await;
                 return;
             }
-            if command.data.name == "guesshelp" {
-                guess::help_command(&ctx, &command).await;
-                return;
-            }
             if command.data.name == "guessskip" {
                 guess::skip_command(&ctx, &command).await;
                 return;
@@ -2813,10 +2686,6 @@ if let Err(e) = Command::set_global_commands(&ctx.http, commands).await {
                 movie::top_command(&ctx, &command).await;
                 return;
             }
-            if command.data.name == "moviehelp" {
-                movie::help_command(&ctx, &command).await;
-                return;
-            }
             if command.data.name == "movieskip" {
                 movie::skip_command(&ctx, &command).await;
                 return;
@@ -2831,10 +2700,6 @@ if let Err(e) = Command::set_global_commands(&ctx.http, commands).await {
             }
             if command.data.name == "geotop" {
                 geo::top_command(&ctx, &command).await;
-                return;
-            }
-            if command.data.name == "geohelp" {
-                geo::help_command(&ctx, &command).await;
                 return;
             }
             if command.data.name == "geoskip" {
@@ -2915,12 +2780,6 @@ if let Err(e) = Command::set_global_commands(&ctx.http, commands).await {
                 confess::confess_command(&ctx, &command).await;
                 return;
             }
-            // /dragon and /egg are one command under two names: Discord has no
-            // aliases, and people will type /egg all through the first week.
-            if command.data.name == "dragon" || command.data.name == "egg" {
-                egg::egg_command(&ctx, &command).await;
-                return;
-            }
             if command.data.name == "livepoints" {
                 egg::livepoints_command(&ctx, &command).await;
                 return;
@@ -2931,10 +2790,6 @@ if let Err(e) = Command::set_global_commands(&ctx.http, commands).await {
             }
             if command.data.name == "craving" {
                 egg::craving_command(&ctx, &command).await;
-                return;
-            }
-            if command.data.name == "hatch" {
-                hatch::command(&ctx, &command).await;
                 return;
             }
             if command.data.name == "houseopt" {
@@ -3713,6 +3568,9 @@ if let Err(e) = Command::set_global_commands(&ctx.http, commands).await {
         if msg.author.bot {
             return;
         }
+        if let Some(guild) = msg.guild_id {
+            afk::on_message(&ctx, guild, &msg);
+        }
 
         // Anagrams is played by typing: a word that fits wins the round, and
         // !hint / !skip steer it. Everything else in that channel is left alone.
@@ -3960,7 +3818,9 @@ if let Err(e) = Command::set_global_commands(&ctx.http, commands).await {
                 .as_deref()
                 .filter(|m| !m.author.bot)
                 .map(|m| (m.author.id.get(), m.author.display_name().to_string()));
-            let (replied_to, replied_author, replied_content) = match msg.referenced_message {
+            let (replied_to, replied_author, replied_content) = match msg.referenced_message
+                .filter(|message| !afk::is_notice(message, bot_user_id))
+            {
                 None => (None, None, None),
                 Some(message) => (
                     Some(message.id.to_string()),
@@ -4226,14 +4086,7 @@ if let Err(e) = Command::set_global_commands(&ctx.http, commands).await {
 
 #[cfg(test)]
 mod paused_commands_tests {
-    use super::{MONTH_OFF, PAUSED_OFF, RETIRED_COMMANDS};
-
-    #[test]
-    fn moderation_survives_the_month_and_cup_pause() {
-        assert!(!MONTH_OFF.contains(&super::modcmd::COMMAND));
-        assert!(!PAUSED_OFF.contains(&super::modcmd::COMMAND));
-        assert!(!RETIRED_COMMANDS.contains(&super::modcmd::COMMAND));
-    }
+    use super::{global_command_builders, PAUSED_OFF, RETIRED_COMMANDS};
 
     /// The cards outlive the Cup: people keep their collections and go on
     /// trading, so those commands must never be taken off the list.
@@ -4250,21 +4103,32 @@ mod paused_commands_tests {
         }
     }
 
-    /// The month's own commands are registered inside `if month::running()`,
-    /// so a month that has ended takes them out of the / menu rather than
-    /// leaving six commands that answer "there's no themed month running".
-    /// This reads the registration itself: a command moved out of that block
-    /// by a later edit fails here rather than in front of the server.
     #[test]
-    fn the_months_commands_are_registered_only_while_a_month_runs() {
-        let source = include_str!("mod.rs");
-        let block = source
-            .split_once("if month::running() {")
-            .expect("the month's commands are registered behind the month switch")
-            .1;
-        let block = block.split_once("\n        }").expect("that block ends").0;
-        for name in ["dragon_builder", "egg_builder", "livepoints_builder", "mycards_builder", "hatch::builder", "craving_builder"] {
-            assert!(block.contains(name), "{} must be registered only while a month runs", name);
+    fn global_commands_fit_discords_limits_in_every_state() {
+        for cup_running in [true, false] {
+            for month_running in [true, false] {
+                let mut names = std::collections::HashSet::new();
+                let mut counts = [0; 3];
+                for command in global_command_builders(cup_running, month_running) {
+                    let value = serde_json::to_value(command).unwrap();
+                    let name = value["name"].as_str().unwrap();
+                    let kind = value["type"].as_u64().unwrap_or(1);
+                    assert!(names.insert((kind, name.to_owned())), "duplicate command {name}");
+                    assert!(!RETIRED_COMMANDS.contains(&name), "retired command {name}");
+                    match kind {
+                        1 => counts[0] += 1,
+                        2 => counts[1] += 1,
+                        3 => counts[2] += 1,
+                        _ => panic!("unexpected command type {kind} for {name}"),
+                    }
+                }
+                let [slash, user, message] = counts;
+                eprintln!("Cup running: {cup_running}, month running: {month_running}: {slash} slash, {user} user menus, {message} message menus");
+                assert!(slash <= 100 && user <= 5 && message <= 5);
+                for name in ["livepoints", "mycards", "craving"] {
+                    assert_eq!(names.contains(&(1, name.to_owned())), month_running, "{name}");
+                }
+            }
         }
     }
 }

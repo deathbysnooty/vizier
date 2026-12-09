@@ -51,7 +51,7 @@ const MAX_KNOCKOUTS: usize = 2;
 const STICKY_AFTER: u32 = 4;
 /// Least time between two such moves, to stay clear of rate limits.
 const STICKY_GAP: Duration = Duration::from_secs(6);
-/// Pending /quizadd submissions one member may have waiting at once,
+/// Pending member submissions one member may have waiting at once,
 /// `VIZIER_QUIZ_MAX_PENDING`.
 const MAX_PENDING: u64 = 5;
 /// How old a round in progress may be and still be picked up after a restart,
@@ -1745,8 +1745,7 @@ pub async fn start_command(
          💡 Type `!hint`: one more letter on a typed question, one wrong option removed on multiple choice.\n\
          ⏭️ No time limit: a question stays until someone gets it. Stuck? Try `!hint`, or skip it: {} people typing `!skip`, or one admin.\n\
          🗳️ Rounds of {} questions: each round has its own scores, its winner is crowned that genre's champion (`/quizleaderboard` → Genre champions), then everyone votes on the next round's genre.\n\
-         Every correct answer = **+1 point** · `/quizleaderboard` · the top scorer gets 👑 **{}**\n\
-         -# Send in your own question with `/quizadd`",
+         Every correct answer = **+1 point** · `/quizleaderboard` · the top scorer gets 👑 **{}**",
         count,
         retry_after().as_secs(),
         skips_needed(),

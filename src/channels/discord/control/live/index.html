@@ -473,13 +473,13 @@
 
     <figure><img src="eggs/egg-3.png" alt="A dragon egg, cracked and glowing"></figure>
     <h3>1 · The egg</h3>
-    <p>Anyone who wants in claims an egg. That is the only thing you have to do. It sits with you for a week and watches whatever you were already doing — it needs no feeding and no babysitting.</p>
+    <p>Press <b>Join the games</b> in Discord to claim an egg. That is the only thing you have to do. It sits with you for a week and watches whatever you were already doing — it needs no feeding and no babysitting.</p>
     <p><b>On 8 October at 12 noon every egg hatches at once</b>, and yours tells you which house you belong to. Nobody picks, nobody is picked.</p>
 
     <h3>2 · The one strange rule</h3>
     <p>During the egg week, <b>your egg is hungry for two games at a time, and only those two pay you</b>. Everything else still runs and is still fun; it just does not feed your egg.</p>
     <p><b>Everyone gets different games.</b> If all of us had the same two, fifty people would pile into anagrams and every other channel would be dead. Over the week your egg will have asked for every game.</p>
-    <p>Type <code>/egg</code> to see what yours wants right now and when it changes. The warmer your egg, the bigger the dragon you hatch — and ignoring it entirely still hatches one, just a small one.</p>
+    <p>Use <code>/livepoints</code> in Discord to open your personal live page and see what your egg wants and when it changes. The warmer your egg, the bigger the dragon you hatch — and ignoring it entirely still hatches one, just a small one.</p>
 
     <figure><img src="guide/hatch.png" alt="Four dragons of different houses"></figure>
     <h3>3 · The hatch, and why the houses will be even</h3>
@@ -511,8 +511,7 @@
 
     <h3>6 · The commands</h3>
     <div class="cmds">
-      <div><code>/egg</code><span>your egg, and your dragon after the hatch</span></div>
-      <div><code>/livepoints</code><span>this page, opened on your own dragon</span></div>
+      <div><code>/livepoints</code><span>this page, opened on your egg or dragon</span></div>
       <div><code>/mycards</code><span>your collection, with its numbers</span></div>
       <div><code>/trade</code><span>swap cards, same as always</span></div>
     </div>
@@ -641,7 +640,7 @@ const loadModel = async (name) => {
 //
 // A HANDLE, NOT AN ID. Every member arrives with an opaque handle - a keyed
 // hash the bot mints fresh at every start - and that is the only name for a
-// person this page ever holds. It is what the address /egg and /livepoints hand
+// person this page ever holds. It is what the address /livepoints hands
 // out carries, what one body is asked for by, and what one row is matched on.
 // There is no Discord id in the address, in any body, in any attribute or in
 // any query string, and nothing here can be turned back into one.
@@ -1116,7 +1115,7 @@ function ready() {
   if (!people.length) {
     hint.textContent = BODY.on === false
       ? 'There is no themed month running just now. The games are all still paying their own points.'
-      : 'Nobody has an egg yet. Claim one with /egg in the server.';
+      : 'Nobody has an egg yet. Press Join the games in Discord to claim one.';
     document.getElementById('count').textContent = '—';
     return;
   }

@@ -196,10 +196,10 @@ pub fn gate_reply(pressed: Answer, changed: bool, worn: bool, joined: Option<&eg
     // it is pressed on.
     match joined {
         Some(egg::Joined::Egg { .. }) => {
-            text.push_str("\n🥚 **An egg is yours.** Only the games it craves feed it until it hatches — `/dragon` shows which.")
+            text.push_str("\n🥚 **An egg is yours.** Only the games it craves feed it until it hatches — open your personal live page with `/livepoints` to see which.")
         }
         Some(egg::Joined::Hatched { dragon, .. }) => text.push_str(&format!(
-            "\n🐉 **{}** hatched on the spot, and you've been put in the house that needed you most. `/dragon` has the rest.",
+            "\n🐉 **{}** hatched on the spot, and you've been put in the house that needed you most. Open your personal live page with `/livepoints` to see your dragon.",
             dragon
         )),
         Some(egg::Joined::Resumed { hatched }) => text.push_str(if *hatched {

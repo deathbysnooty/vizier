@@ -1,7 +1,7 @@
 //! Chess in its own channel (`VIZIER_CHESS_CHANNEL`).
 //!
 //! Members can't type there: everything is the bot's cards, buttons and
-//! pop-ups. `/chess @someone` posts a challenge; when it is accepted the
+//! pop-ups. The ⚔️ Challenge someone button posts a challenge. When it is accepted the
 //! colours are drawn, a game is made and its card goes up with the board drawn
 //! on it. A move comes either from the private board page - a link only that
 //! player ever sees - or from the ✍️ Type move pop-up, and either way the same
@@ -17,7 +17,7 @@
 //! CHESS POINTS go to the winner, or to both on a draw. They are the game's own
 //! score and no longer move the House Cup at all: there is no daily limit on
 //! them, no house needs to be behind them, and mods and Muggles keep theirs like
-//! everyone else. `/chesstop` is the board. A pair is scored for one game a day,
+//! everyone else. A pair is scored for one game a day,
 //! and a game given up in the first few moves scores nothing, so two friends
 //! can't farm the board by resigning at move two.
 //!
@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 use serenity::all::{
     ButtonStyle, ChannelId, CommandDataOptionValue, CommandInteraction, ComponentInteraction,
     ComponentInteractionDataKind, Context, CreateActionRow, CreateAllowedMentions, CreateAttachment, CreateButton,
-    CreateCommand, CreateCommandOption, CreateEmbed, CreateEmbedFooter, CreateInteractionResponse,
+    CreateEmbed, CreateEmbedFooter, CreateInteractionResponse,
     CreateInteractionResponseMessage, CreateMessage, CreateSelectMenu, CreateSelectMenuKind, EditAttachments,
     EditMessage, GetMessages, Message, MessageId, ModalInteraction, UserId,
 };
@@ -300,7 +300,7 @@ pub fn worth_words(win: i64, draw: i64) -> String {
     if win <= 0 && draw <= 0 {
         return "Played for the fun of it — this one scores nothing.".to_string();
     }
-    format!("Chess points · winner **+{}** · draw **+{}** each · no daily limit · `/chesstop`", win, draw)
+    format!("Chess points · winner **+{}** · draw **+{}** each · no daily limit", win, draw)
 }
 
 // --- the challenge card --------------------------------------------------------------------
@@ -449,8 +449,7 @@ pub fn challenge_button() -> CreateButton {
 }
 
 /// The button that explains the game. Members can't type in the chess channel -
-/// the message box itself is denied them, so `/chesshelp` cannot be run there at
-/// all - which is why the rules have to be a button like everything else.
+/// the rules are available from the game card as well as `/help`.
 pub fn help_button() -> CreateButton {
     CreateButton::new(HELP_ID).label("❓ How to play").style(ButtonStyle::Secondary)
 }
@@ -499,12 +498,12 @@ async fn board_attachment(game: &Game, flipped: bool) -> Option<CreateAttachment
 
 pub fn idle_text(rules: &ChessRules) -> String {
     let mut text = String::from(
-        "♟️ **No game running** — press **⚔️ Challenge someone** below, or use `/chess @member`.\n\
+        "♟️ **No game running** — press **⚔️ Challenge someone** below.\n\
          Pick your pace: **casual** for a move every few hours, or **live** to play it out now.",
     );
     if rules.win > 0 {
         text.push_str(&format!(
-            "\n-# Chess points: winner **+{}** · draw **+{}** each, with no daily limit — `/chesstop` is the board",
+            "\n-# Chess points: winner **+{}** · draw **+{}** each, with no daily limit",
             rules.win, rules.draw
         ));
     }
@@ -604,7 +603,7 @@ pub fn result_text(
         let why = if why_nothing.is_empty() { "no chess points this time".to_string() } else { format!("no chess points: {}", why_nothing) };
         body.push_str(&format!("\n♟️ {}", why));
     } else {
-        body.push_str(&format!("\n♟️ Chess points: {} · `/chesstop` for the board", awarded.join(" · ")));
+        body.push_str(&format!("\n♟️ Chess points: {}", awarded.join(" · ")));
     }
     let mut tail = format!("The game lasted {}", rules::span_words(lasted));
     if let Some(link) = replay {
@@ -1124,7 +1123,7 @@ async fn picker_paced(ctx: &Context, component: &ComponentInteraction, id: &str,
 }
 
 /// ❓ How to play, from the idle card or any game card: the same words
-/// `/chesshelp` gives, shown only to whoever pressed it.
+/// `/help` gives, shown only to whoever pressed it.
 async fn show_help(ctx: &Context, component: &ComponentInteraction) {
     let message = CreateInteractionResponseMessage::new().embed(help_embed()).ephemeral(true);
     if let Err(err) = component.create_response(&ctx.http, CreateInteractionResponse::Message(message)).await {
@@ -1167,40 +1166,6 @@ async fn picker_sent(ctx: &Context, component: &ComponentInteraction, id: &str) 
 }
 
 // --- commands -------------------------------------------------------------------------------------
-
-pub fn command() -> CreateCommand {
-    CreateCommand::new("chess")
-        .description("challenge a member to a game of chess - or, with nobody named, see your games")
-        .add_option(CreateCommandOption::new(serenity::all::CommandOptionType::User, "member", "who to play"))
-        .add_option(
-            CreateCommandOption::new(serenity::all::CommandOptionType::String, "time", "how long each move may take")
-                .add_string_choice("Casual - hours per move", "casual")
-                .add_string_choice("Live - minutes per move", "live"),
-        )
-}
-
-pub fn help_builder() -> CreateCommand {
-    CreateCommand::new("chesshelp").description("how chess works here: challenges, moves, points and time controls")
-}
-
-pub fn top_builder() -> CreateCommand {
-    CreateCommand::new("chesstop")
-        .description("the chess points board, today or this month")
-        .add_option(
-            CreateCommandOption::new(serenity::all::CommandOptionType::String, "period", "which days to count")
-                .add_string_choice("Today", "today")
-                .add_string_choice("This month", "month"),
-        )
-}
-
-pub fn stop_builder() -> CreateCommand {
-    CreateCommand::new("chessstop")
-        .description("admin only: cancel a stuck chess game, with no chess points")
-        .add_option(
-            CreateCommandOption::new(serenity::all::CommandOptionType::Integer, "game", "the game's number")
-                .required(true),
-        )
-}
 
 /// Puts a challenge up in the chess channel and says what to tell the person
 /// who asked for it. The ONE door both `/chess` and the ⚔️ Challenge someone
@@ -1324,7 +1289,7 @@ pub fn my_games_lines(user: u64, guild: Option<u64>, today: &[store::Tally], mon
     let games = with_db(|conn| store::games_of(conn, user)).unwrap_or_default();
     let now = Utc::now().timestamp();
     let mut lines = match games.is_empty() {
-        true => vec!["♟️ **Chess** — you have no games running. `/chess @someone` starts one.".to_string()],
+        true => vec!["♟️ **Chess** — you have no games running. Press **⚔️ Challenge someone** on the chess card to start one.".to_string()],
         false => vec![format!("♟️ **Your games** ({} running)", games.len())],
     };
     for game in &games {
@@ -1343,7 +1308,7 @@ pub fn my_games_lines(user: u64, guild: Option<u64>, today: &[store::Tally], mon
     if let Some(mine) = standing(month, user) {
         lines.push(format!("-# **This month:** {}", mine));
     }
-    lines.push("-# `/chesstop` for the board · `/chesshelp` explains the rest.".to_string());
+    lines.push("-# Choose Chess in the `/help` game guide menu for the rules.".to_string());
     lines.join("\n")
 }
 
@@ -1391,7 +1356,7 @@ const TOP_LIST: usize = 10;
 pub fn top_text(period: &str, rows: &[store::Tally], me: u64) -> String {
     let mut text = format!("♟️ **Chess points** · {}", period);
     if rows.is_empty() {
-        text.push_str("\nNobody has finished a game yet. `/chess @someone` starts one.");
+        text.push_str("\nNobody has finished a game yet. Press **⚔️ Challenge someone** on the chess card to start one.");
         return text;
     }
     for (i, t) in rows.iter().take(TOP_LIST).enumerate() {
@@ -1477,9 +1442,9 @@ pub fn board_link(game_id: i64, user: u64) -> Option<String> {
     Some(format!("{}/chess/{}/{}", base, game_id, token))
 }
 
-/// The rules as a card, for both `/chesshelp` and the ❓ How to play button:
+/// The rules as a card, for both `/help` and the ❓ How to play button:
 /// one set of words, written from the settings as they are now.
-fn help_embed() -> CreateEmbed {
+pub(super) fn help_embed() -> CreateEmbed {
     CreateEmbed::new()
         .title("♟️ How chess works here")
         .description(super::rules_text::chess_help_text(&live_rules(), super::house_cup::running()))
@@ -1500,12 +1465,6 @@ pub async fn top_command(ctx: &Context, command: &CommandInteraction) {
     let text = top_text(&period, &rows, command.user.id.get());
     let message =
         CreateInteractionResponseMessage::new().content(text).ephemeral(true).allowed_mentions(CreateAllowedMentions::new());
-    let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(message)).await;
-}
-
-/// `/chesshelp` - everyone, shown only to them.
-pub async fn help_command(ctx: &Context, command: &CommandInteraction) {
-    let message = CreateInteractionResponseMessage::new().embed(help_embed()).ephemeral(true).allowed_mentions(CreateAllowedMentions::new());
     let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(message)).await;
 }
 
@@ -1777,7 +1736,7 @@ pub fn play(user: u64, game_id: i64, typed: &str) -> Result<Played, String> {
     }
     let mut replay = Replay::from_sans(&game.moves).map_err(|why| {
         tracing::error!("chess: game {} has an unreadable move list: {}", game_id, why);
-        "Something is wrong with this game's move list. A mod can stop it with /chessstop.".to_string()
+        "Something is wrong with this game's move list. Please tell a moderator.".to_string()
     })?;
     let m = rules::read_move(&replay.position, typed).map_err(|e: MoveError| e.words(typed))?;
     replay.push(m);
@@ -2961,7 +2920,7 @@ mod tests {
     }
 
     #[test]
-    fn the_idle_card_points_at_the_command_and_the_points() {
+    fn the_idle_card_points_at_the_challenge_button_and_the_points() {
         let text = idle_text(&ChessRules {
             channel: Some(5),
             casual_hours: 12,
@@ -2975,8 +2934,6 @@ mod tests {
         });
         assert!(text.contains("No game running"), "{}", text);
         assert!(text.contains("⚔️ Challenge someone"), "the button comes first: {}", text);
-        assert!(text.contains("`/chess @member`"), "and the command still works: {}", text);
-        assert!(text.find("⚔️").unwrap() < text.find("/chess").unwrap(), "the button is named first: {}", text);
         assert!(text.contains("+4") && text.contains("+1") && text.contains("no daily limit"), "{}", text);
         assert!(text.contains("❓ How to play"), "and the rules are a button too: {}", text);
     }

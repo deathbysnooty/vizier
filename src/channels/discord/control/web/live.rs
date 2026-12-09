@@ -14,7 +14,7 @@
 //! says is decided here and not left to whatever a query happened to return.
 //!
 //! A PERSON'S PAGE IS KEYED BY AN OPAQUE HANDLE, and no longer by their Discord
-//! id: the link `/egg` and `/livepoints` hand somebody is `<live url>/live/u/<their
+//! id: the link `/livepoints` hands somebody is `<live url>/live/u/<their
 //! handle>`, and `one_json` takes a handle and nothing else - a raw id in that
 //! address is simply not a member. The handle is
 //! [`super::housecup::handle`], the House Cup page's own mechanism rather than
@@ -61,7 +61,7 @@
 //! EGG WEEK IS THE CLOCK'S DECISION, not a switch: [`Live::egg_week`] is true
 //! while the hatch moment (`VIZIER_MONTH_HATCH`, read through
 //! [`month::hatch_at`]) is still ahead, and stays true afterwards until a mod
-//! has actually run `/hatch` - because dragons with no names and no houses are
+//! has actually run the hatch in the panel - because dragons with no names and no houses are
 //! worse than eggs. The page has no toggle and no day stepper: the ones the
 //! design was previewed with are gone.
 //!
@@ -198,9 +198,9 @@ pub struct HouseRow {
 pub struct Live {
     pub month: String,
     pub on: bool,
-    /// A mod has run `/hatch`.
+    /// A mod has run the hatch.
     pub hatched: bool,
-    /// Eggs, not dragons: nobody has run `/hatch` yet. The clock does not decide
+    /// Eggs, not dragons: nobody has run the hatch yet. The clock does not decide
     /// this - the ceremony does - so an early hatch shows dragons at once and a
     /// hatch nobody runs keeps the eggs.
     pub egg_week: bool,
@@ -325,7 +325,7 @@ fn heat_of(points: i64, top: i64) -> i64 {
 /// house column on purpose: a member's points belong to the house they are in
 /// NOW, which after the hatch is not the house they earned the first week in.
 ///
-/// `hatched` is when a mod ran `/hatch`, and `now` decides nothing else: the
+/// `hatched` is when a mod ran the hatch, and `now` decides nothing else: the
 /// one thing the clock is asked is whether the hatch moment has arrived.
 pub fn assemble(rows: Vec<Row>, hatched: Option<i64>, now: i64) -> Live {
     let top = rows.iter().map(|row| row.per_game.iter().map(|(_, n)| n).sum::<i64>()).max().unwrap_or(0);
@@ -813,7 +813,7 @@ async fn one_json(State(panel): State<Panel>, Path(id): Path<String>) -> Respons
         Some(body) => json_out(StatusCode::OK, body),
         None => json_out(
             StatusCode::NOT_FOUND,
-            json!({"error": "Nobody here has that egg. Claim one with /egg in the server.", "egg_week": live.egg_week}),
+            json!({"error": "Nobody here has that egg. Press Join the games in Discord to claim one.", "egg_week": live.egg_week}),
         ),
     }
 }
@@ -1271,7 +1271,7 @@ mod tests {
         assert!(!assemble(a_server(), Some(hatch), hatch - 1).egg_week);
         // After it, with the hatch run: dragons.
         assert!(!assemble(a_server(), Some(hatch), hatch + 1).egg_week);
-        // After it, with nobody having run /hatch: still eggs, because dragons
+        // After it, with nobody having run the hatch: still eggs, because dragons
         // with no names and no houses are worse than eggs.
         assert!(assemble(a_server(), None, hatch + 86_400).egg_week);
 
@@ -1497,7 +1497,7 @@ mod tests {
         // the last restart - gets the friendly answer the id used to.
         let (status, said, _) = get(&app, "/live/api/u/m00000000.json").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        assert!(said.contains("Claim one with /egg"), "{}", said);
+        assert!(said.contains("Press Join the games"), "{}", said);
         assert!(said.contains("egg_week"), "{}", said);
 
         // And something that is not a handle at all is not a member.

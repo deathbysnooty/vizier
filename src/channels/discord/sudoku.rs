@@ -130,7 +130,7 @@ pub fn page_link(base: &str, puzzle_id: i64) -> String {
     format!("{}/sudoku/{}", base.trim_end_matches('/'), puzzle_id)
 }
 
-/// Every setting the rules post, the guide and `/sudokuhelp` mention.
+/// Every setting the rules post, the guide and `/help` mention.
 pub fn sudoku_rules() -> SudokuRules {
     SudokuRules {
         channel: live_channel(),
@@ -339,7 +339,7 @@ pub fn card_rows() -> Vec<CreateActionRow> {
 }
 
 /// The button that explains the game, for a channel where nobody can type
-/// `/sudokuhelp`.
+/// `/help`.
 pub fn help_button() -> CreateButton {
     CreateButton::new(HELP_ID).label("❓ How to play").style(ButtonStyle::Secondary)
 }
@@ -1380,10 +1380,6 @@ pub fn top_builder() -> CreateCommand {
         )
 }
 
-pub fn help_builder() -> CreateCommand {
-    CreateCommand::new("sudokuhelp").description("how the sudoku game works, from the settings as they are now")
-}
-
 async fn reply_command(ctx: &Context, command: &CommandInteraction, message: CreateInteractionResponseMessage) {
     if let Err(err) = command.create_response(&ctx.http, CreateInteractionResponse::Message(message.ephemeral(true))).await {
         tracing::warn!("sudoku: reply to {} not sent: {}", command.user.id, err);
@@ -1611,16 +1607,11 @@ pub async fn top_command(ctx: &Context, command: &CommandInteraction) {
 
 /// The rules as a card, for both the command and the ❓ How to play button:
 /// one set of words, written from the settings as they are now.
-fn help_embed() -> CreateEmbed {
+pub(super) fn help_embed() -> CreateEmbed {
     CreateEmbed::new()
         .title(rules_text::SUDOKU_RULES_TITLE)
         .description(rules_text::sudoku_help_text(&sudoku_rules(), super::house_cup::running()))
         .colour(COLOUR)
-}
-
-/// `/sudokuhelp` — everyone.
-pub async fn help_command(ctx: &Context, command: &CommandInteraction) {
-    reply_command(ctx, command, CreateInteractionResponseMessage::new().embed(help_embed())).await;
 }
 
 /// ❓ How to play, from the puzzle card. The same words the command gives,
@@ -1639,7 +1630,7 @@ mod tests {
     #[test]
     fn the_puzzle_card_can_be_played_and_explained_without_typing_a_word() {
         // Members can't type in that channel - the message box itself is denied
-        // them, so /sudokuhelp cannot be run there - which is why the rules are
+        // them, so slash commands cannot be run there. Keep the rules
         // a button like everything else.
         let rows = serde_json::to_value(card_rows()).expect("rows");
         let rows = rows.as_array().expect("two rows");

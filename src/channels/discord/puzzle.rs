@@ -116,7 +116,7 @@ fn bump_seconds() -> i64 {
     control::number("VIZIER_PUZZLE_BUMP_SECONDS", 120).clamp(10, 3600) as i64
 }
 
-/// Everything `/puzzlehelp` says about the game, from the settings as they are.
+/// Everything `/help` says about the game, from the settings as they are.
 pub fn puzzle_rules() -> super::rules_text::PuzzleRules {
     super::rules_text::PuzzleRules {
         channel: live_channel(),
@@ -1272,7 +1272,7 @@ pub fn mine_text(live: Option<&store::Row>, today: &[store::Tally], month: &[sto
         lines.push(format!("-# **This month:** {}", mine));
     }
     if let Some(c) = channel {
-        lines.push(format!("-# The card lives in <#{}> · `/puzzletop` for the board · `/puzzlehelp` explains the rest.", c));
+        lines.push(format!("-# The card lives in <#{}> · `/puzzletop` for the board · Choose Chess Puzzle in the `/help` game guide menu.", c));
     }
     lines.join("\n")
 }
@@ -1289,10 +1289,6 @@ pub fn top_builder() -> CreateCommand {
             .add_string_choice("Today", "today")
             .add_string_choice("This month", "month"),
     )
-}
-
-pub fn help_builder() -> CreateCommand {
-    CreateCommand::new("puzzlehelp").description("how the chess puzzle works, from the settings as they are now")
 }
 
 pub fn skip_builder() -> CreateCommand {
@@ -1323,18 +1319,11 @@ pub async fn top_command(ctx: &Context, command: &CommandInteraction) {
     reply(ctx, command, CreateInteractionResponseMessage::new().content(text).allowed_mentions(CreateAllowedMentions::new())).await;
 }
 
-fn help_embed() -> CreateEmbed {
+pub(super) fn help_embed() -> CreateEmbed {
     CreateEmbed::new()
         .title(super::rules_text::PUZZLE_RULES_TITLE)
         .description(super::rules_text::puzzle_help_text(&puzzle_rules(), super::house_cup::running()))
         .colour(COLOUR)
-}
-
-/// `/puzzlehelp` — everyone, shown only to them.
-pub async fn help_command(ctx: &Context, command: &CommandInteraction) {
-    let message =
-        CreateInteractionResponseMessage::new().embed(help_embed()).ephemeral(true).allowed_mentions(CreateAllowedMentions::new());
-    let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(message)).await;
 }
 
 /// `/puzzleskip` — admins only.

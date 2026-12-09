@@ -9,6 +9,8 @@ use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
+pub(super) const DEFAULT_CASE_START: i64 = 139;
+
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS cases (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -28,7 +30,8 @@ const SCHEMA: &str = "
         log_message_id INTEGER,
         log_channel_id INTEGER,
         related_case_id INTEGER REFERENCES cases(id),
-        ban_audit_reason TEXT
+        ban_audit_reason TEXT,
+        target_profile TEXT
     );
     CREATE INDEX IF NOT EXISTS cases_by_member ON cases (guild_id, target_id, id DESC);
     CREATE INDEX IF NOT EXISTS cases_by_moderator ON cases (guild_id, moderator_id, id DESC);
@@ -171,6 +174,14 @@ pub struct Case {
     /// The Discord reason at the time of the ban, kept across later edits.
     #[serde(skip)]
     pub ban_audit_reason: Option<String>,
+    #[serde(skip)]
+    pub target_profile: Option<TargetProfile>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct TargetProfile {
+    pub username: String,
+    pub avatar: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -187,6 +198,8 @@ pub struct NewCase {
     pub dm_delivered: Option<bool>,
     pub related_case_id: Option<i64>,
     pub ban_audit_reason: Option<String>,
+    #[serde(default)]
+    pub target_profile: Option<TargetProfile>,
 }
 
 #[derive(Default)]
@@ -196,6 +209,7 @@ pub struct Filter {
     pub moderator_id: Option<u64>,
     pub kind: Option<Kind>,
     pub active_warnings: bool,
+    pub active_timed_at: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -221,7 +235,7 @@ type LockSnapshot = Option<(u64, u64)>;
 
 const COLUMNS: &str = "id, guild_id, kind, target_id, target_name, moderator_id, moderator_name,
     reason, created_at, duration_secs, expires_at, active, deleted, dm_delivered,
-    log_message_id, log_channel_id, related_case_id, ban_audit_reason";
+    log_message_id, log_channel_id, related_case_id, ban_audit_reason, target_profile";
 
 fn read_case(row: &rusqlite::Row<'_>) -> rusqlite::Result<Case> {
     let kind: String = row.get(2)?;
@@ -250,6 +264,18 @@ fn read_case(row: &rusqlite::Row<'_>) -> rusqlite::Result<Case> {
         log_channel_id: row.get::<_, Option<i64>>(15)?.map(|id| id as u64),
         related_case_id: row.get(16)?,
         ban_audit_reason: row.get(17)?,
+        target_profile: row
+            .get::<_, Option<String>>(18)?
+            .map(|body| {
+                serde_json::from_str(&body).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        18,
+                        rusqlite::types::Type::Text,
+                        error.into(),
+                    )
+                })
+            })
+            .transpose()?,
     })
 }
 
@@ -275,7 +301,12 @@ fn expires_at(start: i64, duration: i64) -> rusqlite::Result<i64> {
         .ok_or(rusqlite::Error::InvalidQuery)
 }
 
-fn insert_case(conn: &Connection, draft: &NewCase, related: Option<i64>) -> rusqlite::Result<Case> {
+fn insert_case(
+    conn: &Connection,
+    draft: &NewCase,
+    related: Option<i64>,
+    case_start: i64,
+) -> rusqlite::Result<Case> {
     if let Some(kind) = draft.kind.replaces() {
         conn.execute(
             "UPDATE cases SET active = 0
@@ -288,13 +319,23 @@ fn insert_case(conn: &Connection, draft: &NewCase, related: Option<i64>) -> rusq
         .map(|duration| expires_at(draft.created_at, duration))
         .transpose()?;
     let active = matches!(draft.kind, Kind::Ban | Kind::Timeout);
+    let target_profile = draft
+        .target_profile
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
+    // Supplying a higher id raises SQLite's AUTOINCREMENT sequence. Otherwise
+    // let SQLite allocate the next id, including after a reopen or deletion.
     conn.query_row(
         &format!(
             "INSERT INTO cases
-                (guild_id, kind, target_id, target_name, moderator_id, moderator_name, reason,
+                (id, guild_id, kind, target_id, target_name, moderator_id, moderator_name, reason,
                  created_at, duration_secs, expires_at, active, dm_delivered,
-                 related_case_id, ban_audit_reason)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                 related_case_id, ban_audit_reason, target_profile)
+             VALUES (CASE WHEN COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'cases'), 0)
+                               < ?16 THEN ?16 END,
+                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              RETURNING {COLUMNS}"
         ),
         params![
@@ -312,6 +353,8 @@ fn insert_case(conn: &Connection, draft: &NewCase, related: Option<i64>) -> rusq
             draft.dm_delivered,
             related.or(draft.related_case_id),
             draft.ban_audit_reason,
+            target_profile,
+            case_start,
         ],
         read_case,
     )
@@ -357,15 +400,23 @@ impl Store {
         )?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(SCHEMA)?;
+        let has_target_profile = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('cases') WHERE name = 'target_profile')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !has_target_profile {
+            tx.execute("ALTER TABLE cases ADD COLUMN target_profile TEXT", [])?;
+        }
         tx.commit()?;
         Ok(Self { conn })
     }
 
-    pub fn record(&mut self, draft: &NewCase) -> rusqlite::Result<Case> {
+    pub fn record(&mut self, draft: &NewCase, case_start: i64) -> rusqlite::Result<Case> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let case = insert_case(&tx, draft, None)?;
+        let case = insert_case(&tx, draft, None, case_start)?;
         tx.commit()?;
         Ok(case)
     }
@@ -422,7 +473,11 @@ impl Store {
         Ok(())
     }
 
-    pub fn record_pending_ban(&mut self, draft: &NewCase) -> rusqlite::Result<Case> {
+    pub fn record_pending_ban(
+        &mut self,
+        draft: &NewCase,
+        case_start: i64,
+    ) -> rusqlite::Result<Case> {
         if !matches!(draft.kind, Kind::Ban | Kind::Softban) {
             return Err(rusqlite::Error::InvalidQuery);
         }
@@ -432,7 +487,7 @@ impl Store {
         if delete_pending_ban(&tx, draft.guild_id, draft.target_id)? != 1 {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         }
-        let case = insert_case(&tx, draft, None)?;
+        let case = insert_case(&tx, draft, None, case_start)?;
         tx.commit()?;
         Ok(case)
     }
@@ -449,18 +504,32 @@ impl Store {
     ) -> rusqlite::Result<(Vec<Case>, i64)> {
         const FILTERS: &str = "guild_id = ?1 AND (?2 IS NULL OR target_id = ?2)
             AND (?3 IS NULL OR moderator_id = ?3) AND (?4 IS NULL OR kind = ?4)
-            AND (NOT ?5 OR (kind = 'warn' AND deleted = 0))";
+            AND (NOT ?5 OR (kind = 'warn' AND deleted = 0))
+            AND (?6 IS NULL OR (active = 1 AND expires_at IS NOT NULL
+                AND (kind = 'ban' OR (kind = 'timeout' AND expires_at > ?6))))";
         let guild = filter.guild_id as i64;
         let target = filter.target_id.map(|id| id as i64);
         let moderator = filter.moderator_id.map(|id| id as i64);
         let kind = filter.kind.map(Kind::key);
         let total = self.conn.query_row(
             &format!("SELECT COUNT(*) FROM cases WHERE {FILTERS}"),
-            params![guild, target, moderator, kind, filter.active_warnings],
+            params![
+                guild,
+                target,
+                moderator,
+                kind,
+                filter.active_warnings,
+                filter.active_timed_at
+            ],
             |row| row.get(0),
         )?;
+        let order = if filter.active_timed_at.is_some() {
+            "expires_at, id"
+        } else {
+            "id DESC"
+        };
         let mut stmt = self.conn.prepare_cached(&format!(
-            "SELECT {COLUMNS} FROM cases WHERE {FILTERS} ORDER BY id DESC LIMIT ?6 OFFSET ?7"
+            "SELECT {COLUMNS} FROM cases WHERE {FILTERS} ORDER BY {order} LIMIT ?7 OFFSET ?8"
         ))?;
         let cases = stmt
             .query_map(
@@ -470,6 +539,7 @@ impl Store {
                     moderator,
                     kind,
                     filter.active_warnings,
+                    filter.active_timed_at,
                     limit,
                     offset
                 ],
@@ -496,6 +566,7 @@ impl Store {
         id: i64,
         reason: &str,
         draft: &NewCase,
+        case_start: i64,
     ) -> rusqlite::Result<Option<(Case, Case)>> {
         let tx = self
             .conn
@@ -506,12 +577,17 @@ impl Store {
         if !action_matches(&original, draft, Kind::Reason) {
             return Ok(None);
         }
-        let action = insert_case(&tx, draft, Some(id))?;
+        let action = insert_case(&tx, draft, Some(id), case_start)?;
         tx.commit()?;
         Ok(Some((original, action)))
     }
 
-    pub fn unwarn(&mut self, id: i64, draft: &NewCase) -> rusqlite::Result<Option<Case>> {
+    pub fn unwarn(
+        &mut self,
+        id: i64,
+        draft: &NewCase,
+        case_start: i64,
+    ) -> rusqlite::Result<Option<Case>> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -529,7 +605,7 @@ impl Store {
         else {
             return Ok(None);
         };
-        let action = insert_case(&tx, draft, Some(original.id))?;
+        let action = insert_case(&tx, draft, Some(original.id), case_start)?;
         tx.commit()?;
         Ok(Some(action))
     }
@@ -602,17 +678,6 @@ impl Store {
             .optional()
     }
 
-    pub fn active_timed(&self, guild: u64, now: i64) -> rusqlite::Result<Vec<Case>> {
-        let mut stmt = self.conn.prepare_cached(&format!(
-            "SELECT {COLUMNS} FROM cases
-             WHERE guild_id = ?1 AND active = 1 AND expires_at IS NOT NULL
-                AND (kind = 'ban' OR (kind = 'timeout' AND expires_at > ?2))
-             ORDER BY expires_at, id"
-        ))?;
-        stmt.query_map(params![guild as i64, now], read_case)?
-            .collect()
-    }
-
     pub fn expired_bans(&self, now: i64) -> rusqlite::Result<Vec<Case>> {
         let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT {COLUMNS} FROM cases WHERE active = 1 AND kind = 'ban' AND expires_at <= ?1
@@ -629,6 +694,7 @@ impl Store {
         id: i64,
         now: i64,
         draft: &NewCase,
+        case_start: i64,
     ) -> rusqlite::Result<Option<Case>> {
         let tx = self
             .conn
@@ -643,7 +709,7 @@ impl Store {
         {
             return Ok(None);
         }
-        let action = insert_case(&tx, draft, Some(id))?;
+        let action = insert_case(&tx, draft, Some(id), case_start)?;
         tx.commit()?;
         Ok(Some(action))
     }
@@ -754,6 +820,7 @@ mod tests {
             dm_delivered: None,
             related_case_id: None,
             ban_audit_reason: None,
+            target_profile: None,
         }
     }
 
@@ -764,8 +831,8 @@ mod tests {
         ban.duration_secs = Some(20);
         ban.ban_audit_reason = Some("Mod: Original reason".into());
         ban.dm_delivered = Some(false);
-        let ban = store.record(&ban).unwrap();
-        let warn = store.record(&draft(Kind::Warn, 4, 110)).unwrap();
+        let ban = store.record(&ban, 1).unwrap();
+        let warn = store.record(&draft(Kind::Warn, 4, 110), 1).unwrap();
         assert_eq!((ban.id, warn.id), (1, 2));
         store.set_log(ban.id, u64::MAX, 901).unwrap();
 
@@ -784,7 +851,7 @@ mod tests {
         let mut edit = draft(Kind::Reason, 3, 120);
         edit.moderator_name = "panel: Admin".into();
         let (updated, action) = store
-            .edit_reason_record(ban.id, "Panel reason", &edit)
+            .edit_reason_record(ban.id, "Panel reason", &edit, 1)
             .unwrap()
             .unwrap();
         assert_eq!(updated.reason, "Panel reason");
@@ -794,24 +861,47 @@ mod tests {
     }
 
     #[test]
+    fn case_numbers_start_at_the_floor_and_never_go_backwards() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("modcases.db");
+        let mut warning = draft(Kind::Warn, 3, 100);
+        warning.target_profile = Some(TargetProfile {
+            username: "prime_kiwi_78276".into(),
+            avatar: "https://cdn.discordapp.com/embed/avatars/0.png".into(),
+        });
+        {
+            let mut store = Store::open_at(&path).unwrap();
+            assert_eq!(store.record(&warning, DEFAULT_CASE_START).unwrap().id, 139);
+            assert_eq!(store.record(&warning, 130).unwrap().id, 140);
+        }
+        let mut store = Store::open_at(&path).unwrap();
+        let original = store.get(139).unwrap().unwrap();
+        assert_eq!(original.target_profile, warning.target_profile);
+        assert_eq!(store.record(&warning, DEFAULT_CASE_START).unwrap().id, 141);
+        assert_eq!(store.record(&warning, 200).unwrap().id, 200);
+    }
+
+    #[test]
     fn only_current_warnings_in_the_window_count_toward_escalation() {
         let mut store = Store::in_memory().unwrap();
         let target = 3;
         let since = 100;
         let threshold = 3;
-        store.record(&draft(Kind::Warn, target, since - 1)).unwrap();
+        store
+            .record(&draft(Kind::Warn, target, since - 1), 1)
+            .unwrap();
 
-        let removed = store.record(&draft(Kind::Warn, target, 105)).unwrap();
+        let removed = store.record(&draft(Kind::Warn, target, 105), 1).unwrap();
         let unwarn = draft(Kind::Unwarn, target, 109);
-        let action = store.unwarn(removed.id, &unwarn).unwrap().unwrap();
+        let action = store.unwarn(removed.id, &unwarn, 1).unwrap().unwrap();
         assert_eq!(action.kind, Kind::Unwarn);
         assert_eq!(action.related_case_id, Some(removed.id));
         assert!(store.get(removed.id).unwrap().unwrap().deleted);
-        assert!(store.unwarn(removed.id, &unwarn).unwrap().is_none());
+        assert!(store.unwarn(removed.id, &unwarn, 1).unwrap().is_none());
         assert_eq!(store.active_warn_count(1, target, since, 109).unwrap(), 0);
 
         for (ts, count) in [(110, 1), (111, 2), (112, 3), (113, 4)] {
-            store.record(&draft(Kind::Warn, target, ts)).unwrap();
+            store.record(&draft(Kind::Warn, target, ts), 1).unwrap();
             let active = store.active_warn_count(1, target, since, ts).unwrap();
             assert_eq!(active, count);
             assert_eq!(active == threshold, ts == 112);
@@ -845,34 +935,44 @@ mod tests {
         let (due, superseded, future);
         {
             let mut store = Store::open_at(&path).unwrap();
-            due = store.record(&temp_ban(3, 100, 30)).unwrap();
-            superseded = store.record(&temp_ban(4, 100, 30)).unwrap();
-            future = store.record(&temp_ban(5, 120, 60)).unwrap();
-            let permanent = store.record(&draft(Kind::Ban, 4, 125)).unwrap();
+            due = store.record(&temp_ban(3, 100, 30), 1).unwrap();
+            superseded = store.record(&temp_ban(4, 100, 30), 1).unwrap();
+            future = store.record(&temp_ban(5, 120, 60), 1).unwrap();
+            let permanent = store.record(&draft(Kind::Ban, 4, 125), 1).unwrap();
             let active = store.active_case(1, 4, Kind::Ban).unwrap().unwrap();
             assert_eq!(active.id, permanent.id);
             assert!(active.expires_at.is_none());
 
             let mut timeout = draft(Kind::Timeout, 6, 100);
             timeout.duration_secs = Some(10);
-            store.record(&timeout).unwrap();
+            store.record(&timeout, 1).unwrap();
         }
         {
             let mut store = Store::open_at(&path).unwrap();
             assert!(store.expired_bans(129).unwrap().is_empty());
             assert_eq!(store.expired_bans(130).unwrap(), vec![due.clone()]);
             assert_eq!(
-                store.active_timed(1, 130).unwrap(),
-                vec![due.clone(), future.clone()]
+                store
+                    .list(
+                        &Filter {
+                            guild_id: 1,
+                            active_timed_at: Some(130),
+                            ..Filter::default()
+                        },
+                        5,
+                        0
+                    )
+                    .unwrap(),
+                (vec![due.clone(), future.clone()], 2)
             );
             assert!(
                 store
-                    .expire_ban(superseded.id, 130, &draft(Kind::ExpiredUnban, 4, 130))
+                    .expire_ban(superseded.id, 130, &draft(Kind::ExpiredUnban, 4, 130), 1)
                     .unwrap()
                     .is_none()
             );
             let action = store
-                .expire_ban(due.id, 130, &draft(Kind::ExpiredUnban, 3, 130))
+                .expire_ban(due.id, 130, &draft(Kind::ExpiredUnban, 3, 130), 1)
                 .unwrap()
                 .unwrap();
             assert_eq!(action.id, 6);
@@ -884,7 +984,7 @@ mod tests {
         assert!(store.expired_bans(130).unwrap().is_empty());
         assert!(
             store
-                .expire_ban(due.id, 130, &draft(Kind::ExpiredUnban, 3, 130))
+                .expire_ban(due.id, 130, &draft(Kind::ExpiredUnban, 3, 130), 1)
                 .unwrap()
                 .is_none()
         );
@@ -896,7 +996,7 @@ mod tests {
         let mut store = Store::in_memory().unwrap();
         let mut temp_ban = draft(Kind::Ban, 3, 100);
         temp_ban.duration_secs = Some(60);
-        let ban = store.record(&temp_ban).unwrap();
+        let ban = store.record(&temp_ban, 1).unwrap();
         let changed = store.change_duration(ban.id, 100, 150).unwrap().unwrap();
         assert_eq!(changed.created_at, 100);
         assert_eq!(changed.duration_secs, Some(100));
@@ -904,7 +1004,7 @@ mod tests {
         assert!(store.expired_bans(160).unwrap().is_empty());
         assert_eq!(store.expired_bans(200).unwrap(), vec![changed]);
 
-        let lift = store.record(&draft(Kind::Unban, 3, 161)).unwrap();
+        let lift = store.record(&draft(Kind::Unban, 3, 161), 1).unwrap();
         assert!(store.change_duration(lift.id, 100, 162).unwrap().is_none());
         assert!(store.change_duration(ban.id, 100, 162).unwrap().is_none());
     }
@@ -935,11 +1035,11 @@ mod tests {
             store.pending_ban(1, 3).unwrap(),
             Some((softban.clone(), true))
         );
-        let recovered = store.record_pending_ban(&softban).unwrap();
+        let recovered = store.record_pending_ban(&softban, 1).unwrap();
         assert_eq!(recovered.kind, Kind::Softban);
         assert_eq!(recovered.dm_delivered, Some(true));
         assert!(store.pending_bans().unwrap().is_empty());
-        assert!(store.record_pending_ban(&softban).is_err());
+        assert!(store.record_pending_ban(&softban, 1).is_err());
         let filter = Filter {
             guild_id: 1,
             ..Filter::default()
@@ -952,13 +1052,13 @@ mod tests {
         let mut store = Store::in_memory().unwrap();
         let mut temporary = draft(Kind::Ban, 3, 100);
         temporary.duration_secs = Some(30);
-        let original = store.record(&temporary).unwrap();
+        let original = store.record(&temporary, 1).unwrap();
 
         let permanent = draft(Kind::Ban, 3, 120);
         store.stage_ban(&permanent).unwrap();
         let mut invalid = permanent.clone();
         invalid.duration_secs = Some(i64::MAX);
-        assert!(store.record_pending_ban(&invalid).is_err());
+        assert!(store.record_pending_ban(&invalid, 1).is_err());
         assert_eq!(store.pending_ban(1, 3).unwrap(), Some((permanent, false)));
         assert_eq!(store.active_case(1, 3, Kind::Ban).unwrap(), Some(original));
 
@@ -982,7 +1082,7 @@ mod tests {
 
         let mut ban = draft(Kind::Ban, 3, 100);
         ban.duration_secs = Some(30);
-        let recorded = store.record(&ban).unwrap();
+        let recorded = store.record(&ban, 1).unwrap();
         assert!(store.deactivate(recorded.id).unwrap());
         assert!(!store.deactivate(recorded.id).unwrap());
         assert!(store.expired_bans(130).unwrap().is_empty());

@@ -96,7 +96,7 @@ pub struct Rules {
     pub geo: GeoRules,
 }
 
-/// Guess the Word's live settings, for `/guesshelp` and the lines about it in
+/// Guess the Word's live settings, for `/help` and the lines about it in
 /// the House Cup posts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuessRules {
@@ -113,7 +113,7 @@ pub struct GuessRules {
     pub words: Option<usize>,
 }
 
-/// Guess the Movie's live settings, for `/moviehelp` and the lines about it in
+/// Guess the Movie's live settings, for `/help` and the lines about it in
 /// the House Cup posts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MovieRules {
@@ -142,7 +142,7 @@ pub struct MovieRules {
     pub shows: Option<usize>,
 }
 
-/// Geo's live settings, for `/geohelp` and the lines about it in the House Cup
+/// Geo's live settings, for `/help` and the lines about it in the House Cup
 /// posts. A place on its own pays no house points: the match does, which is why
 /// there is no per-round value here.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -170,7 +170,7 @@ pub struct GeoRules {
     pub countries: Option<usize>,
 }
 
-/// The Anagrams game's live settings, for `/anagramhelp` and the lines about it
+/// The Anagrams game's live settings, for `/help` and the lines about it
 /// in the House Cup posts. Not to be confused with `anagram`/`anagram_cap`
 /// above, which are the points paid for the Anagram Bot's own game.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -188,7 +188,7 @@ pub struct AnagramRules {
     pub words: Option<usize>,
 }
 
-/// Sudoku's live settings, for its rules post, `/sudokuhelp` and the lines
+/// Sudoku's live settings, for its rules post, `/help` and the lines
 /// about it in the House Cup posts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SudokuRules {
@@ -210,7 +210,7 @@ pub struct SudokuRules {
     pub has_page: bool,
 }
 
-/// The chess puzzle's live settings, for `/puzzlehelp` and its card.
+/// The chess puzzle's live settings, for `/help` and its card.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PuzzleRules {
     /// The chess channel the puzzle lives in, only while it is on.
@@ -264,7 +264,7 @@ pub struct NpatRules {
     pub cup: bool,
 }
 
-/// Chess's live settings, for `/chesshelp`, its idle card and the House Cup posts.
+/// Chess's live settings, for `/help`, its idle card and the House Cup posts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChessRules {
     /// The chess channel, only while chess is on.
@@ -534,9 +534,9 @@ pub fn welcome_text(r: &Rules) -> String {
     // Geo is the THIRD and is deliberately not here. Measured 2026-09-21: this
     // message is 1978 of Discord's 2000 characters with the two, and naming geo
     // as briefly as "🗺️ <#…> · places" puts it over. Members meet the game
-    // through its announcement, the House Cup post and `/geohelp` instead. To
+    // through its announcement, the House Cup post and `/help` instead. To
     // put it in, something else on this list has to give — the chess line is
-    // the longest at 106 characters and repeats what `/chesshelp` says.
+    // the longest at 106 characters and repeats what `/help` says.
     match (channel(r.guess.channel), channel(r.movie.channel)) {
         (Some(g), Some(m)) => action.push(format!("🎨 {} · guess the doodle · 🎬 {} · guess the film", g, m)),
         (Some(g), None) => action.push(format!("🎨 {} · guess the word — say what the doodle is", g)),
@@ -876,7 +876,7 @@ fn game_lines(r: &Rules) -> Vec<String> {
     // points: it scores chess points of its own, which nothing limits.
     if let Some(c) = channel(r.chess.channel).filter(|_| r.chess.win > 0 || r.chess.draw > 0) {
         lines.push(format!(
-            "♟️ **Chess** in {} — press ⚔️ Challenge someone (or `/chess @member`); **chess points**{}: win **+{}**, draw **+{}** each, no daily limit, `/chesstop`",
+            "♟️ **Chess** in {} — press ⚔️ Challenge someone · **chess points**{}: win **+{}**, draw **+{}** each, no daily limit",
             c,
             if r.cup { ", not house points" } else { "" },
             r.chess.win,
@@ -1138,7 +1138,7 @@ pub fn earn_text(r: &Rules) -> String {
     }
     if r.chess.channel.is_some() && (r.chess.win > 0 || r.chess.draw > 0) {
         lines.push(format!(
-            "-# ♟️ Chess pays **chess points** (win +{}, draw +{} each, no limit), not house points · `/chesstop`",
+            "-# ♟️ Chess pays **chess points** (win +{}, draw +{} each, no limit), separate from house points",
             r.chess.win, r.chess.draw
         ));
     }
@@ -1169,11 +1169,11 @@ pub fn earn_paused_text(r: &Rules) -> String {
     if r.sudoku.channel.is_some() {
         boards.push("🔢 sudoku points · `/sudokutop`");
     }
-    if r.chess.channel.is_some() {
-        boards.push("♟️ chess points · `/chesstop`");
-    }
     for chunk in boards.chunks(3) {
         lines.push(chunk.join(" · "));
+    }
+    if r.chess.channel.is_some() {
+        lines.push("♟️ Chess shows its points on each result card.".to_string());
     }
     if r.npat.channel.is_some() {
         lines.push("🔤 Name Place Animal Thing keeps its game score for each game played.".to_string());
@@ -1285,7 +1285,7 @@ pub fn npat_rules_text(n: &NpatRules) -> String {
     t
 }
 
-// --- the Sudoku rules post and `/sudokuhelp` ------------------------------------------
+// --- the Sudoku rules post and `/help` ------------------------------------------
 
 pub const SUDOKU_RULES_TITLE: &str = "🔢 How Sudoku works";
 
@@ -1301,7 +1301,7 @@ fn sudoku_where(id: Option<u64>) -> String {
     }
 }
 
-/// What `/sudokuhelp` says: the whole game in one private message, from the
+/// What `/help` says: the whole game in one private message, from the
 /// settings as they are now. Kept under one Discord message.
 pub fn sudoku_help_text(s: &SudokuRules, cup: bool) -> String {
     let mut t = String::new();
@@ -1336,12 +1336,12 @@ pub fn sudoku_help_text(s: &SudokuRules, cup: bool) -> String {
         plural(s.late_hours, "hour", "hours")
     ));
     t.push_str("**🔒 Nothing to cheat**\nThe page never knows the answer — only the bot does, and it checks your code.\n\n");
-    t.push_str("-# `/sudoku` your puzzles and links · `/sudokutop` the board · `/sudokuhelp` this · mods: `/sudokunew` for a fresh puzzle");
+    t.push_str("-# `/sudoku` your puzzles and links · `/sudokutop` the board · mods: `/sudokunew` for a fresh puzzle");
     t
 }
 
 /// The rules post that sits at the top of the sudoku channel: everything in
-/// `/sudokuhelp`, and the small print about tries as well.
+/// `/help`, and the small print about tries as well.
 pub fn sudoku_rules_text(s: &SudokuRules, cup: bool) -> String {
     let mut t = sudoku_help_text(s, cup);
     let mix = ["easy", "medium", "hard"];
@@ -1368,7 +1368,7 @@ pub fn sudoku_rules_text(s: &SudokuRules, cup: bool) -> String {
 
 pub const PUZZLE_RULES_TITLE: &str = "🧩 How the chess puzzle works";
 
-/// What `/puzzlehelp` says, written from the settings as they are now.
+/// What `/help` says, written from the settings as they are now.
 ///
 /// Two things it must always say, whatever the settings: that an engine would
 /// solve any of these instantly and the point is to do it yourself, and where
@@ -1432,7 +1432,7 @@ pub fn puzzle_help_text(p: &PuzzleRules, cup: bool) -> String {
     });
 
     t.push_str(&format!("\n-# {}\n", p.attribution));
-    t.push_str("-# `/puzzle` the one that's up · `/puzzletop` the board · `/puzzlehelp` this card · mods: `/puzzleskip` for a fresh one");
+    t.push_str("-# `/puzzle` the one that's up · `/puzzletop` the board · mods: `/puzzleskip` for a fresh one");
     t
 }
 
@@ -1447,7 +1447,7 @@ fn per_move_words(secs: i64) -> String {
     }
 }
 
-/// What `/chesshelp` says, written from the live settings.
+/// Chess rules, written from the live settings.
 pub fn chess_help_text(c: &ChessRules, cup: bool) -> String {
     let place = channel(c.channel).map(|ch| format!(" in {}", ch)).unwrap_or_default();
     let mut t = String::new();
@@ -1458,9 +1458,8 @@ pub fn chess_help_text(c: &ChessRules, cup: bool) -> String {
          nothing to type here either.\n",
         place
     ));
-    t.push_str("• Or `/chess @member` from anywhere, which does exactly the same thing.\n");
     t.push_str(
-        "• Either way the same challenge card goes up. They press **✅ Accept** (or either of you presses \
+        "• A challenge card goes up. They press **✅ Accept** (or either of you presses \
          **❌ Decline**); an offer nobody answers lapses after 30 minutes.\n",
     );
     t.push_str("• Colours are drawn at random when the challenge is accepted.\n");
@@ -1474,7 +1473,7 @@ pub fn chess_help_text(c: &ChessRules, cup: bool) -> String {
     t.push_str("\n**🕰️ Time controls**\n");
     t.push_str(&format!("• **Casual** — **{}** for each move. Play over a day or two; the bot tags you when you have under two hours left.\n", per_move_words(c.casual_hours * 3600)));
     t.push_str(&format!("• **Live** — **{}** for each move. Play it out in one sitting.\n", per_move_words(c.live_seconds)));
-    t.push_str("• Run out of time on your move and you lose the game. Pick the pace with `/chess @someone time:`.\n");
+    t.push_str("• Run out of time on your move and you lose the game. Pick the pace when you send a challenge.\n");
 
     t.push_str("\n**✍️ Making a move**\n");
     t.push_str("• **♟️ Open board** gives you a private link. Tap a piece, tap where it goes; legal moves light up and the page saves at once. The link is yours alone and stops working when the game ends.\n");
@@ -1511,10 +1510,10 @@ pub fn chess_help_text(c: &ChessRules, cup: bool) -> String {
             plural((c.min_plies + 1) / 2, "move", "moves")
         ));
     }
-    t.push_str("• `/chesstop` shows the board for today or this month, and the day's top scorer is the one the frog card goes to.\n");
+    t.push_str("• The day's top scorer is the one the frog card goes to.\n");
 
     t.push_str("\n**⌨️ Commands**\n");
-    t.push_str("`/chess @someone time:` challenge · `/chess` your games, their board links and your chess points · `/chesstop` the chess points board · `/chesshelp` this card");
+    t.push_str("Press **❓ How to play** on the game card or choose Chess in the `/help` game guide menu.");
     t
 }
 
@@ -1529,7 +1528,7 @@ fn anagram_where(id: Option<u64>) -> String {
     }
 }
 
-/// What `/anagramhelp` says: the whole game in one card, from the settings as
+/// What `/help` says: the whole game in one card, from the settings as
 /// they are now.
 pub fn anagram_help_text(a: &AnagramRules, cup: bool) -> String {
     let mut t = format!(
@@ -1574,7 +1573,7 @@ pub fn anagram_help_text(a: &AnagramRules, cup: bool) -> String {
     }
 
     t.push_str("\n**⌨️ Commands**\n");
-    t.push_str("`/anagram` the round that's up · `/anagramtop` the anagram points board · `/anagramhelp` this card · mods: `/anagramskip` for a fresh word, `/anagramstop` to switch it off");
+    t.push_str("`/anagram` the round that's up · `/anagramtop` the anagram points board · mods: `/anagramskip` for a fresh word, `/anagramstop` to switch it off");
     t
 }
 
@@ -1589,7 +1588,7 @@ fn guess_where(id: Option<u64>) -> String {
     }
 }
 
-/// What `/guesshelp` says: the whole game in one card, from the settings as
+/// What `/help` says: the whole game in one card, from the settings as
 /// they are now. The doodles are somebody else's work, so the credit the
 /// dataset's licence asks for goes out with every telling of the rules.
 pub fn guess_help_text(g: &GuessRules, cup: bool) -> String {
@@ -1632,7 +1631,7 @@ pub fn guess_help_text(g: &GuessRules, cup: bool) -> String {
     }
 
     t.push_str("\n**⌨️ Commands**\n");
-    t.push_str("`/guess` the doodle that's up · `/guesstop` the board · `/guesshelp` this card · mods: `/guessskip` for a fresh one, `/guessstop` to switch it off\n");
+    t.push_str("`/guess` the doodle that's up · `/guesstop` the board · mods: `/guessskip` for a fresh one, `/guessstop` to switch it off\n");
     t.push_str(&format!("-# {}", super::guess_bank::ATTRIBUTION));
     t
 }
@@ -1648,7 +1647,7 @@ fn movie_where(id: Option<u64>) -> String {
     }
 }
 
-/// What `/moviehelp` says: the whole game in one card, from the settings as
+/// What `/help` says: the whole game in one card, from the settings as
 /// they are now. The stills are TMDB's, so the credit their terms ask for goes
 /// out with every telling of the rules.
 pub fn movie_help_text(m: &MovieRules, cup: bool) -> String {
@@ -1707,7 +1706,7 @@ pub fn movie_help_text(m: &MovieRules, cup: bool) -> String {
     }
 
     t.push_str("\n**⌨️ Commands**\n");
-    t.push_str("`/movie` what's up now · `/movietop` the board · `/moviehelp` this card · mods: `/movieskip` for a fresh one, `/moviestop` to switch it off\n");
+    t.push_str("`/movie` what's up now · `/movietop` the board · mods: `/movieskip` for a fresh one, `/moviestop` to switch it off\n");
     t.push_str(&format!("-# {}", super::movie_bank::ATTRIBUTION));
     t
 }
@@ -1723,7 +1722,7 @@ fn geo_where(id: Option<u64>) -> String {
     }
 }
 
-/// What `/geohelp` says: the whole game in one card, from the settings as they
+/// What `/help` says: the whole game in one card, from the settings as they
 /// are now. The photos are KartaView contributors', so the credit their licence
 /// asks for goes out with every telling of the rules.
 pub fn geo_help_text(g: &GeoRules, cup: bool) -> String {
@@ -1813,7 +1812,7 @@ pub fn geo_help_text(g: &GeoRules, cup: bool) -> String {
     }
 
     t.push_str("\n**⌨️ Commands**\n");
-    t.push_str("`/geo` the place that's up · `/geotop` the board · `/geohelp` this card · mods: `/geoskip` for a fresh one, `/geostop` to switch it off\n");
+    t.push_str("`/geo` the place that's up · `/geotop` the board · mods: `/geoskip` for a fresh one, `/geostop` to switch it off\n");
     // The credit travels with the bank, because which archives are in it is a
     // property of the bank somebody built, not of this build.
     let credit = super::geo_bank::bank().map(|b| b.attribution().to_string()).unwrap_or_else(|| super::geo_bank::ATTRIBUTION.to_string());
@@ -1875,7 +1874,7 @@ pub fn geo_post_text(g: &GeoRules, cup: bool) -> Option<String> {
     ));
     if let Some(states) = g.states {
         t.push_str(&format!(
-            "-# Real street photos: **{}** in India, **{}** worldwide. Every one comes up as often as every other. `/geohelp` explains the lot.",
+            "-# Real street photos: **{}** in India, **{}** worldwide. Every one comes up as often as every other. Choose Geo in the `/help` game guide menu.",
             plural(states as i64, "state", "states"),
             plural(g.countries.unwrap_or(0) as i64, "country", "countries")
         ));
@@ -2543,7 +2542,6 @@ pub(crate) mod tests {
         let c = chess_defaults();
         let text = chess_help_text(&c, true);
         assert!(text.contains("⚔️ Challenge someone"), "the button comes first: {}", text);
-        assert!(text.find("⚔️ Challenge someone") < text.find("`/chess @member`"), "and is named before the command: {}", text);
         assert!(text.contains("<#1549625408004165682>"), "it names the channel: {}", text);
         assert!(text.contains("**12 hours**") && text.contains("**3 minutes**"), "both time controls: {}", text);
         assert!(text.contains("**3 games**") && text.contains("**8 games**"), "both limits: {}", text);
@@ -2553,9 +2551,8 @@ pub(crate) mod tests {
         assert!(!text.to_lowercase().contains("house point"), "chess pays none: {}", text);
         assert!(text.contains("one game a day"), "{}", text);
         assert!(text.contains("first **5 moves**"), "ten half-moves is five moves: {}", text);
-        assert!(text.contains("`/chesstop`"), "{}", text);
         assert!(text.contains("`Nf3`") && text.contains("`g1f3`"), "both notations: {}", text);
-        assert!(text.contains("/chesshelp"), "{}", text);
+        assert!(text.contains("`/help` game guide menu"), "{}", text);
         assert!(text.contains("👀 Watch"), "anyone can follow a game: {}", text);
         assert!(text.contains("kept for **30 days**"), "{}", text);
         assert!(!chess_help_text(&ChessRules { replay_days: 0, ..c.clone() }, true).contains("replay"), "no replays, no promise of one");
@@ -2585,7 +2582,7 @@ pub(crate) mod tests {
         // line apart from it, saying what it does pay instead.
         let earn = earn_text(&defaults());
         assert!(!earn.contains("♟️ Chess win +4 · draw"), "not a way to earn house points: {}", earn);
-        assert!(earn.contains("-# ♟️ Chess pays **chess points** (win +4, draw +1 each, no limit), not house points · `/chesstop`"), "{}", earn);
+        assert!(earn.contains("-# ♟️ Chess pays **chess points** (win +4, draw +1 each, no limit), separate from house points"), "{}", earn);
         assert!(!earn_text(&off).contains("Chess"), "and nothing at all while it is off");
         assert!(welcome_text(&defaults()).contains("♟️ <#1549625408004165682>"));
         assert!(!welcome_text(&off).contains("♟️"));

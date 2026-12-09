@@ -403,7 +403,7 @@ fn named(panel: &Panel, user: u64) -> String {
 ///
 /// It used to be minted fresh every time the bot started, which was fine while
 /// a handle only had to outlive an open page. It does not any more: a member's
-/// own link is whispered to them by `/egg` and the rest, and people keep those.
+/// own link is whispered to them by `/livepoints` or `/mycards`, and people keep those.
 /// A key that changed on every restart broke every link anybody had kept, which
 /// on a bot that is deployed several times an evening means all of them.
 ///

@@ -446,13 +446,13 @@ mod tests {
     #[test]
     fn the_help_cards_say_nothing_about_houses_while_paused() {
         use super::super::rules_text::{self, tests as fixtures};
-        houseless("/anagramhelp", &rules_text::anagram_help_text(&fixtures::anagram_defaults(), false));
-        houseless("/guesshelp", &rules_text::guess_help_text(&fixtures::guess_defaults(), false));
-        houseless("/moviehelp", &rules_text::movie_help_text(&fixtures::movie_defaults(), false));
-        houseless("/geohelp", &rules_text::geo_help_text(&fixtures::geo_defaults(), false));
-        houseless("/sudokuhelp", &rules_text::sudoku_help_text(&fixtures::sudoku_defaults(), false));
-        houseless("/chesshelp", &rules_text::chess_help_text(&fixtures::chess_defaults(), false));
-        houseless("/puzzlehelp", &rules_text::puzzle_help_text(&fixtures::puzzle_defaults(), false));
+        houseless("anagram help", &rules_text::anagram_help_text(&fixtures::anagram_defaults(), false));
+        houseless("guess help", &rules_text::guess_help_text(&fixtures::guess_defaults(), false));
+        houseless("movie help", &rules_text::movie_help_text(&fixtures::movie_defaults(), false));
+        houseless("geo help", &rules_text::geo_help_text(&fixtures::geo_defaults(), false));
+        houseless("sudoku help", &rules_text::sudoku_help_text(&fixtures::sudoku_defaults(), false));
+        houseless("chess help", &rules_text::chess_help_text(&fixtures::chess_defaults(), false));
+        houseless("puzzle help", &rules_text::puzzle_help_text(&fixtures::puzzle_defaults(), false));
         // The sudoku rules post is the help plus the small print, so it follows.
         houseless("the sudoku rules post", &rules_text::sudoku_rules_text(&fixtures::sudoku_defaults(), false));
         // And with the Cup on every one of them still describes the house points.

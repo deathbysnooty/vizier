@@ -595,11 +595,11 @@ pub const NEWS: &[News] = &[News {
            \u{2022} **Mix** draws each round from either, half and half.\n\
            \u{2022} Most votes wins; a tie is settled at random, and a break nobody votes in plays a Mix.\n\n\
            Around 70 countries so far, from Japan and Brazil to Kenya and Kazakhstan \u{2014} every one comes up as often as every other.\n\n\
-           `/geohelp` explains the lot.",
+           Choose Geo in the `/help` game guide menu.",
 }, News {
     id: "geo-2026-09",
     title: "\u{1F5FA}\u{FE0F} Geo is here \u{2014} GeoGuessr, but only India",
-    body: "A photo of a street somewhere in India goes up in {geo}, and you say where it is.\n\n           \u{2022} Real dashcam photos \u{2014} no landmark picked out for you. A road, the shops on it, the signboards. Read them.\n           \u{2022} Type a place. The **state** is worth **2**, a town **within 60 km** is **4**, a town **within 15 km** is **5**.\n           \u{2022} You never have to know the town: the state alone always scores, and a town hands you its state free. `Kerala` is safe, `Kochi` is greedy.\n           \u{2022} The state is a **gate** \u{2014} a town in the WRONG state scores nothing, however near it looks.\n           \u{2022} Old names and bad spelling both work: `Bombay`, `Benares`, `Gurgaon`.\n           \u{2022} **Matches of 5 places.** Most points wins: **5 house points**, **2** for second, up to **15 a day**. One photo alone pays none. Press **I'm ready** to play.\n           \u{2022} **`!hint`** gives the state's first letter for a point off; **`!skip`** works after a hint.\n\n           It covers **22 states** so far \u{2014} wherever people have driven with a camera. Every state in it comes up as often as every other, so guessing Tamil Nadu every time will not work.\n\n           `/geohelp` explains the lot, `/geotop` is the board.",
+    body: "A photo of a street somewhere in India goes up in {geo}, and you say where it is.\n\n           \u{2022} Real dashcam photos \u{2014} no landmark picked out for you. A road, the shops on it, the signboards. Read them.\n           \u{2022} Type a place. The **state** is worth **2**, a town **within 60 km** is **4**, a town **within 15 km** is **5**.\n           \u{2022} You never have to know the town: the state alone always scores, and a town hands you its state free. `Kerala` is safe, `Kochi` is greedy.\n           \u{2022} The state is a **gate** \u{2014} a town in the WRONG state scores nothing, however near it looks.\n           \u{2022} Old names and bad spelling both work: `Bombay`, `Benares`, `Gurgaon`.\n           \u{2022} **Matches of 5 places.** Most points wins: **5 house points**, **2** for second, up to **15 a day**. One photo alone pays none. Press **I'm ready** to play.\n           \u{2022} **`!hint`** gives the state's first letter for a point off; **`!skip`** works after a hint.\n\n           It covers **22 states** so far \u{2014} wherever people have driven with a camera. Every state in it comes up as often as every other, so guessing Tamil Nadu every time will not work.\n\n           Geo guide in `/help` · scores in `/geotop`.",
 }, News {
     id: "koto-scoring-guesses-2026-09",
     title: "🔤 Koto now pays for every guess that scores",
@@ -615,15 +615,15 @@ pub const NEWS: &[News] = &[News {
     body: "A sudoku is now always waiting in {sudoku}, and solving it first scores for your house.\n\n• Press **▶️ Play** on the puzzle card and the bot gives you a private link to fill the grid in - tap a \
            square, tap a number.\n• When it's full, press **Copy code** on the page, come back and press **📋 Submit code**.\n• The first correct code wins: 🟢 Easy **2** · 🟡 Medium **4** · 🔴 Hard **6** points. A new puzzle appears \
            the moment one is solved.\n• Stuck? **💡 Hint** fills one square and costs a point off that puzzle. Beaten to it? Your code still \
-           works for a day, so you can see whether you had it right.\n\n`/sudokuhelp` explains the lot, `/sudoku` finds your puzzles again.",
+           works for a day, so you can see whether you had it right.\n\nChoose Sudoku in the `/help` game guide menu. `/sudoku` finds your puzzles again.",
 }, News {
     id: "chess-2026-09",
     title: "♟️ Chess is here",
-    body: "Challenge anyone to a game of chess in {chess}.\n\n• `/chess @someone` sends a challenge; they press **Accept**. Pick **casual** (hours per move) or \
+    body: "Challenge anyone to a game of chess in {chess}.\n\n• Press **⚔️ Challenge someone** on the chess card. They press **Accept**. Pick **casual** (hours per move) or \
            **live** (play it out there and then).\n• Press **♟️ Open board** for your own board - tap a piece, tap where it goes - or **✍️ Type move** \
            if you prefer `e4`, `Nf3`, `O-O`.\n• The card in the channel shows the board after every move, so everyone can follow along, and **👀 Watch** \
            opens a live board for anyone. Finished games can be replayed.\n• Winning scores **chess points** — the game's own score, which has no daily limit and is nothing to do \
-           with the House Cup. Whichever houses you are both in.\n\n`/chesshelp` explains everything, `/chess` on its own lists your games, `/chesstop` is the board.",
+           with the House Cup. Whichever houses you are both in.\n\nChoose Chess in the `/help` game guide menu for the rules.",
 }, News {
     id: "anagrams-2026-09",
     title: "🔀 Anagrams is here",
@@ -632,7 +632,7 @@ pub const NEWS: &[News] = &[News {
            by `beast`, `bates` and `tabes` alike.\n• First right answer gets a ✅ and the house points: **1** for 4–5 letters, **2** for 6–7, **3** for 8 or \
            more (up to 10 a day). The next word goes up straight away.\n• That same number is your **anagram points** as well, and those have no daily limit — they keep counting \
            after your house points stop for the day, everyone scores them, and the most of them takes the day's 🐸 frog card for anagrams.\n• Wrong guesses are ignored, so guess as much as you like. Stuck? **`!hint`** gives away the first \
-           letter (a point off the round), and **`!skip`** moves on once a hint is out.\n\n`/anagramhelp` explains the lot, `/anagram` shows the round that's up, `/anagramtop` is the anagram points board.",
+           letter (a point off the round), and **`!skip`** moves on once a hint is out.\n\nChoose Anagrams in the `/help` game guide menu. `/anagram` shows the current round and `/anagramtop` shows the points board.",
 }, News {
     id: "guess-the-word-2026-09",
     title: "🎨 Guess the Word is here",
@@ -642,7 +642,7 @@ pub const NEWS: &[News] = &[News {
            guitar.\n• First right guess gets a ✅ and **2** house points (up to 10 a day), and the next doodle goes up \
            straight away.\n• Those 2 are your **guess points** as well, and those have no daily limit — they keep counting after your \
            house points stop for the day, everyone scores them, and the most of them takes the day's 🐸 frog card for this game.\n• Stuck? **`!hint`** puts a **second drawing of the same thing** up and gives away the first letter (a point \
-           off the round), and **`!skip`** moves on once a hint is out.\n\n`/guesshelp` explains the lot, `/guess` shows the doodle that's up, `/guesstop` is the guess points board.",
+           off the round), and **`!skip`** moves on once a hint is out.\n\nChoose Guess the Word in the `/help` game guide menu. `/guess` shows the current doodle and `/guesstop` shows the points board.",
 }, News {
     id: "chat-points-off-2026-09",
     title: "💬 Chatting no longer earns points",
@@ -650,12 +650,12 @@ pub const NEWS: &[News] = &[News {
 }, News {
     id: "letter-duel-2026-09",
     title: "🔠 Letter Duel is here",
-    body: "A board, a bag of tiles and up to four of you — Letter Duel is now in {duel}.\n\n• `/duel`, or **⚔️ Start a duel** on the card, opens a lobby. Anyone can press **⚔️ Join**; it starts \
+    body: "A board, a bag of tiles and up to four of you — Letter Duel is now in {duel}.\n\n• Press **⚔️ Start a duel** on the card to open a lobby. Anyone can press **⚔️ Join**; it starts \
            early when the seats fill, and is called off with nothing lost if too few turn up.\n• Press **🔤 Open my rack** for a board of your own. Tap a tile, tap a square. Nobody else sees your \
            tiles, and the page tells you what a play scores **before** you commit it.\n• Proper rules: first word over the middle ★, every word made — sideways ones too — has to be real, \
            premium squares double and triple, all seven tiles is **+50**, blanks score nothing. Swap or pass if \
            you're stuck. **Four minutes** a turn; three missed turns and you're out.\n• **Duel points** for everyone who plays, with no daily limit — the winner most, then the runner-up, then \
-           anyone who sees it through. `/dueltop` is that board.\n\n`/duelhelp` explains the lot.",
+           anyone who sees it through.\n\nChoose Letter Duel in the `/help` game guide menu.",
 }, News {
     id: "sudoku-solver-points-back-2026-09",
     title: "⚖️ Sudoku: some points have been taken back",
@@ -672,11 +672,11 @@ pub const NEWS: &[News] = &[News {
 }, News {
     id: "guess-the-movie-matches-2026-09",
     title: "🎬 Guess the Movie — now played in matches of 10",
-    body: "There is always a film waiting in {movie} \u{2014} and it is now played in **matches**.\n\n\u{2022} A match is **10 films**. Whoever names the most of them **wins the match**.\n\u{2022} **5 house points** to the winner, **2** to the runner-up, up to **15 a day**. A single film pays no house points on its own any more \u{2014} the match is the thing worth playing for.\n\u{2022} Joint winners both take the 5, and no runner-up is paid.\n\u{2022} Between matches there is a short break. Press **I'm ready** on the card and it starts once **2** of you are. Turning up late is fine \u{2014} naming a film IS joining.\n\u{2022} **Movie points** are unchanged: every film you name scores them, no daily limit, and mods and the unsorted score them too. `/movietop` is that board.\n\u{2022} Playing is the same \u{2014} the bot asks ONE way each round and you just type the title. Spelling is forgiven, a **sequel number** never is. **`!hint`**, then **`!skip`**.\n\n`/moviehelp` explains the lot.",
+    body: "There is always a film waiting in {movie} \u{2014} and it is now played in **matches**.\n\n\u{2022} A match is **10 films**. Whoever names the most of them **wins the match**.\n\u{2022} **5 house points** to the winner, **2** to the runner-up, up to **15 a day**. A single film pays no house points on its own any more \u{2014} the match is the thing worth playing for.\n\u{2022} Joint winners both take the 5, and no runner-up is paid.\n\u{2022} Between matches there is a short break. Press **I'm ready** on the card and it starts once **2** of you are. Turning up late is fine \u{2014} naming a film IS joining.\n\u{2022} **Movie points** are unchanged: every film you name scores them, no daily limit, and mods and the unsorted score them too. `/movietop` is that board.\n\u{2022} Playing is the same \u{2014} the bot asks ONE way each round and you just type the title. Spelling is forgiven, a **sequel number** never is. **`!hint`**, then **`!skip`**.\n\nChoose Guess the Movie in the `/help` game guide menu.",
 }, News {
     id: "letter-duel-correction-2026-09",
     title: "🔠 Letter Duel \u{2014} two corrections",
-    body: "The note about Letter Duel had two things wrong in it.\n\n\u{2022} A turn is **four minutes**, not ninety seconds. The very first game showed ninety seconds isn\u{2019}t long            enough to open your rack, read seven tiles and find a word \u{2014} nobody managed a single move.\n\u{2022} It pays **duel points only** for now, not house points. Win, come second or just see the game through            and you score duel points, with no daily limit; `/dueltop` is the board. House points may follow once the            game has been played in properly.\n\nEverything else in that note stands: the lobby, your own tile page, the real rules, and **+50** for using all seven tiles.",
+    body: "The note about Letter Duel had two things wrong in it.\n\n\u{2022} A turn is **four minutes**, not ninety seconds. The very first game showed ninety seconds isn\u{2019}t long            enough to open your rack, read seven tiles and find a word \u{2014} nobody managed a single move.\n\u{2022} It pays **duel points only** for now, not house points. Win, come second or just see the game through            and you score duel points, with no daily limit. House points may follow once the            game has been played in properly.\n\nEverything else in that note stands: the lobby, your own tile page, the real rules, and **+50** for using all seven tiles.",
 }, News {
     id: "daily-posts-2026-09",
     title: "🗞️ Something to read, twice a day",

@@ -121,7 +121,7 @@ fn bump_seconds() -> i64 {
     control::number("VIZIER_GUESS_BUMP_SECONDS", 120).clamp(10, 3600) as i64
 }
 
-/// Everything `/guesshelp` and the House Cup posts say about the game.
+/// Everything `/help` and the House Cup posts say about the game.
 pub fn guess_rules() -> GuessRules {
     GuessRules {
         channel: live_channel(),
@@ -190,7 +190,7 @@ pub fn card_text(live: &Live) -> String {
     text
 }
 
-pub const CARD_FOOTER: &str = "Type your guess here · !hint for a second drawing and the first letter · !skip once a hint is out · /guesshelp";
+pub const CARD_FOOTER: &str = "Type your guess here · !hint for a second drawing and the first letter · !skip once a hint is out · /help for the game guide";
 
 /// What the channel is told when a round is won.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -350,7 +350,7 @@ pub fn mine_text(live: Option<&store::Row>, today: &[store::Tally], month: &[sto
         lines.push(format!("-# **This month:** {}", mine));
     }
     if let Some(c) = channel {
-        lines.push(format!("-# The card lives in <#{}> · `/guesstop` for the board · `/guesshelp` explains the rest.", c));
+        lines.push(format!("-# The card lives in <#{}> · `/guesstop` for the board · Choose Guess the Word in the `/help` game guide menu.", c));
     }
     lines.push(format!("-# {}", ATTRIBUTION));
     lines.join("\n")
@@ -1212,10 +1212,6 @@ pub fn top_builder() -> CreateCommand {
         )
 }
 
-pub fn help_builder() -> CreateCommand {
-    CreateCommand::new("guesshelp").description("how Guess the Word works, from the settings as they are now")
-}
-
 pub fn skip_builder() -> CreateCommand {
     CreateCommand::new("guessskip").description("admin only: drop the doodle that's up and draw a fresh one, no points")
 }
@@ -1275,13 +1271,8 @@ pub fn month_label(day: &str) -> String {
 
 /// The rules as a card, the same words for the command and anything else that
 /// wants them.
-fn help_embed() -> CreateEmbed {
+pub(super) fn help_embed() -> CreateEmbed {
     CreateEmbed::new().title(rules_text::GUESS_RULES_TITLE).description(rules_text::guess_help_text(&guess_rules(), super::house_cup::running())).colour(COLOUR)
-}
-
-/// `/guesshelp` — everyone.
-pub async fn help_command(ctx: &Context, command: &CommandInteraction) {
-    reply(ctx, command, CreateInteractionResponseMessage::new().embed(help_embed())).await;
 }
 
 /// `/guessskip` — admins only.

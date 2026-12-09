@@ -196,7 +196,7 @@ pub fn sections() -> Vec<Section> {
                     "VIZIER_MONTH_HATCH",
                     "Hatch time",
                     "When every egg that has been waiting since the start opens, as `YYYY-MM-DD HH:MM` in India time. \
-                     Nothing happens on its own at that moment: a mod runs /hatch, and the eggs stop holding points back \
+                     Nothing happens on its own at that moment: a mod runs the hatch from the panel’s Month page, and the eggs stop holding points back \
                      from this time whether or not they have. Anything unreadable falls back to 2026-10-08 12:00.",
                     Kind::Text,
                     "2026-10-08 12:00",
@@ -355,7 +355,7 @@ pub fn sections() -> Vec<Section> {
                      cards people hold and the badges earned from those same numbers - nothing else, and no member ids \
                      anywhere in it, in a body or in an address. Each person's own page is `/live/u/<their handle>` - an \
                      opaque key the bot mints fresh at every start, which cannot be turned back into a Discord account - \
-                     and that is the link /egg, /dragon, /livepoints and /mycards hand them. Clicking anybody named on \
+                     and that is the link /livepoints and /mycards hand them. Clicking anybody named on \
                      the page opens their whole page the same way. OFF answers every one of those addresses with a plain \
                      Not Found. The page's \
                      own pictures and models are pushed to `<runtime>/live` (scripts/push-live.sh), so a change to the \
@@ -379,11 +379,8 @@ pub fn sections() -> Vec<Section> {
                 ),
             ],
             commands: vec![
-                command("dragon", EVERYONE, "/dragon", "Your egg while it is an egg and your dragon after: its stage or size, its warmth or points, your rank, what it craves and how long the double lasts, what is left under today's limits, and how many cards you hold. Only you see it."),
-                command("egg", EVERYONE, "/egg", "The same as /dragon, under the name people type in the first week."),
                 command("livepoints", EVERYONE, "/livepoints", "The live page's link, plus your points, your rank and what is left under today's limits. Only you see it."),
                 command("mycards", EVERYONE, "/mycards", "Every card you hold, with its serial number. Only you see it."),
-                command("hatch", ADMINS, "/hatch dry:", "Opens every egg, deals the four houses level on the week's activity, names every dragon and posts the reveal. `dry:true` shows the split without applying any of it. Refuses to run twice."),
                 command("craving", ADMINS, "/craving games:", "What the eggs are hungry for right now, and how many want each game. `games:anagram,quiz` makes every egg want those two for this slot; `games:clear` puts the rotation back."),
             ],
         },
@@ -789,12 +786,6 @@ pub fn sections() -> Vec<Section> {
                     "Buttons in the Name Place Animal Thing channel",
                     "Press I'm in on the game card to join the lobby, then Submit answers on each letter to type your Name, Place, Animal and Thing in a private pop-up. The rules post at the top of the channel explains everything, including the house points and the daily limit.",
                 ),
-                command(
-                    "npatstop",
-                    ADMINS,
-                    "/npatstop",
-                    "Stops the Name Place Animal Thing game that is running (or the countdown) with no house points, and puts the lobby back.",
-                ),
             ],
         },
         Section {
@@ -836,7 +827,6 @@ pub fn sections() -> Vec<Section> {
                 ),
                 command("sudoku", EVERYONE, "/sudoku", "Your sudoku links: the puzzle that is up now and any from the last day that you started and never finished, each with its own link, and a Submit code button."),
                 command("sudokutop", EVERYONE, "/sudokutop", "The sudoku points board, today or this month: the top 10 and, if you are not on it, your own line. Sudoku points are the game's own score - each puzzle at what it was worth with that solver's hints taken off, and no daily limit - and they are NOT house points: sudoku does not move the House Cup. Everyone has them, mods and Muggles included. Only you see it."),
-                command("sudokuhelp", EVERYONE, "/sudokuhelp", "How the sudoku game works, written from the settings as they are right now: how to play, what each difficulty is worth in sudoku points, what a hint costs and how long a late code is still checked. Only you see it."),
                 command("sudokunew", ADMINS, "/sudokunew", "Skips the puzzle that is up, so nobody scores for it, and posts a fresh one at once."),
             ],
         },
@@ -876,7 +866,6 @@ pub fn sections() -> Vec<Section> {
             commands: vec![
                 command("anagram", EVERYONE, "/anagram", "The round that is up now: its letters, how long the word is, what it is worth and whether the hint has gone. Only you see it."),
                 command("anagramtop", EVERYONE, "/anagramtop", "The anagram points board, today or this month: the top 10 and, if you are not on it, your own line. Anagram points are the game's own score - every solve at what the round was worth, hint taken off but no daily limit - so they keep counting after the house-points limit is full, and mods and Muggles have them too. Only you see it."),
-                command("anagramhelp", EVERYONE, "/anagramhelp", "How the anagrams game works, written from the settings as they are right now: how to answer, what each length pays, and what !hint and !skip do. Only you see it."),
                 command("anagramskip", ADMINS, "/anagramskip", "Drops the round that is up, with no points for anyone, reveals the word and sets a fresh one at once. Unlike !skip, no hint is needed first."),
                 command("anagramstop", ADMINS, "/anagramstop", "Switches the anagrams game off: the card comes down, the channel topic is cleared and no new rounds are set. Switch Game on back on to play again."),
             ],
@@ -914,7 +903,6 @@ pub fn sections() -> Vec<Section> {
             commands: vec![
                 command("guess", EVERYONE, "/guess", "The doodle that is up now, sent privately with the picture: what it is worth, whether the hint has gone, and how you have done today. Only you see it."),
                 command("guesstop", EVERYONE, "/guesstop", "The guess points board, today or this month: the top 10 and, if you are not on it, your own line. Guess points are the game's own score - every solve at what the round was worth, hint taken off but no daily limit - so they keep counting after the house-points limit is full, and mods and Muggles have them too. Only you see it."),
-                command("guesshelp", EVERYONE, "/guesshelp", "How Guess the Word works, written from the settings as they are right now: how to guess, what a round pays, and what !hint and !skip do. Only you see it."),
                 command("guessskip", ADMINS, "/guessskip", "Drops the doodle that is up, with no points for anyone, says what it was and draws a fresh one at once. Unlike !skip, no hint is needed first."),
                 command("guessstop", ADMINS, "/guessstop", "Switches Guess the Word off: the card comes down and no new doodles go up. Switch Game on back on to play again."),
             ],
@@ -960,7 +948,6 @@ pub fn sections() -> Vec<Section> {
             commands: vec![
                 command("movie", EVERYONE, "/movie", "The film that is up now, sent privately with its clue: what it is worth, whether the hint has gone, and how you have done today. Only you see it."),
                 command("movietop", EVERYONE, "/movietop", "The movie points board, today or this month: the top 10 and, if you are not on it, your own line. Movie points are the game's own score - every solve at what the round was worth, hint taken off but no daily limit - so they keep counting after the house-points limit is full, and mods and Muggles have them too. Only you see it."),
-                command("moviehelp", EVERYONE, "/moviehelp", "How Guess the Movie works, written from the settings as they are right now: how to guess, what a round pays, and what !hint and !skip do. Only you see it."),
                 command("movieskip", ADMINS, "/movieskip", "Drops the film that is up, with no points for anyone, says what it was and puts a fresh one up at once. Unlike !skip, no hint is needed first."),
                 command("moviestop", ADMINS, "/moviestop", "Switches Guess the Movie off: the card comes down and no new films go up. Switch Game on back on to play again."),
                 command("moviereload", ADMINS, "/moviereload", "Reads the film bank off disk again, so a new pack of films or TV shows is in play without restarting the bot. The round that is up is left alone; the next one comes from what was just read."),
@@ -1007,7 +994,6 @@ pub fn sections() -> Vec<Section> {
             commands: vec![
                 command("geo", EVERYONE, "/geo", "The place that is up now, sent privately: whether the hint has gone, and how you have done today. Only you see it."),
                 command("geotop", EVERYONE, "/geotop", "The geo points board, today or this month: the top 10 and, if you are not on it, your own line. Geo points are the game's own score - every round at what it was worth, hint taken off but no daily limit - so they keep counting after the house-points limit is full, and mods and Muggles have them too."),
-                command("geohelp", EVERYONE, "/geohelp", "How Geo works, written from the settings as they are right now: what each kind of answer pays, and what !hint and !skip do. Only you see it."),
                 command("geoskip", ADMINS, "/geoskip", "Drops the photo that is up, with no points for anyone, says where it was and puts a fresh one up at once. Unlike !skip, no hint is needed first."),
                 command("geostop", ADMINS, "/geostop", "Switches Geo off: the card comes down and no new photos go up. Switch Game on back on to play again."),
             ],
@@ -1020,8 +1006,7 @@ pub fn sections() -> Vec<Section> {
                     pop-ups: members can't type there, so deny Send Messages for @everyone and let the bot send, \
                     embed, attach files, read history and manage messages. Anyone presses the \
                     ⚔️ Challenge someone button - it sits on the idle card and on every game card - and picks a member \
-                    and a pace from menus, with no typing anywhere; `/chess @member` does the same thing from \
-                    outside the channel. Either way a challenge card goes up; the challenged member presses Accept, colours are drawn at random, and the game card goes \
+                    and a pace from menus. A challenge card goes up; the challenged member presses Accept, colours are drawn at random, and the game card goes \
                     up with the board drawn on it. Moves come either from a private web page - a link each player \
                     gets to their own side, which needs the panel's web address to be set - or from the Type move \
                     pop-up, which takes both `Nf3` and `g1f3`. Full chess: castling, en passant, promotion, \
@@ -1030,7 +1015,7 @@ pub fn sections() -> Vec<Section> {
                     and it moves back to the bottom when anything lands below it: several games can run side by side, each with its own card that keeps working where it is, and the card of whichever game moved last is the one at the bottom. Anyone can follow a game at its 👀 Watch address, a page that needs no sign-in, shows no private link and cannot move a piece; when the game ends the same address becomes a replay to step through. A restart is safe: the bot notes that it is alive every half minute, and on waking it hands every running game back the time it was away, mentions that on the card, and judges no clock at all for the grace below. Chess pays NO house points: it keeps chess \
                     points of its own, which nothing limits at all. The winner takes them, or both sides on a draw, \
                     whichever houses the two are in, and mods and anyone not yet sorted score them like everybody \
-                    else; `/chesstop` is the board. The same pair is scored for one game a day, and a game given up \
+                    else. The same pair is scored for one game a day, and a game given up \
                     in the first few moves scores nothing at all. Never runs in #safe-corner.",
             settings: vec![
                 setting("VIZIER_CHESS", "Chess on", "Run chess in its channel. Off stops new challenges and games; games already running keep their cards until they finish.", Kind::Toggle, "off"),
@@ -1047,28 +1032,10 @@ pub fn sections() -> Vec<Section> {
             ],
             commands: vec![
                 command(
-                    "chess",
+                    "Challenge someone",
                     EVERYONE,
-                    "/chess member: time:",
-                    "Challenges a member to chess in the chess channel, casual (hours per move) or live (minutes per move). With nobody named it shows your running games and your private board links instead.",
-                ),
-                command(
-                    "chesstop",
-                    EVERYONE,
-                    "/chesstop",
-                    "The chess points board, today or this month: the top 10 and, if you are not on it, your own line. Chess points are the game's own score - a win or a draw at what it was worth, with no daily limit - and they are not house points, so mods and Muggles have them too. Only you see it.",
-                ),
-                command(
-                    "chesshelp",
-                    EVERYONE,
-                    "/chesshelp",
-                    "Explains chess from these settings: challenges, the two time controls, the board page and typed moves, resigning and draws, and what a game is worth. Only you see it.",
-                ),
-                command(
-                    "chessstop",
-                    ADMINS,
-                    "/chessstop game:",
-                    "Cancels a chess game that is stuck, by its number. No chess points for either player, and the card is replaced with a cancelled result.",
+                    "Button on the chess card",
+                    "Pick a member and choose a casual or live pace. Press How to play for the rules.",
                 ),
             ],
         },
@@ -1102,7 +1069,6 @@ pub fn sections() -> Vec<Section> {
             commands: vec![
                 command("puzzle", EVERYONE, "/puzzle", "The puzzle that is up now: whose move it is, how long the line is, who cracked it first, and your own puzzle points today and this month. Only you see it."),
                 command("puzzletop", EVERYONE, "/puzzletop", "The puzzle points board, today or this month: the top 10 and, if you are not on it, your own line. Puzzle points are the game's own score - every solve, first or not, with no daily limit - so mods and Muggles have them too. Only you see it."),
-                command("puzzlehelp", EVERYONE, "/puzzlehelp", "How the chess puzzle works, written from the settings as they are right now: the private board, what a solve scores, the pace, and where the puzzles come from. Only you see it."),
                 command("puzzleskip", ADMINS, "/puzzleskip", "Drops the puzzle that is up, shows its answer on its card and sets a fresh one at once."),
             ],
         },
@@ -1111,8 +1077,8 @@ pub fn sections() -> Vec<Section> {
             title: "Letter Duel",
             icon: "🔠",
             about: "A tile game for two to four people in its own channel (Game channel below): a fifteen-by-fifteen \
-                    board with the usual premium squares, the usual hundred tiles, and seven on a rack. `/duel`, or \
-                    the ⚔️ Start a duel button on the card, puts a LOBBY up with a Join button and a countdown the bot \
+                    board with the usual premium squares, the usual hundred tiles, and seven on a rack. \
+                    The ⚔️ Start a duel button on the card, puts a LOBBY up with a Join button and a countdown the bot \
                     rewrites every few seconds — Discord's own relative timestamps do not tick where anyone is \
                     looking, so the seconds are written out. The lobby starts early when it fills and is called off, \
                     with nothing lost, below the minimum. Each player then gets a private page of their own, the way \
@@ -1146,10 +1112,7 @@ pub fn sections() -> Vec<Section> {
                 setting("VIZIER_POINTS_DUEL_PLAYED", "House points for playing to the end", "House points for everybody else who was still in the game when it finished, so turning up pays. Somebody who left, or was dropped for missing turns, gets nothing.", number(0, 100, "points"), "1"),
             ],
             commands: vec![
-                command("duel", EVERYONE, "/duel", "Opens a Letter Duel lobby in the game channel and takes a seat in it. Refused politely while a lobby or a game is already running."),
-                command("dueltop", EVERYONE, "/dueltop", "The duel points board, today or this month: the top 10 and, if you are not on it, your own line. Duel points are the game's own score — what each finish was worth before the daily house-points limit — so they keep counting after that limit is full, and mods and Muggles have them too. Only you see it."),
-                command("duelhelp", EVERYONE, "/duelhelp", "How Letter Duel works, written from the settings as they are right now: the lobby, the board page, the words, the scoring, the clock and the points. Only you see it."),
-                command("duelstop", ADMINS, "/duelstop", "Stops the Letter Duel game that is running, or closes the lobby that is open. No points for anyone, and nobody loses anything from a closed lobby."),
+                command("Start a duel", EVERYONE, "Button on the Letter Duel card", "Opens a Letter Duel lobby in the game channel and takes a seat in it. Press How to play for the rules."),
             ],
         },
         Section {
@@ -1377,8 +1340,7 @@ pub fn sections() -> Vec<Section> {
                     answer scores (small spelling slips are fine), and multiple choice gives each person one pick. \
                     Players type `!hint` for help and `!skip` to vote past a question (one admin's skip is enough). \
                     Questions come in rounds: each round's top scorer is crowned that genre's champion, the top three \
-                    earn house points, then everyone votes on the next round's genre. Members send questions with \
-                    /quizadd and reviewers approve them by DM. Every Monday the bot can also make questions from the \
+                    earn house points, then everyone votes on the next round's genre. Every Monday the bot can make questions from the \
                     week's Bollywood headlines, again approved by DM first. It keeps running across restarts until \
                     /quizstop.",
             settings: vec![
@@ -1400,7 +1362,7 @@ pub fn sections() -> Vec<Section> {
                 setting("VIZIER_QUIZ_SKIPS", "Skip votes needed", "Different members typing !skip it takes to pass a question.", number(1, 50, "votes"), "3"),
                 setting("VIZIER_QUIZ_WRONG_WAIT_SECS", "Wait after a wrong pick", "How long someone waits to pick again after a wrong multiple-choice answer.", number(0, 600, "seconds"), "20"),
                 setting("VIZIER_QUIZ_VOTE_SECS", "Genre vote time", "How long the genre vote stays open between rounds.", number(10, 600, "seconds"), "60"),
-                setting("VIZIER_QUIZ_MAX_PENDING", "Questions waiting per member", "How many /quizadd questions one member may have waiting for approval.", number(0, 100, "questions"), "5"),
+                setting("VIZIER_QUIZ_MAX_PENDING", "Questions waiting per member", "How many member-submitted questions can wait for approval per person.", number(0, 100, "questions"), "5"),
                 setting("VIZIER_QUIZ_RESUME_MAX_MINUTES", "Pick a round back up within", "After a restart the quiz carries on the round it was in - same scores, same count, the question that was on screen asked again. A round older than this is quietly abandoned and a fresh one starts instead.", number(1, 1440, "minutes"), "15"),
                 setting(
                     "VIZIER_QUIZ_INDIA_SHARE",
@@ -1426,12 +1388,6 @@ pub fn sections() -> Vec<Section> {
             commands: vec![
                 command("quiz", EVERYONE, "/quiz", "Starts the quiz, in the quiz channel only."),
                 command("quizleaderboard", EVERYONE, "/quizleaderboard", "Top quiz scorers, all time or this week, and the genre champions."),
-                command(
-                    "quizadd",
-                    EVERYONE,
-                    "/quizadd question: answer: also: wrong1: wrong2: wrong3:",
-                    "Sends in a question. Give three wrong options for multiple choice, none for a typed one; `also` lists other answers that count. A reviewer approves it first.",
-                ),
                 command("quizstop", ADMINS, "/quizstop", "Stops the quiz; it stays off, restarts included, until someone runs /quiz."),
                 command("quiznews", ADMINS, "/quiznews", "Makes this week's news questions now and DMs them to the reviewers."),
             ],
@@ -2313,20 +2269,50 @@ pub fn sections() -> Vec<Section> {
             id: "modcmd",
             title: "Moderation commands",
             icon: "🛡️",
-            about: "Moderators can use /mod to warn, time out, kick or ban a member and manage messages and channels. The Mod cases page shows the numbered records.",
+            about: "Moderators can warn, time out, kick or ban members and manage messages and channels. The Mod cases page shows the numbered records.",
             settings: vec![
-                setting("VIZIER_MOD", "Enable /mod", "Let moderators use the Discord commands.", Kind::Toggle, "off"),
-                setting("VIZIER_MOD_LOG_CHANNEL", "Case log channel", "Posts new case details here. Leave empty to skip these posts.", Kind::Channel, ""),
+                setting("VIZIER_MOD", "Enable moderation commands", "Let moderators use the Discord commands.", Kind::Toggle, "off"),
+                setting("VIZIER_MOD_LOG_CHANNEL", "Moderation log channel", "Posts case details and command usage here. Defaults to #moderation-logs. Clear the selection to turn these posts off.", Kind::Channel, "1516779799865987101"),
+                setting("VIZIER_MOD_CASE_START", "Minimum case number", "The next case starts at this number or after the latest case, whichever is higher.", number(1, 9_007_199_254_740_991, ""), "139"),
+                toggle("VIZIER_MOD_COMMAND_LOG", "Log command usage", "Post a log entry with the submitted options each time a moderator uses a moderation command."),
                 toggle("VIZIER_MOD_DM", "DM the member", "Tell members why they were warned, timed out, kicked or banned."),
-                toggle("VIZIER_MOD_PUBLIC", "Post a public line", "Say what happened in the channel where the moderator used /mod. The reason stays private."),
+                toggle("VIZIER_MOD_PUBLIC", "Post a public notice", "Post a case embed in the channel where a moderator warns, times out, kicks or bans a member."),
+                toggle("VIZIER_MOD_PUBLIC_REASON", "Show the reason publicly", "Include the reason in the public case embed."),
                 setting("VIZIER_MOD_APPEAL", "Appeal instructions", "Add this line to kick and ban DMs.", Kind::Text, ""),
                 setting("VIZIER_MOD_ESCALATE", "Time out after warnings", "Time out a member when they reach the warning limit within the window.", Kind::Toggle, "off"),
                 setting("VIZIER_MOD_ESCALATE_WARNS", "Warnings before timeout", "Removed warnings do not count.", number(1, 100, "warnings"), "3"),
                 setting("VIZIER_MOD_ESCALATE_WINDOW_DAYS", "Warning window", "Only count warnings from this many days back.", number(1, 3650, "days"), "30"),
                 setting("VIZIER_MOD_ESCALATE_TIMEOUT", "Automatic timeout length", "Use a duration such as 1h or 2 days, up to 28 days.", Kind::Text, "1h"),
-                setting("VIZIER_MOD_LOCKDOWN_CHANNELS", "Lockdown channels", "Channels that /mod lockdown locks or unlocks together.", Kind::Channels, ""),
+                setting("VIZIER_MOD_LOCKDOWN_CHANNELS", "Lockdown channels", "Channels that the Mod cases panel can lock or unlock together.", Kind::Channels, ""),
             ],
-            commands: vec![command("mod", "Moderators", "/mod warn user: reason:", "Moderate members, manage channels and look up cases.")],
+            commands: vec![
+                command("warn", "Moderate Members", "/warn user: reason:", "Issue a warning."),
+                command("warnings", "Moderate Members", "/warnings user:", "View a member's current warnings."),
+                command("unwarn", "Moderate Members", "/unwarn number:", "Remove a warning by case number."),
+                command("timeout", "Moderate Members", "/timeout user: duration:", "Time out a member for the length you enter."),
+                command("untimeout", "Moderate Members", "/untimeout user:", "Lift a member's timeout."),
+                command("kick", "Kick Members", "/kick user:", "Remove a member from the server."),
+                command("ban", "Ban Members", "/ban user:", "Set a duration for a temporary ban or use softban to ban and immediately unban."),
+                command("unban", "Ban Members", "/unban user: or user_id:", "Lift a user's ban."),
+                command("purge", "Manage Messages", "/purge count:", "Delete recent messages in a channel."),
+                command("lock", "Manage Channels", "/lock", "Stop members from sending messages in a channel."),
+                command("unlock", "Manage Channels", "/unlock", "Restore a channel's permissions from before it was locked."),
+                command("slowmode", "Manage Channels", "/slowmode seconds:", "Set a channel's slowmode. Use 0 to turn it off."),
+                command("case", "Moderate Members", "/case number:", "View the details of a moderation case."),
+                command("reason", "Moderate Members", "/reason number: reason:", "Change the reason recorded for a case."),
+                command("modlogs", "Moderate Members", "/modlogs user:", "Look up a member's moderation history."),
+            ],
+        },
+        Section {
+            id: "afk",
+            title: "AFK",
+            icon: "💤",
+            about: "Members can mark themselves away. Their next message after five seconds clears the status.",
+            settings: vec![
+                toggle("VIZIER_AFK", "AFK on", "Let members use /afk and show when they are away."),
+                setting("VIZIER_AFK_PREFIX", "Nickname prefix", "The text before an away member's nickname, followed by a space.", Kind::Text, "[AFK] "),
+            ],
+            commands: vec![command("afk", EVERYONE, "/afk [reason]", "Mark yourself away with an optional reason.")],
         },
         Section {
             id: "announce",

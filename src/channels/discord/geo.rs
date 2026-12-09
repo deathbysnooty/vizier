@@ -168,7 +168,7 @@ fn bump_seconds() -> i64 {
     control::number("VIZIER_GEO_BUMP_SECONDS", 120).clamp(10, 3600) as i64
 }
 
-/// Everything `/geohelp` and the House Cup posts say about the game.
+/// Everything `/help` and the House Cup posts say about the game.
 pub fn geo_rules() -> GeoRules {
     let bank = bank::bank();
     GeoRules {
@@ -1369,10 +1369,6 @@ pub fn top_builder() -> CreateCommand {
     )
 }
 
-pub fn help_builder() -> CreateCommand {
-    CreateCommand::new("geohelp").description("How Geo works")
-}
-
 pub fn skip_builder() -> CreateCommand {
     CreateCommand::new("geoskip").description("Mods: move on to the next place")
 }
@@ -1405,12 +1401,8 @@ pub async fn top_command(ctx: &Context, command: &CommandInteraction) {
     reply(ctx, command, CreateInteractionResponseMessage::new().content(text).allowed_mentions(CreateAllowedMentions::new())).await;
 }
 
-fn help_embed() -> CreateEmbed {
+pub(super) fn help_embed() -> CreateEmbed {
     CreateEmbed::new().title("🗺️ Geo").description(rules_text::geo_help_text(&geo_rules(), super::house_cup::running())).colour(COLOUR)
-}
-
-pub async fn help_command(ctx: &Context, command: &CommandInteraction) {
-    reply(ctx, command, CreateInteractionResponseMessage::new().embed(help_embed()).ephemeral(true)).await;
 }
 
 pub async fn skip_command(ctx: &Context, command: &CommandInteraction) {

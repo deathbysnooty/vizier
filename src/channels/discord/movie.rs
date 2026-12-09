@@ -168,7 +168,7 @@ fn bump_seconds() -> i64 {
     control::number("VIZIER_MOVIE_BUMP_SECONDS", 120).clamp(10, 3600) as i64
 }
 
-/// Everything `/moviehelp` and the House Cup posts say about the game.
+/// Everything `/help` and the House Cup posts say about the game.
 pub fn movie_rules() -> MovieRules {
     MovieRules {
         channel: live_channel(),
@@ -294,7 +294,7 @@ pub fn card_text(live: &Live) -> String {
     text
 }
 
-pub const CARD_FOOTER: &str = "Type the title here · !hint for a sharper clue and the first letter · !skip once a hint is out · /moviehelp";
+pub const CARD_FOOTER: &str = "Type the title here · !hint for a sharper clue and the first letter · !skip once a hint is out · /help for the game guide";
 
 /// What the channel is told when a round is won.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -456,7 +456,7 @@ pub fn mine_text(live: Option<&store::Row>, today: &[store::Tally], month: &[sto
         lines.push(format!("-# **This month:** {}", mine));
     }
     if let Some(c) = channel {
-        lines.push(format!("-# The card lives in <#{}> · `/movietop` for the board · `/moviehelp` explains the rest.", c));
+        lines.push(format!("-# The card lives in <#{}> · `/movietop` for the board · Choose Guess the Movie in the `/help` game guide menu.", c));
     }
     lines.push(format!("-# {}", ATTRIBUTION));
     lines.join("\n")
@@ -1346,7 +1346,7 @@ async fn on_pool_vote(ctx: &Context, component: &ComponentInteraction, rest: &st
 
 // --- the break, and scoring a match -----------------------------------------------------------
 
-const BREAK_FOOTER: &str = "Pick a category to join · a match is 10 rounds · /moviehelp";
+const BREAK_FOOTER: &str = "Pick a category to join · a match is 10 rounds · /help for the game guide";
 
 /// What the break card says and what it carries, worked out once.
 ///
@@ -1843,10 +1843,6 @@ pub fn top_builder() -> CreateCommand {
         )
 }
 
-pub fn help_builder() -> CreateCommand {
-    CreateCommand::new("moviehelp").description("how Guess the Movie works, from the settings as they are now")
-}
-
 pub fn skip_builder() -> CreateCommand {
     CreateCommand::new("movieskip").description("admin only: drop the film that's up and put a fresh one up, no points")
 }
@@ -1912,13 +1908,8 @@ pub fn month_label(day: &str) -> String {
 
 /// The rules as a card, the same words for the command and anything else that
 /// wants them.
-fn help_embed() -> CreateEmbed {
+pub(super) fn help_embed() -> CreateEmbed {
     CreateEmbed::new().title(rules_text::MOVIE_RULES_TITLE).description(rules_text::movie_help_text(&movie_rules(), super::house_cup::running())).colour(COLOUR)
-}
-
-/// `/moviehelp` — everyone.
-pub async fn help_command(ctx: &Context, command: &CommandInteraction) {
-    reply(ctx, command, CreateInteractionResponseMessage::new().embed(help_embed())).await;
 }
 
 /// `/movieskip` — admins only.

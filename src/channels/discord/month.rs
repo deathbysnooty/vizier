@@ -169,7 +169,7 @@ pub fn live_line_for(user: u64) -> String {
 }
 
 /// Puts one member's own page on the end of a reply about them. The other door:
-/// `/egg`, `/dragon`, `/livepoints` and `/mycards` go through this one, and
+/// `/livepoints` and `/mycards` go through this one, and
 /// everything that is not about one named member goes through [`with_live`].
 pub fn with_live_for(user: u64, mut text: String) -> String {
     let line = live_line_for(user);

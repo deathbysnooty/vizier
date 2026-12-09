@@ -19,6 +19,8 @@ pub fn admin_routes() -> Router<Panel> {
         .route("/modcases/{id}/reason", post(reason))
         .route("/modcases/{id}/unwarn", post(unwarn))
         .route("/modcases/{id}/lift", post(lift))
+        .route("/modcases/{id}/duration", post(change_duration))
+        .route("/modcases/lockdown", post(lockdown))
 }
 
 #[derive(Deserialize)]
@@ -27,6 +29,7 @@ struct CaseQuery {
     member: Option<String>,
     moderator: Option<String>,
     kind: Option<String>,
+    active_timed: Option<bool>,
     page: Option<u32>,
     limit: Option<u32>,
 }
@@ -90,6 +93,7 @@ fn case_json(case: &Case, now: i64) -> Value {
         "status": status,
         "can_unwarn": case.kind == Kind::Warn && !case.deleted,
         "can_lift": can_lift,
+        "can_change_duration": can_lift && case.duration_secs.is_some(),
     })
 }
 
@@ -111,16 +115,20 @@ async fn list(State(panel): State<Panel>, Query(query): Query<CaseQuery>) -> Api
         .and_then(|n| n.checked_mul(limit))
         .ok_or_else(|| ApiError::bad("Choose a valid page number."))?;
     let guild_id = guild(&panel)?;
+    let now = Utc::now();
     let filter = Filter {
         guild_id,
         target_id: member,
         moderator_id: moderator,
         kind,
+        active_timed_at: query
+            .active_timed
+            .unwrap_or_default()
+            .then_some(now.timestamp()),
         ..Filter::default()
     };
     let db =
         store::db().ok_or_else(|| unavailable("The moderation case store isn't available."))?;
-    let now = Utc::now();
     let india = now.with_timezone(&super::super::super::stats::ist());
     let month_start = india
         .timezone()
@@ -178,10 +186,14 @@ async fn admin_name(panel: &Panel, user: u64) -> String {
 fn finish(case: Case, original: i64, user: u64, action: &str, message: &str) -> ApiResult {
     let key = format!("modcases:{action}:{original}");
     let detail = format!("Case #{original} · recorded as #{}", case.id);
-    if let Err(error) = super::super::log_change(&key, None, Some(&detail), user) {
+    audit_action(&key, &detail, user);
+    ok(json!({ "case_number": case.id, "message": format!("{message} Case #{}.", case.id) }))
+}
+
+fn audit_action(key: &str, detail: &str, user: u64) {
+    if let Err(error) = super::super::log_change(key, None, Some(detail), user) {
         tracing::warn!(%error, %key, "mod cases: couldn't record panel action in the activity log");
     }
-    ok(json!({ "case_number": case.id, "message": format!("{message} Case #{}.", case.id) }))
 }
 
 #[derive(Deserialize)]
@@ -238,6 +250,55 @@ async fn lift(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaseDuration {
+    duration: String,
+}
+
+async fn change_duration(
+    State(panel): State<Panel>,
+    Extension(Caller(user)): Extension<Caller>,
+    Path(raw): Path<String>,
+    Json(body): Json<CaseDuration>,
+) -> ApiResult {
+    let id = case_number(&raw)?;
+    let guild = guild(&panel)?;
+    let ctx = super::context().ok_or_else(|| unavailable("Discord isn't connected right now."))?;
+    let case = modcmd::panel_change_duration(ctx, guild, id, user, &body.duration)
+        .await
+        .map_err(action_error)?;
+    let length = modcmd::duration_words(case.duration_secs.unwrap_or_default());
+    let message = format!("Updated case #{} to {length}.", case.id);
+    audit_action(&format!("modcases:duration:{id}"), &message, user);
+    ok(json!({ "case_number": case.id, "message": message }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Lockdown {
+    lock: bool,
+}
+
+async fn lockdown(
+    State(panel): State<Panel>,
+    Extension(Caller(user)): Extension<Caller>,
+    Json(body): Json<Lockdown>,
+) -> ApiResult {
+    let guild = guild(&panel)?;
+    let ctx = super::context().ok_or_else(|| unavailable("Discord isn't connected right now."))?;
+    let message = modcmd::panel_lockdown(ctx, guild, user, body.lock)
+        .await
+        .map_err(action_error)?;
+    let key = if body.lock {
+        "modcases:lockdown_on"
+    } else {
+        "modcases:lockdown_off"
+    };
+    audit_action(key, &message, user);
+    ok(json!({ "message": message }))
+}
+
 pub fn audit_entry(entry: &super::super::AuditEntry) -> serde_json::Map<String, Value> {
     let action = entry.key.split(':').nth(1);
     let label = match action {
@@ -245,6 +306,9 @@ pub fn audit_entry(entry: &super::super::AuditEntry) -> serde_json::Map<String, 
         Some("unwarn") => "Removed a warning",
         Some("unban") => "Unbanned a member",
         Some("untimeout") => "Lifted a timeout",
+        Some("duration") => "Changed the length of a timed case",
+        Some("lockdown_on") => "Locked the lockdown channels",
+        Some("lockdown_off") => "Unlocked the lockdown channels",
         _ => "Updated a moderation case",
     };
     serde_json::Map::from_iter([

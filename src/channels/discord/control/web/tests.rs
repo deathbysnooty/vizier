@@ -4678,20 +4678,21 @@ async fn modcases_filters_and_pages_case_history() {
             dm_delivered: Some(false),
             related_case_id: None,
             ban_audit_reason: None,
+            target_profile: None,
         };
-        let warning = db.record(&draft).unwrap();
+        let warning = db.record(&draft, 1).unwrap();
         draft.kind = Kind::Timeout;
         draft.duration_secs = Some(3600);
-        let timeout = db.record(&draft).unwrap();
+        let timeout = db.record(&draft, 1).unwrap();
         draft.kind = Kind::Warn;
         draft.duration_secs = None;
         draft.target_id = 21_102;
         draft.moderator_id = 21_202;
-        db.record(&draft).unwrap();
+        db.record(&draft, 1).unwrap();
         draft.guild_id = 901;
         draft.target_id = 21_101;
         draft.moderator_id = 21_201;
-        db.record(&draft).unwrap();
+        db.record(&draft, 1).unwrap();
         (warning.id, timeout.id)
     };
 
@@ -4708,6 +4709,7 @@ async fn modcases_filters_and_pages_case_history() {
     assert_eq!(first["results"][0]["moderator"]["id"], "21201");
     assert_eq!(first["results"][0]["duration_label"], "1 hour");
     assert_eq!(first["results"][0]["can_lift"], true);
+    assert_eq!(first["results"][0]["can_change_duration"], true);
     assert!(first["summary"]["active_timeouts"].as_i64().unwrap() >= 1);
     assert!(first["summary"]["warnings_this_month"].as_i64().unwrap() >= 1);
     assert!(
@@ -4741,6 +4743,13 @@ async fn modcases_filters_and_pages_case_history() {
     assert_eq!(only_warn["total"], 1);
     assert_eq!(only_warn["results"][0]["id"], warning);
 
+    let (status, timed, _) = call(
+        &app, "GET", &format!("{query}&active_timed=true"), Some(&session), None, false,
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{timed}");
+    assert_eq!(timed["total"], 1);
+    assert_eq!(timed["results"][0]["id"], timeout);
+
     for bad in [
         "member=0",
         "moderator=abc",
@@ -4770,20 +4779,24 @@ async fn modcases_panel_changes_keep_history_and_audit_the_admin() {
     let original = db()
         .unwrap()
         .lock()
-        .record(&NewCase {
-            guild_id: 900,
-            kind: Kind::Warn,
-            target_id: 21_103,
-            target_name: "Warned member".into(),
-            moderator_id: ADMIN_TWO,
-            moderator_name: "Meera".into(),
-            reason: "Original reason".into(),
-            created_at: chrono::Utc::now().timestamp(),
-            duration_secs: None,
-            dm_delivered: None,
-            related_case_id: None,
-            ban_audit_reason: None,
-        })
+        .record(
+            &NewCase {
+                guild_id: 900,
+                kind: Kind::Warn,
+                target_id: 21_103,
+                target_name: "Warned member".into(),
+                moderator_id: ADMIN_TWO,
+                moderator_name: "Meera".into(),
+                reason: "Original reason".into(),
+                created_at: chrono::Utc::now().timestamp(),
+                duration_secs: None,
+                dm_delivered: None,
+                related_case_id: None,
+                ban_audit_reason: None,
+                target_profile: None,
+            },
+            1,
+        )
         .unwrap()
         .id;
 
@@ -4791,12 +4804,15 @@ async fn modcases_panel_changes_keep_history_and_audit_the_admin() {
     let reason = format!("{route}/reason");
     let unwarn = format!("{route}/unwarn");
     let lift = format!("{route}/lift");
+    let duration = format!("{route}/duration");
     let edit = json!({ "reason": "Updated case reason" });
     for (method, path) in [
         ("GET", "/api/modcases"),
         ("POST", reason.as_str()),
         ("POST", unwarn.as_str()),
         ("POST", lift.as_str()),
+        ("POST", duration.as_str()),
+        ("POST", "/api/modcases/lockdown"),
     ] {
         let (status, _, _) = call(&app, method, path, None, None, true).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");

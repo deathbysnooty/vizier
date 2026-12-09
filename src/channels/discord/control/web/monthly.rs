@@ -22,7 +22,7 @@
 //! (and `month:hatch:dry`, which writes nothing but is logged all the same,
 //! because a dry run is how a mod decides) and `month:craving`. The hatch is
 //! the only destructive thing on the page and it refuses to run twice, the same
-//! refusal `/hatch` gives.
+//! refusal used in the hatch flow.
 //!
 //! Everything is read from the month's own stores - no second source of truth
 //! for a single number on it - and nothing here is public: admins only, behind
@@ -434,9 +434,7 @@ pub async fn run_hatch(
     if waiting.is_empty() {
         return Err(ApiError::bad("There are no unopened eggs. Nobody has claimed one yet."));
     }
-    // Exactly the weights `/hatch` uses, through exactly the same deal, so the
-    // panel's dry run is the split the command would apply and not a second
-    // opinion about it.
+    // The dry run and the real hatch use the same weights and deal.
     let weights: Vec<(u64, i64)> = match house::db() {
         Some(db) => {
             let conn = db.lock();
