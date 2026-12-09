@@ -3,8 +3,9 @@
 mod channel_actions;
 mod notices;
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use serenity::all::{
@@ -16,7 +17,7 @@ use serenity::all::{
     Member, ModalInteraction, PartialGuild, Permissions, Timestamp, UserId,
 };
 use serenity::http::{HttpError, LightMethod, Request, Route};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 use super::control;
 use super::modcmd_store::{self as store, Case, Filter, Kind, NewCase, Store, TargetProfile};
@@ -33,6 +34,74 @@ const PERMISSIONS_ERROR: &str =
     "Discord refused the action. Check Loduchand’s permissions and role.";
 static MUTATIONS: Mutex<()> = Mutex::const_new(());
 static STARTED: AtomicBool = AtomicBool::new(false);
+
+const BAN_RECEIPT_LIFETIME: Duration = Duration::from_secs(30);
+const BAN_RECEIPT_LIMIT: usize = 128;
+
+struct BanReceipt {
+    guild: GuildId,
+    user: UserId,
+    banned: bool,
+    started: Instant,
+    audit_reason: String,
+    case: watch::Receiver<Option<Case>>,
+}
+
+static BAN_RECEIPTS: parking_lot::Mutex<VecDeque<BanReceipt>> =
+    parking_lot::Mutex::new(VecDeque::new());
+
+fn expect_actionlog_ban(
+    guild: GuildId,
+    user: UserId,
+    banned: bool,
+    audit: &str,
+) -> Option<watch::Sender<Option<Case>>> {
+    use super::actionlog::{Kind as LogKind, destination};
+    let kind = if banned {
+        LogKind::MemberBanned
+    } else {
+        LogKind::MemberUnbanned
+    };
+    destination(kind, None)?;
+    let (sender, case) = watch::channel(None);
+    let mut receipts = BAN_RECEIPTS.lock();
+    let started = Instant::now();
+    receipts.retain(|receipt| started.duration_since(receipt.started) <= BAN_RECEIPT_LIFETIME);
+    if receipts.len() >= BAN_RECEIPT_LIMIT {
+        receipts.pop_front();
+    }
+    receipts.push_back(BanReceipt {
+        guild,
+        user,
+        banned,
+        started,
+        audit_reason: audit.into(),
+        case,
+    });
+    Some(sender)
+}
+
+/// The gateway can deliver a ban before its case has been written. The action
+/// log can wait for this receipt outside the event handler, even without audit
+/// log access. Audit reasons further disambiguate entries when available.
+pub(super) fn take_actionlog_ban(
+    guild: GuildId,
+    user: UserId,
+    banned: bool,
+    audit_reason: Option<&str>,
+    happened: Instant,
+) -> Option<watch::Receiver<Option<Case>>> {
+    let mut receipts = BAN_RECEIPTS.lock();
+    let index = receipts.iter().rposition(|receipt| {
+        receipt.guild == guild
+            && receipt.user == user
+            && receipt.banned == banned
+            && happened >= receipt.started
+            && happened.duration_since(receipt.started) <= BAN_RECEIPT_LIFETIME
+            && audit_reason.is_none_or(|reason| reason == receipt.audit_reason)
+    })?;
+    receipts.remove(index).map(|receipt| receipt.case)
+}
 
 #[derive(Debug)]
 pub(super) enum ModError {
@@ -744,14 +813,6 @@ fn case_embed(case: &Case) -> CreateEmbed {
     embed
 }
 
-async fn record(ctx: Option<&Context>, draft: &NewCase) -> ModResult<Case> {
-    let case = db()?.lock().record(draft, case_start())?;
-    if let Some(ctx) = ctx {
-        post_log(ctx, &case).await;
-    }
-    Ok(case)
-}
-
 fn action_phrase(kind: Kind) -> Option<&'static str> {
     match kind {
         Kind::Warn => Some("warned"),
@@ -902,6 +963,8 @@ async fn member_action(ctx: &Context, draft: &mut NewCase, delete_seconds: u32) 
         .map(|seconds| expiry(draft.created_at, seconds))
         .transpose()?;
 
+    let mut ban_receipt = None;
+    let mut unban_receipt = None;
     match draft.kind {
         Kind::Warn => {}
         Kind::Timeout => timeout_discord(ctx, guild, user, until, &audit).await?,
@@ -913,6 +976,9 @@ async fn member_action(ctx: &Context, draft: &mut NewCase, delete_seconds: u32) 
         Kind::Ban | Kind::Softban => {
             draft.ban_audit_reason = Some(audit.clone());
             db()?.lock().stage_ban(draft)?;
+            if !was_banned {
+                ban_receipt = expect_actionlog_ban(guild, user, true, &audit);
+            }
             if let Err(error) = ban_discord(ctx, guild, user, delete_seconds, &audit).await {
                 if discord_status(&error)
                     .is_some_and(|(status, _)| matches!(status, 400 | 401 | 403 | 404))
@@ -927,6 +993,7 @@ async fn member_action(ctx: &Context, draft: &mut NewCase, delete_seconds: u32) 
                 db()?
                     .lock()
                     .mark_ban_applied(draft.guild_id, draft.target_id)?;
+                unban_receipt = expect_actionlog_ban(guild, user, false, &audit);
                 if let Err(error) = remove_ban(ctx, guild, user, &audit).await {
                     tracing::warn!(%error, %user, "mod: softban needs an unban retry");
                     return Err(ModError::Discord(
@@ -941,20 +1008,30 @@ async fn member_action(ctx: &Context, draft: &mut NewCase, delete_seconds: u32) 
                     .map_err(failed)?
                     .and_then(|ban| ban.reason);
             }
-            return finish_ban(ctx, draft).await;
         }
-        Kind::Unban => ctx
-            .http
-            .remove_ban(guild, user, Some(&audit))
-            .await
-            .map_err(failed)?,
+        Kind::Unban => {
+            unban_receipt = expect_actionlog_ban(guild, user, false, &audit);
+            ctx.http
+                .remove_ban(guild, user, Some(&audit))
+                .await
+                .map_err(failed)?;
+        }
         _ => {
             return Err(ModError::Invalid(
                 "That action is not available here.".into(),
             ));
         }
     }
-    record(Some(ctx), draft).await
+    let case = if matches!(draft.kind, Kind::Ban | Kind::Softban) {
+        db()?.lock().record_pending_ban(draft, case_start())?
+    } else {
+        db()?.lock().record(draft, case_start())?
+    };
+    for receipt in [ban_receipt, unban_receipt].into_iter().flatten() {
+        receipt.send_replace(Some(case.clone()));
+    }
+    post_log(ctx, &case).await;
+    Ok(case)
 }
 
 fn delete_seconds(kind: Kind, options: &[CommandDataOption]) -> ModResult<u32> {
@@ -1743,12 +1820,6 @@ async fn tracked_ban(ctx: &Context, case: &Case) -> ModResult<TrackedBan> {
     Ok(TrackedBan::Current)
 }
 
-async fn finish_ban(ctx: &Context, draft: &NewCase) -> ModResult<Case> {
-    let case = db()?.lock().record_pending_ban(draft, case_start())?;
-    post_log(ctx, &case).await;
-    Ok(case)
-}
-
 async fn remove_ban(ctx: &Context, guild: GuildId, user: UserId, reason: &str) -> ModResult<()> {
     match ctx.http.remove_ban(guild, user, Some(reason)).await {
         Ok(()) => Ok(()),
@@ -1767,6 +1838,7 @@ async fn recover_pending_ban(ctx: &Context, guild_id: u64, target_id: u64) -> Mo
     let guild = GuildId::new(guild_id);
     let user = UserId::new(target_id);
     let current = guild.get_ban(&ctx.http, user).await.map_err(failed)?;
+    let mut receipt = None;
     match current {
         Some(ban) if draft.kind == Kind::Ban && draft.duration_secs.is_none() => {
             // A confirmed permanent ban supersedes a prior timer, including
@@ -1780,13 +1852,9 @@ async fn recover_pending_ban(ctx: &Context, guild_id: u64, target_id: u64) -> Mo
         {
             if draft.kind == Kind::Softban {
                 db()?.lock().mark_ban_applied(guild_id, target_id)?;
-                remove_ban(
-                    ctx,
-                    guild,
-                    user,
-                    &audit_reason(&draft.moderator_name, &draft.reason),
-                )
-                .await?;
+                let audit = audit_reason(&draft.moderator_name, &draft.reason);
+                receipt = expect_actionlog_ban(guild, user, false, &audit);
+                remove_ban(ctx, guild, user, &audit).await?;
             }
         }
         None if draft.kind == Kind::Softban && applied => {}
@@ -1795,7 +1863,11 @@ async fn recover_pending_ban(ctx: &Context, guild_id: u64, target_id: u64) -> Mo
             return Ok(());
         }
     }
-    finish_ban(ctx, &draft).await?;
+    let case = db()?.lock().record_pending_ban(&draft, case_start())?;
+    if let Some(receipt) = receipt {
+        receipt.send_replace(Some(case.clone()));
+    }
+    post_log(ctx, &case).await;
     Ok(())
 }
 
@@ -1820,7 +1892,7 @@ async fn expire_ban(ctx: &Context, original: &Case) -> ModResult<()> {
         (bot_id, &bot_name),
         "Temporary ban expired",
     );
-    match tracked_ban(ctx, &state).await? {
+    let receipt = match tracked_ban(ctx, &state).await? {
         TrackedBan::Replaced => {
             db()?.lock().deactivate(state.id)?;
             tracing::info!(
@@ -1831,22 +1903,23 @@ async fn expire_ban(ctx: &Context, original: &Case) -> ModResult<()> {
         }
         TrackedBan::Current => {
             let reason = audit_reason(&bot_name, &draft.reason);
-            remove_ban(
-                ctx,
-                GuildId::new(state.guild_id),
-                UserId::new(state.target_id),
-                &reason,
-            )
-            .await?;
+            let guild = GuildId::new(state.guild_id);
+            let user = UserId::new(state.target_id);
+            let receipt = expect_actionlog_ban(guild, user, false, &reason);
+            remove_ban(ctx, guild, user, &reason).await?;
+            receipt
         }
         // The previous process can have completed the Discord call before
         // saving the case. Do not issue another unban for a missing ban.
-        TrackedBan::Gone => {}
-    }
+        TrackedBan::Gone => None,
+    };
     let recorded = db()?
         .lock()
         .expire_ban(state.id, now, &draft, case_start())?;
     if let Some(recorded) = recorded {
+        if let Some(receipt) = receipt {
+            receipt.send_replace(Some(recorded.clone()));
+        }
         post_log(ctx, &recorded).await;
     }
     Ok(())
@@ -1893,6 +1966,44 @@ pub fn spawn(ctx: Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn actionlog_ban_receipt_matches_the_gateway_event_and_yields_the_case() {
+        let guild = GuildId::new(24);
+        let user = UserId::new(42);
+        let started = Instant::now();
+        let (sender, case) = watch::channel(None);
+        BAN_RECEIPTS.lock().push_back(BanReceipt {
+            guild,
+            user,
+            banned: true,
+            started,
+            audit_reason: "Mod: Spam".into(),
+            case,
+        });
+        assert!(take_actionlog_ban(guild, user, false, None, started).is_none());
+        assert!(take_actionlog_ban(guild, user, true, Some("Other mod: Spam"), started).is_none());
+        let receipt = take_actionlog_ban(guild, user, true, Some("Mod: Spam"), started).unwrap();
+        assert!(receipt.borrow().is_none());
+
+        let draft = draft(
+            guild.get(),
+            Kind::Ban,
+            (user.get(), "Member"),
+            (27, "Mod"),
+            "Spam",
+        );
+        let case = Store::in_memory()
+            .unwrap()
+            .record(&draft, store::DEFAULT_CASE_START)
+            .unwrap();
+        sender.send_replace(Some(case));
+        let received = receipt.borrow();
+        let received = received.as_ref().unwrap();
+        assert_eq!(received.id, 139);
+        assert_eq!(received.reason, "Spam");
+        assert!(take_actionlog_ban(guild, user, true, None, started).is_none());
+    }
 
     #[test]
     fn durations_accept_words_and_combined_units() {

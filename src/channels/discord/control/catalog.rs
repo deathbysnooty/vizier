@@ -88,6 +88,30 @@ fn toggle(key: &'static str, label: &'static str, help: &'static str) -> Setting
     setting(key, label, help, Kind::Toggle, "on")
 }
 
+fn action_log_settings() -> Vec<Setting> {
+    use super::super::actionlog::{ENABLED, IGNORE_CHANNELS, Kind as Event, Route};
+
+    let mut settings = vec![setting(
+        ENABLED, "Action log", "Post selected server events to Discord.", Kind::Toggle, "off",
+    )];
+    settings.extend(Route::ALL.into_iter().map(|route| {
+        let (key, label, help, default) = route.setting();
+        setting(key, label, help, Kind::Channel, default)
+    }));
+    settings.push(setting(
+        IGNORE_CHANNELS,
+        "Ignored message channels",
+        "Skip message events from these channels and their threads. The action log channels are always ignored.",
+        Kind::Channels,
+        "",
+    ));
+    settings.extend(Event::ALL.iter().map(|event| {
+        let (key, label) = event.setting();
+        toggle(key, label, "Post this event to its action log channel.")
+    }));
+    settings
+}
+
 fn number(min: i64, max: i64, unit: &'static str) -> Kind {
     Kind::Number { min, max, unit }
 }
@@ -1976,6 +2000,14 @@ pub fn sections() -> Vec<Section> {
             commands: vec![],
         },
         Section {
+            id: "actionlog",
+            title: "Action log",
+            icon: "📋",
+            about: "Post server activity to Discord. Clear a specific channel to send its events to the main log. Saved message text and pictures come from Message history.",
+            settings: action_log_settings(),
+            commands: vec![],
+        },
+        Section {
             id: "msglog",
             title: "Message history",
             icon: "🗄️",
@@ -2740,6 +2772,12 @@ mod tests {
             let fields: std::collections::HashSet<String> = field_read.captures_iter(text).map(|c| c[1].to_string()).collect();
             used.extend(field_decl.captures_iter(text).filter(|c| fields.contains(&c[1])).map(|c| c[2].to_string()));
         }
+        // Action log routing reads keys from the same registry for every event.
+        // Its routing test exercises the registry against the live settings.
+        use crate::channels::discord::actionlog::{ENABLED, IGNORE_CHANNELS, Kind as Event, Route};
+        used.extend([ENABLED, IGNORE_CHANNELS].into_iter().map(String::from));
+        used.extend(Route::ALL.into_iter().map(|route| route.setting().0.to_string()));
+        used.extend(Event::ALL.iter().map(|event| event.setting().0.to_string()));
         assert!(used.len() > 50, "the scan found only {} settings - has the reading style changed?", used.len());
         let described: std::collections::BTreeSet<String> = keys().into_iter().map(String::from).collect();
         let missing: Vec<&String> = used.difference(&described).collect();

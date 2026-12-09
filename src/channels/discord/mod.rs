@@ -27,6 +27,7 @@ use crate::storage::state::StateStorage;
 use crate::transport::VizierTransport;
 use crate::utils::remove_think_tags;
 
+mod actionlog;
 mod afk;
 mod announce;
 mod automod;
@@ -1714,6 +1715,7 @@ impl EventHandler for Handler {
     async fn guild_member_addition(&self, ctx: Context, member: serenity::all::Member) {
         tempvc::on_member_join(&ctx, member.guild_id, member.user.id);
         if member.user.bot {
+            actionlog::members::on_join(&ctx, member);
             return;
         }
         let uid = member.user.id.get();
@@ -1754,44 +1756,86 @@ impl EventHandler for Handler {
         if let Some(channel) = welcome {
             house::on_join(&ctx, &member, ChannelId::new(channel)).await;
         }
+        actionlog::members::on_join(&ctx, member);
     }
 
     async fn guild_member_removal(
         &self,
-        _ctx: Context,
-        _guild: serenity::all::GuildId,
+        ctx: Context,
+        guild: serenity::all::GuildId,
         user: serenity::all::User,
-        _member: Option<serenity::all::Member>,
+        member: Option<serenity::all::Member>,
     ) {
-        if user.bot {
-            return;
+        if !user.bot {
+            // Recorded quietly - announcing departures invites drama.
+            joinlog_bump(&self.1.storage, user.id.get(), &user.name, false).await;
         }
-        // Recorded quietly - announcing departures invites drama.
-        joinlog_bump(&self.1.storage, user.id.get(), &user.name, false).await;
+        actionlog::members::on_leave(&ctx, guild, user, member);
+    }
+
+    async fn guild_member_update(
+        &self,
+        ctx: Context,
+        old: Option<serenity::all::Member>,
+        _new: Option<serenity::all::Member>,
+        event: serenity::all::GuildMemberUpdateEvent,
+    ) {
+        actionlog::members::on_member_update(&ctx, old, event);
+    }
+
+    async fn user_update(
+        &self,
+        ctx: Context,
+        old: Option<serenity::all::CurrentUser>,
+        new: serenity::all::CurrentUser,
+    ) {
+        actionlog::members::on_user_update(&ctx, old, new);
+    }
+
+    async fn guild_ban_addition(&self, ctx: Context, guild: serenity::all::GuildId, user: serenity::all::User) {
+        actionlog::members::on_ban(&ctx, guild, user, true);
+    }
+
+    async fn guild_ban_removal(&self, ctx: Context, guild: serenity::all::GuildId, user: serenity::all::User) {
+        actionlog::members::on_ban(&ctx, guild, user, false);
+    }
+
+    async fn guild_audit_log_entry_create(
+        &self,
+        _ctx: Context,
+        entry: serenity::all::AuditLogEntry,
+        guild: serenity::all::GuildId,
+    ) {
+        actionlog::members::on_audit(guild, entry);
     }
 
     async fn invite_create(&self, ctx: Context, data: serenity::all::InviteCreateEvent) {
         // Into the invite snapshot at once, so its first use can be told apart.
         invites::on_create(&ctx, &data);
+        actionlog::members::on_invite_create(&ctx, data);
     }
 
-    async fn invite_delete(&self, _ctx: Context, data: serenity::all::InviteDeleteEvent) {
+    async fn invite_delete(&self, ctx: Context, data: serenity::all::InviteDeleteEvent) {
         // Out of the snapshot but kept: a used-up single-use invite goes this way.
         invites::on_delete(&data);
+        actionlog::members::on_invite_delete(&ctx, data);
     }
 
 
     async fn message_update(
         &self,
         ctx: Context,
-        _old: Option<Message>,
-        _new: Option<Message>,
+        old: Option<Message>,
+        new: Option<Message>,
         event: serenity::all::MessageUpdateEvent,
     ) {
         // Koto edits one card per game; the solved edit names the winner.
         games::on_message_update(&ctx, &event);
         // A member's changed text goes to the panel's edited-message log.
-        msglog::on_edit(&ctx, &event);
+        let archived = msglog::on_edit(&ctx, &event, control::on(actionlog::ENABLED, false));
+        if let Some(channel) = actionlog::messages::edit_destination(&ctx, &event) {
+            actionlog::messages::on_message_edit(&ctx, old, new, event, channel, archived);
+        }
     }
 
     async fn message_delete(
@@ -1799,7 +1843,7 @@ impl EventHandler for Handler {
         ctx: Context,
         channel_id: serenity::all::ChannelId,
         deleted_message_id: serenity::all::MessageId,
-        _guild_id: Option<serenity::all::GuildId>,
+        guild_id: Option<serenity::all::GuildId>,
     ) {
         // A deleted House Cup post goes back up, in order.
         scoreboard::on_delete(&ctx, channel_id, deleted_message_id);
@@ -1817,7 +1861,13 @@ impl EventHandler for Handler {
         // Only a message id out of this bot's own store is recognised.
         confess::on_delete(&ctx, channel_id, deleted_message_id);
         // The panel's deleted-message log.
-        msglog::on_delete(&ctx, channel_id, &[deleted_message_id], _guild_id, false);
+        let archived = msglog::on_delete(
+            &ctx, channel_id, &[deleted_message_id], guild_id, false, control::on(actionlog::ENABLED, false),
+        );
+        let channel = actionlog::messages::delete_destination(&ctx, channel_id, guild_id, false);
+        if let (Some(channel), Some(guild)) = (channel, guild_id) {
+            actionlog::messages::on_message_delete(&ctx, channel_id, vec![deleted_message_id], guild, false, channel, archived);
+        }
     }
 
     async fn message_delete_bulk(
@@ -1827,7 +1877,13 @@ impl EventHandler for Handler {
         multiple_deleted_messages_ids: Vec<serenity::all::MessageId>,
         guild_id: Option<serenity::all::GuildId>,
     ) {
-        msglog::on_delete(&ctx, channel_id, &multiple_deleted_messages_ids, guild_id, true);
+        let archived = msglog::on_delete(
+            &ctx, channel_id, &multiple_deleted_messages_ids, guild_id, true, control::on(actionlog::ENABLED, false),
+        );
+        let channel = actionlog::messages::delete_destination(&ctx, channel_id, guild_id, true);
+        if let (Some(channel), Some(guild)) = (channel, guild_id) {
+            actionlog::messages::on_message_delete(&ctx, channel_id, multiple_deleted_messages_ids, guild, true, channel, archived);
+        }
     }
 
     async fn voice_state_update(&self, ctx: Context, old: Option<serenity::all::VoiceState>, new: serenity::all::VoiceState) {
@@ -1835,10 +1891,105 @@ impl EventHandler for Handler {
         stats::on_voice_state(&ctx, &new);
         tempvc::on_voice_state(&ctx, old.as_ref(), &new);
         dragme::on_voice_state(&ctx, old.as_ref(), &new).await;
+        actionlog::members::on_voice(&ctx, old, new);
+    }
+
+    async fn channel_create(&self, ctx: Context, channel: serenity::all::GuildChannel) {
+        actionlog::misc::on_channel_create(&ctx, channel);
     }
 
     async fn channel_delete(&self, ctx: Context, channel: serenity::all::GuildChannel, _messages: Option<Vec<serenity::all::Message>>) {
         tempvc::on_channel_delete(&ctx, &channel);
+        actionlog::misc::on_channel_delete(&ctx, channel);
+    }
+
+    async fn channel_update(
+        &self,
+        ctx: Context,
+        old: Option<serenity::all::GuildChannel>,
+        new: serenity::all::GuildChannel,
+    ) {
+        actionlog::misc::on_channel_update(&ctx, old, new);
+    }
+
+    async fn category_create(&self, ctx: Context, category: serenity::all::GuildChannel) {
+        actionlog::misc::on_channel_create(&ctx, category);
+    }
+
+    async fn category_delete(&self, ctx: Context, category: serenity::all::GuildChannel) {
+        actionlog::misc::on_channel_delete(&ctx, category);
+    }
+
+    async fn thread_create(&self, ctx: Context, thread: serenity::all::GuildChannel) {
+        actionlog::misc::on_channel_create(&ctx, thread);
+    }
+
+    async fn thread_update(
+        &self,
+        ctx: Context,
+        old: Option<serenity::all::GuildChannel>,
+        new: serenity::all::GuildChannel,
+    ) {
+        actionlog::misc::on_channel_update(&ctx, old, new);
+    }
+
+    async fn thread_delete(
+        &self,
+        ctx: Context,
+        thread: serenity::all::PartialGuildChannel,
+        full: Option<serenity::all::GuildChannel>,
+    ) {
+        actionlog::misc::on_thread_delete(&ctx, thread, full);
+    }
+
+    async fn guild_role_create(&self, ctx: Context, role: serenity::all::Role) {
+        actionlog::misc::on_role_create(&ctx, role);
+    }
+
+    async fn guild_role_delete(
+        &self,
+        ctx: Context,
+        guild: serenity::all::GuildId,
+        role: serenity::all::RoleId,
+        old: Option<serenity::all::Role>,
+    ) {
+        actionlog::misc::on_role_delete(&ctx, guild, role, old);
+    }
+
+    async fn guild_role_update(&self, ctx: Context, old: Option<serenity::all::Role>, new: serenity::all::Role) {
+        actionlog::misc::on_role_update(&ctx, old, new);
+    }
+
+    async fn guild_create(&self, _ctx: Context, guild: serenity::all::Guild, _is_new: Option<bool>) {
+        actionlog::misc::seed_guild(&guild);
+    }
+
+    async fn guild_delete(&self, _ctx: Context, guild: serenity::all::UnavailableGuild, _full: Option<serenity::all::Guild>) {
+        if !guild.unavailable {
+            actionlog::misc::forget_guild(guild.id);
+        }
+    }
+
+    async fn guild_emojis_update(
+        &self,
+        ctx: Context,
+        guild: serenity::all::GuildId,
+        emojis: HashMap<serenity::all::EmojiId, serenity::all::Emoji>,
+    ) {
+        actionlog::misc::on_emojis_update(&ctx, guild, emojis);
+    }
+
+    async fn guild_stickers_update(
+        &self,
+        ctx: Context,
+        guild: serenity::all::GuildId,
+        stickers: HashMap<serenity::all::StickerId, serenity::all::Sticker>,
+    ) {
+        actionlog::misc::on_stickers_update(&ctx, guild, stickers);
+    }
+
+    async fn guild_update(&self, ctx: Context, old: Option<serenity::all::Guild>, new: serenity::all::PartialGuild) {
+        actionlog::misc::on_guild_update(&ctx, old, new);
     }
 
     async fn cache_ready(&self, ctx: Context, _guilds: Vec<serenity::all::GuildId>) {
@@ -1852,7 +2003,7 @@ impl EventHandler for Handler {
         tempvc::on_cache_ready(&ctx, _guilds);
     }
 
-    async fn ready(&self, ctx: Context, _ready: Ready) {
+    async fn ready(&self, ctx: Context, ready: Ready) {
         // A running quiz comes back first: registering the slash commands below
         // takes the better part of a minute, and players notice the silence.
         quiz::resume(&ctx, &self.1.storage, &self.0);
@@ -1882,7 +2033,8 @@ impl EventHandler for Handler {
             match control::id("VIZIER_VOICE_LOG_CHANNEL") {
                 Some(log) => {
                     let http = ctx.http.clone();
-                    tokio::spawn(async move { stats::follow_voice_log(http, log).await });
+                    let bot = ready.user.id;
+                    tokio::spawn(async move { stats::follow_voice_log(http, log, bot).await });
                 }
                 None => tracing::warn!("VIZIER_VOICE_LOG_CHANNEL not set - voice time will not be recorded"),
             }
@@ -2123,6 +2275,10 @@ impl EventHandler for Handler {
             }
             if modcmd::owns_component(&id) {
                 modcmd::on_component(&ctx, component).await;
+                return;
+            }
+            if actionlog::messages::owns_component(&id) {
+                actionlog::messages::on_component(&ctx, component).await;
                 return;
             }
             if id.starts_with("qstyle:") || id.starts_with("qsave:") {

@@ -20,7 +20,7 @@ use chrono::{DateTime, FixedOffset, Timelike};
 use parking_lot::Mutex;
 use regex::Regex;
 use rusqlite::{params, Connection};
-use serenity::all::{ChannelId, GetMessages, Http, Message, MessageId};
+use serenity::all::{ChannelId, GetMessages, Http, Message, MessageId, UserId};
 
 const DISCORD_EPOCH_MS: i64 = 1_420_070_400_000;
 
@@ -302,7 +302,7 @@ static VOICE_SWITCH: LazyLock<Regex> = LazyLock::new(|| {
 
 /// One Dyno log line: (user, joined | left | switched, room). For a switch
 /// the room is where they went.
-fn parse_voice_line(text: &str) -> Option<(u64, &'static str, u64)> {
+pub(super) fn parse_voice_line(text: &str) -> Option<(u64, &'static str, u64)> {
     if let Some(c) = VOICE_SWITCH.captures(text) {
         return Some((c[1].parse().ok()?, "switched", c[3].parse().ok()?));
     }
@@ -311,11 +311,12 @@ fn parse_voice_line(text: &str) -> Option<(u64, &'static str, u64)> {
     Some((c[1].parse().ok()?, action, c[3].parse().ok()?))
 }
 
-fn write_voice_page(conn: &mut Connection, page: &[Message], upto: u64) -> rusqlite::Result<()> {
+fn write_voice_page(conn: &mut Connection, page: &[Message], upto: u64, bot: UserId) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
     for m in page {
-        // Only a logging bot's embeds are records - anyone can type the words.
-        if !m.author.bot {
+        // Voice history comes from external logging bots. Our action log can
+        // post into the same channel while Dyno is still recording.
+        if !m.author.bot || m.author.id == bot {
             continue;
         }
         for e in &m.embeds {
@@ -338,7 +339,7 @@ fn write_voice_page(conn: &mut Connection, page: &[Message], upto: u64) -> rusql
 }
 
 /// Read Dyno's voice log from where we left off, then keep following it.
-pub async fn follow_voice_log(http: Arc<Http>, log_channel: u64) {
+pub async fn follow_voice_log(http: Arc<Http>, log_channel: u64, bot: UserId) {
     let Some(db) = DB.get() else { return };
     let mut upto: u64 = db
         .lock()
@@ -357,7 +358,7 @@ pub async fn follow_voice_log(http: Arc<Http>, log_channel: u64) {
             Ok(mut page) => {
                 page.sort_by_key(|m| m.id.get());
                 if let Some(last) = page.last().map(|m| m.id.get()) {
-                    let written = write_voice_page(&mut db.lock(), &page, last);
+                    let written = write_voice_page(&mut db.lock(), &page, last, bot);
                     match written {
                         Ok(()) => upto = last,
                         Err(err) => {
@@ -555,6 +556,36 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap()
+    }
+
+    #[test]
+    fn the_dyno_reader_skips_our_own_posts_and_still_advances() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE voice_events (msg_id INTEGER, user_id INTEGER, action TEXT, channel_id INTEGER, ts INTEGER);
+             CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+        ).unwrap();
+        let log = |id, user, bot| {
+            let mut message = Message::default();
+            message.id = MessageId::new(id);
+            message.author.id = UserId::new(user);
+            message.author.bot = bot;
+            let mut embed = serenity::all::Embed::default();
+            embed.description = Some("<@22> joined voice channel <#500>".into());
+            message.embeds.push(embed);
+            message
+        };
+        let page = [log(100, 44, true), log(101, 55, false), log(102, ME, true)];
+        write_voice_page(&mut conn, &page, 102, UserId::new(ME)).unwrap();
+
+        let events: Vec<_> = conn.prepare("SELECT msg_id FROM voice_events").unwrap()
+            .query_map([], |row| row.get::<_, i64>(0)).unwrap()
+            .collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(events, [100]);
+        let upto: String = conn.query_row(
+            "SELECT value FROM meta WHERE key = 'voice_log_upto'", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(upto, "102");
     }
 
     #[test]

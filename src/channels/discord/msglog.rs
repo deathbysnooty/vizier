@@ -52,7 +52,7 @@ use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serenity::all::{Context, GuildId, Message, MessageId, MessageType, MessageUpdateEvent};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 pub use super::msglog_gone::{Alert, AuditDelete, Deleter, Removal};
 
@@ -187,17 +187,27 @@ pub struct Blocked {
     pub alert_channel: u64,
 }
 
-#[derive(Clone, Debug)]
+/// A stored copy just before a gateway edit is applied to the archive.
+#[derive(Debug)]
+pub struct EditCopy {
+    pub author_id: u64,
+    pub content: String,
+}
+
+pub type EditReceipt = oneshot::Receiver<Option<EditCopy>>;
+pub type DeleteReceipt = oneshot::Receiver<()>;
+
+#[derive(Debug)]
 pub enum Event {
     New(NewMessage),
     /// A bot's or webhook's message: remembered so its deletion isn't logged.
     Other { message_id: u64, ts_ms: i64 },
-    Deleted(Deletion),
+    Deleted { deletion: Deletion, finished: Option<oneshot::Sender<()>> },
     /// A message Discord's AutoMod blocked, from its alert.
     Blocked(Blocked),
     /// Who deleted these members' messages, from the audit log (`None`: it couldn't be read).
-    Deleters { removals: Vec<Removal>, entries: Option<Vec<AuditDelete>> },
-    Edited { message_id: u64, content: String, ts_ms: i64 },
+    Deleters { removals: Vec<Removal>, entries: Option<Vec<AuditDelete>>, finished: Vec<oneshot::Sender<()>> },
+    Edited { message_id: u64, content: String, ts_ms: i64, before: Option<oneshot::Sender<Option<EditCopy>>> },
     /// A picture finished downloading.
     Saved { message_id: u64, file: StoredFile },
     Purge { now_ms: i64 },
@@ -828,6 +838,7 @@ impl Store {
     /// Applies a batch of events in one transaction. Downloads to start go to `spawn`.
     pub fn apply(&mut self, events: Vec<Event>, spawn: &mut dyn FnMut(Job)) {
         let _ = self.conn.execute_batch("BEGIN");
+        let mut delete_receipts = Vec::new();
         for event in events {
             let result = match event {
                 Event::New(m) => self.insert_new(&m).map(|added| {
@@ -838,15 +849,24 @@ impl Store {
                     }
                 }),
                 Event::Other { message_id, ts_ms } => self.note_other(message_id, ts_ms),
-                Event::Deleted(d) => {
+                Event::Deleted { deletion: d, finished } => {
                     let mut removals = Vec::new();
                     let done = self.delete_noting(&d, text_days(), &mut removals).map(|_| ());
-                    super::msglog_gone::request(removals);
+                    delete_receipts.extend(super::msglog_gone::request(removals, finished.filter(|_| done.is_ok())));
                     done
                 }
                 Event::Blocked(b) => self.insert_blocked(&b).map(|_| ()),
-                Event::Deleters { removals, entries } => self.record_deleters(&removals, entries.as_deref()).map(|_| ()),
-                Event::Edited { message_id, content, ts_ms } => self.edit(message_id, &content, ts_ms).map(|_| ()),
+                Event::Deleters { removals, entries, finished } => {
+                    delete_receipts.extend(finished);
+                    self.record_deleters(&removals, entries.as_deref()).map(|_| ())
+                }
+                Event::Edited { message_id, content, ts_ms, before } => {
+                    if let Some(reply) = before.filter(|reply| !reply.is_closed()) {
+                        let copy = self.kept(message_id).ok().flatten().map(|k| EditCopy { author_id: k.author_id as u64, content: k.content });
+                        let _ = reply.send(copy);
+                    }
+                    self.edit(message_id, &content, ts_ms).map(|_| ())
+                }
                 Event::Saved { message_id, file } => self.saved(message_id, file),
                 Event::Purge { now_ms } => {
                     // Commit what came before, so a slow purge never holds it back.
@@ -876,6 +896,10 @@ impl Store {
         if let Err(err) = self.conn.execute_batch("COMMIT") {
             tracing::warn!("msglog: couldn't commit: {}", err);
             let _ = self.conn.execute_batch("ROLLBACK");
+        } else {
+            for reply in delete_receipts {
+                let _ = reply.send(());
+            }
         }
     }
 }
@@ -1074,6 +1098,31 @@ pub fn list_deleted(conn: &Connection, f: &ListFilter) -> rusqlite::Result<Page<
 
 fn deleter_of(id: Option<i64>, name: Option<String>, bot: Option<bool>) -> Option<Deleter> {
     id.map(|id| Deleter { id: id as u64, name: name.unwrap_or_else(|| id.to_string()), bot: bot.unwrap_or(false) })
+}
+
+/// The archived text and audit attribution needed for a Discord deletion notice.
+pub(super) struct DeleteCopy {
+    pub author_id: Option<u64>,
+    pub author_name: Option<String>,
+    pub content: Option<String>,
+    pub deleted_ms: i64,
+    pub files: Vec<StoredFile>,
+    pub deleter_id: Option<u64>,
+}
+
+pub(super) fn deleted_copy(conn: &Connection, message_id: u64) -> rusqlite::Result<Option<DeleteCopy>> {
+    conn.prepare_cached("SELECT author_id, author_name, content, deleted_ts, stored_files_json, deleter_id FROM deleted WHERE message_id = ?1")?
+        .query_row(params![message_id as i64], |row| {
+            Ok(DeleteCopy {
+                author_id: row.get::<_, Option<i64>>(0)?.map(|id| id as u64),
+                author_name: row.get(1)?,
+                content: row.get(2)?,
+                deleted_ms: row.get(3)?,
+                files: files_of(&row.get::<_, String>(4)?),
+                deleter_id: row.get::<_, Option<i64>>(5)?.map(|id| id as u64),
+            })
+        })
+        .optional()
 }
 
 /// Messages AutoMod blocked, newest first. `before` is a message id.
@@ -1518,6 +1567,10 @@ pub fn authors(conn: &Connection, sensitive: &[u64]) -> rusqlite::Result<Vec<Aut
 pub fn deleted_file(conn: &Connection, root: &Path, message_id: u64, n: usize) -> Option<(Vec<u8>, &'static str)> {
     let json: String = conn.query_row("SELECT stored_files_json FROM deleted WHERE message_id = ?1", params![message_id as i64], |r| r.get(0)).optional().ok()??;
     let file = files_of(&json).into_iter().find(|f| f.n == n)?;
+    read_deleted_picture(root, &file)
+}
+
+pub(super) fn read_deleted_picture(root: &Path, file: &StoredFile) -> Option<(Vec<u8>, &'static str)> {
     if !safe_rel(&file.path) || !file.path.starts_with("deleted/") {
         return None;
     }
@@ -1703,7 +1756,7 @@ async fn download(job: Job, tx: mpsc::Sender<Event>, limit: Arc<tokio::sync::Sem
 
 /// Where a message was posted, from the cache, when it may be logged. Nothing for
 /// a channel the cache can't place, #safe-corner or a thread in it.
-fn place(ctx: &Context, guild: GuildId, channel: serenity::all::ChannelId) -> Option<Place> {
+pub(super) fn place(ctx: &Context, guild: GuildId, channel: serenity::all::ChannelId) -> Option<Place> {
     let g = ctx.cache.guild(guild)?;
     let (name, parent) = match g.channels.get(&channel) {
         Some(c) => (c.name.clone(), None),
@@ -1813,13 +1866,13 @@ pub fn blocked_of(msg: &Message, place_of: impl Fn(u64) -> Option<Place>) -> Opt
 }
 
 /// `message_delete` and `message_delete_bulk`.
-pub fn on_delete(ctx: &Context, channel: serenity::all::ChannelId, ids: &[MessageId], guild: Option<GuildId>, bulk: bool) {
-    let (Some(tx), Some(guild)) = (TX.get(), guild) else { return };
+pub fn on_delete(ctx: &Context, channel: serenity::all::ChannelId, ids: &[MessageId], guild: Option<GuildId>, bulk: bool, receipt: bool) -> Option<DeleteReceipt> {
+    let (tx, guild) = (TX.get()?, guild?);
     super::msglog_gone::remember(&ctx.http, guild);
     if !enabled() || ids.is_empty() {
-        return;
+        return None;
     }
-    let Some(place) = place(ctx, guild, channel) else { return };
+    let place = place(ctx, guild, channel)?;
     // Serenity's own message cache, when it has one of them and it was never queued.
     for id in ids {
         let cached = ctx.cache.message(channel, *id).map(|m| (*m).clone());
@@ -1827,20 +1880,21 @@ pub fn on_delete(ctx: &Context, channel: serenity::all::ChannelId, ids: &[Messag
             push(tx, Event::New(new_message(&m, place.clone(), guild.get())));
         }
     }
-    push(tx, Event::Deleted(Deletion { ids: ids.iter().map(|i| i.get()).collect(), place, ts_ms: chrono::Utc::now().timestamp_millis(), bulk }));
+    let (finished, wait) = if receipt { let (send, recv) = oneshot::channel(); (Some(send), Some(recv)) } else { (None, None) };
+    let deletion = Deletion { ids: ids.iter().map(|i| i.get()).collect(), place, ts_ms: chrono::Utc::now().timestamp_millis(), bulk };
+    if push(tx, Event::Deleted { deletion, finished }) { wait } else { None }
 }
 
 /// `message_update`: only a change of text is logged.
-pub fn on_edit(ctx: &Context, event: &MessageUpdateEvent) {
-    let (Some(tx), Some(guild), Some(content)) = (TX.get(), event.guild_id, event.content.as_ref()) else { return };
+pub fn on_edit(ctx: &Context, event: &MessageUpdateEvent, receipt: bool) -> Option<EditReceipt> {
+    let (tx, guild, content) = (TX.get()?, event.guild_id?, event.content.as_ref()?);
     if !enabled() || event.author.as_ref().is_some_and(|a| a.bot) {
-        return;
+        return None;
     }
-    if place(ctx, guild, event.channel_id).is_none() {
-        return;
-    }
+    place(ctx, guild, event.channel_id)?;
     let ts_ms = event.edited_timestamp.map(|t| t.unix_timestamp() * 1000).unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
-    push(tx, Event::Edited { message_id: event.id.get(), content: content.clone(), ts_ms });
+    let (before, wait) = if receipt { let (send, recv) = oneshot::channel(); (Some(send), Some(recv)) } else { (None, None) };
+    if push(tx, Event::Edited { message_id: event.id.get(), content: content.clone(), ts_ms, before }) { wait } else { None }
 }
 
 #[cfg(test)]
@@ -2120,6 +2174,26 @@ mod tests {
         let mut f = filter();
         f.q = Some("HELO".into());
         assert_eq!(list_edited(store.conn(), &f).unwrap().rows.len(), 1, "matches the before text too");
+    }
+
+    #[test]
+    fn concurrent_edits_get_the_copy_before_each_archive_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(&dir);
+        let message_id = id_at(NOW - 5000, 0);
+        let (first, mut first_result) = oneshot::channel();
+        let (second, mut second_result) = oneshot::channel();
+        store.apply(
+            vec![
+                Event::New(msg(message_id, NOW - 5000, "first", vec![])),
+                Event::Edited { message_id, content: "second".into(), ts_ms: NOW, before: Some(first) },
+                Event::Edited { message_id, content: "third".into(), ts_ms: NOW, before: Some(second) },
+            ],
+            &mut |_| {},
+        );
+        let first = first_result.try_recv().unwrap().unwrap();
+        let second = second_result.try_recv().unwrap().unwrap();
+        assert_eq!((first.author_id, first.content.as_str(), second.content.as_str()), (42, "first", "second"));
     }
 
     #[test]

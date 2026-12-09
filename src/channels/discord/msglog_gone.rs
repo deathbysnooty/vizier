@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use serde::{Serialize, Serializer};
 use serenity::all::{Embed, GuildId, Http, MessageType};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 /// The embed type Discord gives an AutoMod alert.
 pub const AUTOMOD_EMBED: &str = "auto_moderation_message";
@@ -172,7 +172,12 @@ struct Discord {
 }
 
 static DISCORD: OnceLock<Discord> = OnceLock::new();
-static LOOKUPS: OnceLock<mpsc::Sender<Vec<Removal>>> = OnceLock::new();
+struct Lookup {
+    removals: Vec<Removal>,
+    finished: Option<oneshot::Sender<()>>,
+}
+
+static LOOKUPS: OnceLock<mpsc::Sender<Lookup>> = OnceLock::new();
 static WARNED: AtomicBool = AtomicBool::new(false);
 
 /// Remembers how to reach Discord, from the first event that can say.
@@ -181,20 +186,22 @@ pub fn remember(http: &Arc<Http>, guild: GuildId) {
 }
 
 /// Asks who deleted these messages. Never waits: a full queue drops the ask and
-/// the messages stay "unknown".
-pub fn request(removals: Vec<Removal>) {
+/// the messages stay "unknown". Give the archive writer back any pending receipt
+/// when there is no lookup to wait for.
+pub fn request(removals: Vec<Removal>, finished: Option<oneshot::Sender<()>>) -> Option<oneshot::Sender<()>> {
     if removals.is_empty() {
-        return;
+        return finished;
     }
     if let Some(tx) = LOOKUPS.get() {
-        let _ = tx.try_send(removals);
+        return tx.try_send(Lookup { removals, finished }).err().and_then(|err| err.into_inner().finished);
     }
+    finished
 }
 
 /// Starts the lookup task. Its answers go back to the message log's writer as
 /// `Event::Deleters`, so they are applied in order with everything else.
 pub fn start(events: mpsc::Sender<super::msglog::Event>) {
-    let (tx, mut rx) = mpsc::channel::<Vec<Removal>>(LOOKUP_QUEUE);
+    let (tx, mut rx) = mpsc::channel::<Lookup>(LOOKUP_QUEUE);
     if LOOKUPS.set(tx).is_err() {
         return;
     }
@@ -209,13 +216,15 @@ pub fn start(events: mpsc::Sender<super::msglog::Event>) {
                 }
             }
             // Everything that arrived meanwhile goes in the same read.
-            let mut removals = first;
+            let mut removals = first.removals;
+            let mut finished: Vec<_> = first.finished.into_iter().collect();
             while let Ok(more) = rx.try_recv() {
-                removals.extend(more);
+                removals.extend(more.removals);
+                finished.extend(more.finished);
             }
             last = Some(tokio::time::Instant::now());
             let entries = fetch(removals.iter().any(|r| r.bulk)).await;
-            if events.send(super::msglog::Event::Deleters { removals, entries }).await.is_err() {
+            if events.send(super::msglog::Event::Deleters { removals, entries, finished }).await.is_err() {
                 break;
             }
         }
