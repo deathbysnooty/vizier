@@ -685,6 +685,10 @@ pub const NEWS: &[News] = &[News {
     id: "secret-santa-2026",
     title: "🎅 Secret Santa sign-ups are open",
     body: "Join the Secret Santa post in {santa} and tell us three things you like. The first draw is scheduled for {santa_first_draw}. Late joiners are drawn every evening until sign-ups close on {santa_signup_closes}. You'll get one person to draw a picture for. Gifts are due on {santa_gifts_due}.",
+}, News {
+    id: "afk-and-help-2026-12",
+    title: "💤 /afk is here, and game rules moved into /help",
+    body: "\u{2022} **`/afk`** (add a reason if you like) puts **[AFK]** in front of your name. Anyone who pings or replies to you is told you're away. Send any message and it's switched off and your name goes back.\n\u{2022} Each game's rules are now in **`/help`**: pick the game from the menu. The separate help commands are gone.\n\u{2022} Chess and Letter Duel start from the **buttons on their game cards**.",
 }];
 
 const SANTA_NEWS_ID: &str = "secret-santa-2026";
