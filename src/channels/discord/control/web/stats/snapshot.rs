@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::ops::Range;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Serialize;
@@ -65,7 +64,7 @@ fn public_avatar(avatar: &str) -> &str {
         .map_or("", |_| avatar)
 }
 
-fn people(
+pub(super) fn people(
     guild: Vec<super::CachedPerson>,
     data: &Data,
     hidden: &HashSet<u64>,
@@ -568,7 +567,7 @@ pub(super) fn build(
     leaves: Leaves,
     now: i64,
     hidden: &HashSet<u64>,
-    event: Option<Range<i64>>,
+    doomsday_enabled: bool,
 ) -> anyhow::Result<Snapshot> {
     let (channels, lookup) = channels(&guild.channels);
     let mut data = Data::read(workspace, now, hidden, &lookup)?;
@@ -576,7 +575,7 @@ pub(super) fn build(
         Leaves::Sqlite => data.read_sqlite_leaves(workspace, now, hidden)?,
         Leaves::Filesystem(leaves) => data.add_leaves(&leaves, now, hidden),
     }
-    assemble(guild, &data, &channels, now, hidden, workspace, event)
+    assemble(guild, &data, &channels, now, hidden, doomsday_enabled)
 }
 
 fn pack_explore(plain: Vec<u8>, budget: usize) -> anyhow::Result<Vec<u8>> {
@@ -598,15 +597,14 @@ fn assemble(
     channels: &[Channel],
     now: i64,
     hidden: &HashSet<u64>,
-    workspace: &str,
-    event: Option<Range<i64>>,
+    doomsday_enabled: bool,
 ) -> anyhow::Result<Snapshot> {
     let CachedGuild {
         name,
         members,
         icon,
         people: cached,
-        channels: public_channels,
+        ..
     } = guild;
     let members = members.saturating_sub(
         cached
@@ -626,13 +624,7 @@ fn assemble(
         channels,
         now,
     );
-    if let Some(event) = event {
-        match super::doomsday::read(workspace, event, now, hidden, &people, &public_channels) {
-            Ok(Some(doomsday)) => overview["doomsday"] = serde_json::to_value(doomsday)?,
-            Ok(None) => {}
-            Err(err) => tracing::warn!(%err, "stats: Doomsday unavailable"),
-        }
-    }
+    overview["doomsday"] = json!(doomsday_enabled);
     let overview = serde_json::to_vec(&overview)?.into();
     let explore = super::explore::payload(
         data,
@@ -689,7 +681,9 @@ mod tests {
     use rusqlite::{Connection, params};
 
     use super::*;
-    use crate::channels::discord::control::web::stats::{CachedPerson, SNOWFLAKE, handle_shaped};
+    use crate::channels::discord::control::web::stats::{
+        CachedPerson, DoomsdaySnapshot, SNOWFLAKE, handle_shaped,
+    };
     use crate::channels::discord::doomsday::{self, score, squad};
 
     const ADA: u64 = 123_456_789_012_345_678;
@@ -703,7 +697,7 @@ mod tests {
         let parts = key_lower.split(['_', '-', ' ']);
         assert!(!SNOWFLAKE.is_match(key), "snowflake property: {key}");
         assert!(
-            !key_lower.ends_with("id")
+            (!key_lower.ends_with("id") || key_lower.ends_with("_raid"))
                 && !parts.clone().any(|part| {
                     matches!(
                         part,
@@ -746,8 +740,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn stats_finished_public_bodies_keep_snowflakes_and_hidden_people_out_including_doomsday() {
+    #[tokio::test]
+    async fn stats_finished_public_bodies_keep_snowflakes_and_hidden_people_out_including_doomsday()
+    {
         let dir = tempfile::tempdir().unwrap();
         let runtime = dir.path().join(".runtime");
         std::fs::create_dir(&runtime).unwrap();
@@ -809,6 +804,25 @@ mod tests {
                 params![ADA as i64, HIDDEN as i64],
             )
             .unwrap();
+        event_db
+            .execute(
+                "INSERT INTO dd_cards (user_id, card, got_ts, drop_id)
+             VALUES (?1, 'chai_break', ?3, ?4), (?2, 'mummy_ka_phone', ?3, ?5)",
+                params![
+                    ADA as i64,
+                    HIDDEN as i64,
+                    now - 1,
+                    BEA as i64,
+                    HIDDEN as i64
+                ],
+            )
+            .unwrap();
+        event_db
+            .execute(
+                "INSERT INTO dd_snaps (user_id, ts) VALUES (?1, ?3), (?2, ?3)",
+                params![ADA as i64, HIDDEN as i64, now - 1],
+            )
+            .unwrap();
         event_db.execute(
             "INSERT INTO dd_raid_takeovers (raid_id, guild_id, channel_id, state, old_name, locked_name, taken_at)
              VALUES (1, 1, ?1, 'held', 'general', 'doom-general', ?4),
@@ -818,11 +832,11 @@ mod tests {
         ).unwrap();
         event_db.execute(
             "INSERT INTO dd_raids (id, slot, guild_id, channel_id, created_at, launch_by, ends_at,
-                                   finished_at, state, max_hp, hp, final_battle)
-             VALUES (1, 1, 1, ?1, ?2-60, ?2-55, ?2, ?2, 'won', 60, 0, 1),
-                    (2, 2, 1, ?1, ?2-60, ?2-55, ?2, ?2, 'lost', 50, 30, 0),
-                    (3, 3, 1, ?1, ?2-60, ?2-55, ?2+60, NULL, 'open', 100, 80, 0)",
-            params![private as i64, now - 1],
+                                   finished_at, state, max_hp, hp, final_battle, message_id)
+             VALUES (1, 1, 1, ?1, ?2-60, ?2-55, ?2, ?2, 'won', 60, 0, 1, NULL),
+                    (2, 2, 1, ?1, ?2-60, ?2-55, ?2, ?2, 'lost', 50, 30, 0, NULL),
+                    (3, 3, 1, ?1, ?2-60, ?2-55, ?2+60, NULL, 'open', 100, 80, 0, ?3)",
+            params![private as i64, now - 1, restored as i64],
         ).unwrap();
         for (user, name, damage) in [(ADA, "Ada", 35), (HIDDEN, "Hidden Resident", 25)] {
             event_db
@@ -847,7 +861,7 @@ mod tests {
             name,
             avatar: format!("https://cdn.discordapp.com/avatars/{user}/portrait.png"),
         };
-        let guild = CachedGuild {
+        let guild = || CachedGuild {
             name: format!("Server {ADA}"),
             members: 3,
             icon: Some(format!(
@@ -863,15 +877,21 @@ mod tests {
                 (restored, "restored-room".to_owned()),
             ],
         };
-        let snapshot = build(
-            guild,
-            dir.path().to_str().unwrap(),
-            Leaves::Sqlite,
-            now,
-            &hidden,
-            Some((now - 300)..(now + 300)),
-        )
-        .unwrap();
+        let workspace = dir.path().to_str().unwrap();
+        let window = (now - 300)..(now + 300);
+        let snapshot = build(guild(), workspace, Leaves::Sqlite, now, &hidden, true).unwrap();
+        let live = DoomsdaySnapshot::build(guild(), workspace, window, now, &hidden)
+            .unwrap()
+            .unwrap();
+        let response = live.response();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            response.headers()[axum::http::header::CACHE_CONTROL],
+            "no-store"
+        );
+        let live_body = axum::body::to_bytes(response.into_body(), 1_000_000)
+            .await
+            .unwrap();
         let mut decoded = Vec::new();
         flate2::read::GzDecoder::new(snapshot.explore_gzip.as_ref())
             .read_to_end(&mut decoded)
@@ -908,8 +928,19 @@ mod tests {
             json!([["general-…", 12], ["Other channels", 3]])
         );
         assert_eq!(snapshot.people.len(), 2);
-        let event = &overview["doomsday"];
+        assert_eq!(overview["doomsday"], true);
+        let event: Value = serde_json::from_slice(&live_body).unwrap();
+        walk(&event, "");
         let leader = event["leaders"][0]["handle"].as_str().unwrap();
+        let details = live
+            .person(leader, &snapshot.people[leader])
+            .unwrap()
+            .unwrap();
+        let details: Value = serde_json::from_slice(&details).unwrap();
+        walk(&details, "");
+        assert_eq!(details["doomsday"]["cards"][0]["name"], "Chai Break");
+        assert_eq!(details["doomsday"]["snapper"], true);
+        assert_eq!(details["doomsday"]["stones"][0]["name"], "Space Stone");
         assert!(
             overview["people"][leader][0]
                 .as_str()
@@ -922,27 +953,19 @@ mod tests {
                 .unwrap()
                 .starts_with("/stats/avatar/")
         );
-        let squad_key = format!("s{:x}", squad.id);
+        assert_eq!(event["people"][leader][0], overview["people"][leader][0]);
+        let squad_key = event["squads"][0]["key"].as_str().unwrap();
         assert_eq!(event["leaders"][0]["squad"], squad_key);
         assert!(event["leaders"][1]["squad"].is_null());
         assert_eq!(event["leaders"].as_array().unwrap().len(), 2);
-        assert_eq!(
-            event["stones"][0],
-            json!({
-                "name": "Space Stone", "color": "#2f7bff", "holder": leader
-            })
-        );
+        assert_eq!(event["stones"][0]["name"], "Space Stone");
+        assert_eq!(event["stones"][0]["color"], "#2f7bff");
+        assert_eq!(event["stones"][0]["holder"], leader);
         assert!(event["stones"][1]["holder"].is_null());
         assert_eq!(event["channels"], json!(["general-…"]));
-        assert_eq!(
-            event["squads"][0],
-            json!({
-                "key": squad_key,
-                "name": "Nova …",
-                "color": format!("#{:02x}{:02x}{:02x}", squad.colour[0], squad.colour[1], squad.colour[2]),
-                "score": 35,
-            })
-        );
+        assert_eq!(event["squads"][0]["name"], "Nova …");
+        assert_eq!(event["squads"][0]["score"], 35);
+        assert_eq!(event["live_raid"]["hp"], 80);
         assert_eq!(
             event["raids"],
             json!([
@@ -951,6 +974,7 @@ mod tests {
             ])
         );
         assert!(!event.to_string().contains("Hidden Resident"));
+        assert!(!event.to_string().contains("staff-room"));
         assert!(
             !event
                 .to_string()

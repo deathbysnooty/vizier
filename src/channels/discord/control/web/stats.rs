@@ -1,4 +1,4 @@
-//! Public, count-only server stats. A single snapshot is shared by every route.
+//! Public server stats. Doomsday has a separate, short-lived snapshot.
 
 mod data;
 mod doomsday;
@@ -31,6 +31,7 @@ use super::{Panel, housecup};
 const INDEX: &str = include_str!("../stats/index.html");
 const MAX_IMAGE: usize = 512 * 1024;
 const CDN: &str = "https://cdn.discordapp.com/";
+const DOOMSDAY_TTL: Duration = Duration::from_secs(30);
 
 fn enabled() -> bool {
     control::on("VIZIER_STATS", true)
@@ -254,18 +255,21 @@ fn gzip(bytes: &[u8]) -> std::io::Result<Bytes> {
     encoder.finish().map(Bytes::from)
 }
 
-struct Entry {
+struct Entry<T> {
     at: Instant,
     audience: Arc<Audience>,
-    snapshot: Option<Arc<Snapshot>>,
+    snapshot: Option<Arc<T>>,
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Cache(Arc<Mutex<Option<Entry>>>);
+pub(super) struct Cache {
+    overview: Arc<Mutex<Option<Entry<Snapshot>>>>,
+    doomsday: Arc<Mutex<Option<Entry<DoomsdaySnapshot>>>>,
+}
 
 impl Cache {
     async fn get(&self, panel: Panel, audience: Arc<Audience>) -> Option<Arc<Snapshot>> {
-        let mut entry = self.0.clone().lock_owned().await;
+        let mut entry = self.overview.clone().lock_owned().await;
         if let Some(current) = entry.as_ref().filter(|current| {
             let max_age = if current.snapshot.is_some() {
                 ttl()
@@ -299,7 +303,7 @@ impl Cache {
                         leaves,
                         now,
                         &filter.hidden,
-                        filter.doomsday.clone(),
+                        filter.doomsday.is_some(),
                     )?))
                 })
                 .await;
@@ -325,21 +329,123 @@ impl Cache {
         .ok()
         .flatten()
     }
+
+    async fn get_doomsday(&self, audience: Arc<Audience>) -> Option<Arc<DoomsdaySnapshot>> {
+        let mut entry = self.doomsday.clone().lock_owned().await;
+        if let Some(current) = entry.as_ref().filter(|current| {
+            let max_age = if current.snapshot.is_some() {
+                DOOMSDAY_TTL
+            } else {
+                Duration::from_secs(5)
+            };
+            current.audience == audience && current.at.elapsed() < max_age
+        }) {
+            return current.snapshot.clone();
+        }
+        let (deps, _) = super::bot_agent()?;
+        let workspace = deps.config.workspace.clone();
+        let range = audience.doomsday.clone()?;
+        // An abandoned poll must not discard a refresh other clients are waiting for.
+        tokio::spawn(async move {
+            let at = Instant::now();
+            let filter = audience.clone();
+            let computed = tokio::task::spawn_blocking(move || {
+                let Some(guild) = cached_guild(&filter) else {
+                    return Ok(None);
+                };
+                DoomsdaySnapshot::build(
+                    guild,
+                    &workspace,
+                    range,
+                    chrono::Utc::now().timestamp(),
+                    &filter.hidden,
+                )
+            })
+            .await;
+            let snapshot = match computed {
+                Ok(Ok(snapshot)) => snapshot.map(Arc::new),
+                Ok(Err(err)) => {
+                    tracing::warn!(%err, "stats: could not build Doomsday snapshot");
+                    None
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "stats: Doomsday snapshot task failed");
+                    None
+                }
+            };
+            *entry = Some(Entry {
+                at,
+                audience,
+                snapshot: snapshot.clone(),
+            });
+            snapshot
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+}
+
+fn current_audience() -> Result<Arc<Audience>, StatusCode> {
+    if !enabled() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Audience::current()
+        .map(Arc::new)
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)
+}
+
+fn confirm_audience(audience: &Audience) -> Result<(), StatusCode> {
+    if !enabled() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if Audience::current().as_ref() != Some(audience) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(())
 }
 
 async fn snapshot(panel: Panel) -> Result<Arc<Snapshot>, StatusCode> {
-    if !enabled() {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    let audience = Arc::new(Audience::current().ok_or(StatusCode::SERVICE_UNAVAILABLE)?);
+    let audience = current_audience()?;
     let result = panel.stats.clone().get(panel, audience.clone()).await;
-    if !enabled() {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    if Audience::current().as_ref() != Some(audience.as_ref()) {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
+    confirm_audience(&audience)?;
     result.ok_or(StatusCode::SERVICE_UNAVAILABLE)
+}
+
+struct DoomsdaySnapshot {
+    event: doomsday::Event,
+    json: Bytes,
+}
+
+impl DoomsdaySnapshot {
+    fn build(
+        guild: CachedGuild,
+        workspace: &str,
+        range: Range<i64>,
+        now: i64,
+        hidden: &HashSet<u64>,
+    ) -> anyhow::Result<Option<Self>> {
+        let (people, _) = snapshot::people(guild.people, &data::Data::default(), hidden);
+        let Some(event) = doomsday::read(workspace, range, now, hidden, &people, &guild.channels)?
+        else {
+            return Ok(None);
+        };
+        let json = serde_json::to_vec(&event)?.into();
+        Ok(Some(Self { event, json }))
+    }
+
+    fn response(&self) -> Response {
+        body("application/json", self.json.clone())
+    }
+
+    fn person(&self, handle: &str, original: &Bytes) -> serde_json::Result<Option<Bytes>> {
+        let Some(member) = self.event.member(handle) else {
+            return Ok(None);
+        };
+        let mut person: serde_json::Value = serde_json::from_slice(original)?;
+        person["doomsday"] = serde_json::to_value(member)?;
+        Ok(Some(serde_json::to_vec(&person)?.into()))
+    }
 }
 
 fn response_error(status: StatusCode) -> Response {
@@ -382,6 +488,22 @@ async fn server_json(State(panel): State<Panel>) -> Response {
         Ok(stats) => body("application/json", stats.overview.clone()),
         Err(status) => response_error(status),
     }
+}
+
+async fn doomsday_json(State(panel): State<Panel>) -> Response {
+    let audience = match current_audience() {
+        Ok(audience) if audience.doomsday.is_some() => audience,
+        Ok(_) => return not_found(),
+        Err(status) => return response_error(status),
+    };
+    let result = panel.stats.get_doomsday(audience.clone()).await;
+    if let Err(status) = confirm_audience(&audience) {
+        return response_error(status);
+    }
+    result.map_or_else(
+        || response_error(StatusCode::SERVICE_UNAVAILABLE),
+        |snapshot| snapshot.response(),
+    )
 }
 
 fn accepts_gzip(headers: &HeaderMap) -> bool {
@@ -450,13 +572,38 @@ async fn person_json(State(panel): State<Panel>, Path(key): Path<String>) -> Res
     let Some(key) = key.strip_suffix(".json").filter(|key| handle_shaped(key)) else {
         return not_found();
     };
-    match snapshot(panel).await {
-        Ok(stats) => stats
-            .people
-            .get(key)
-            .map_or_else(not_found, |bytes| body("application/json", bytes.clone())),
-        Err(status) => response_error(status),
+    let audience = match current_audience() {
+        Ok(audience) => audience,
+        Err(status) => return response_error(status),
+    };
+    let cache = panel.stats.clone();
+    let stats = cache.get(panel, audience.clone()).await;
+    if let Err(status) = confirm_audience(&audience) {
+        return response_error(status);
     }
+    let Some(stats) = stats else {
+        return response_error(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let Some(original) = stats.people.get(key) else {
+        return not_found();
+    };
+    if audience.doomsday.is_none() {
+        return body("application/json", original.clone());
+    }
+    let event = cache.get_doomsday(audience.clone()).await;
+    if let Err(status) = confirm_audience(&audience) {
+        return response_error(status);
+    }
+    let bytes = event
+        .and_then(|event| match event.person(key, original) {
+            Ok(body) => body,
+            Err(err) => {
+                tracing::warn!(%err, "stats: could not add Doomsday member stats");
+                None
+            }
+        })
+        .unwrap_or_else(|| original.clone());
+    body("application/json", bytes)
 }
 
 async fn avatar(State(panel): State<Panel>, Path(key): Path<String>) -> Response {
@@ -490,6 +637,7 @@ pub(super) fn routes() -> Router<Panel> {
         )
         .route("/stats/u/{handle}", get(person_page))
         .route("/stats/api/server.json", get(server_json))
+        .route("/stats/api/doomsday.json", get(doomsday_json))
         .route("/stats/api/explore.json", get(explore_json))
         .route("/stats/api/u/{key}", get(person_json))
         .route("/stats/avatar/{handle}", get(avatar))
@@ -527,6 +675,42 @@ pub(super) fn routes() -> Router<Panel> {
                 file(
                     "text/javascript; charset=utf-8",
                     include_str!("../stats/explore.js"),
+                )
+            }),
+        )
+        .route(
+            "/stats/doomsday.js",
+            get(|| async {
+                file(
+                    "text/javascript; charset=utf-8",
+                    include_str!("../stats/doomsday.js"),
+                )
+            }),
+        )
+        .route(
+            "/stats/doomsday.css",
+            get(|| async {
+                file(
+                    "text/css; charset=utf-8",
+                    include_str!("../stats/doomsday.css"),
+                )
+            }),
+        )
+        .route(
+            "/stats/doomsday-rules.js",
+            get(|| async {
+                file(
+                    "text/javascript; charset=utf-8",
+                    include_str!("../stats/doomsday-rules.js"),
+                )
+            }),
+        )
+        .route(
+            "/stats/doomsday-rules.css",
+            get(|| async {
+                file(
+                    "text/css; charset=utf-8",
+                    include_str!("../stats/doomsday-rules.css"),
                 )
             }),
         )
