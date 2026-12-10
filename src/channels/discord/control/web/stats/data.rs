@@ -401,7 +401,7 @@ impl Data {
     }
 }
 
-fn readonly(path: &Path, name: &str) -> rusqlite::Result<Option<Connection>> {
+pub(super) fn readonly(path: &Path, name: &str) -> rusqlite::Result<Option<Connection>> {
     let file = path.join(name);
     if !file.exists() {
         return Ok(None);

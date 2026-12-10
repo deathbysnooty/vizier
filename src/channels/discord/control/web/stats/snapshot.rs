@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Serialize;
@@ -28,10 +29,10 @@ pub(super) struct Channel {
     pub(super) name: String,
 }
 
-fn channels(entries: Vec<(u64, String)>) -> (Vec<Channel>, HashMap<u64, usize>) {
+fn channels(entries: &[(u64, String)]) -> (Vec<Channel>, HashMap<u64, usize>) {
     let mut ordered: Vec<_> = entries
-        .into_iter()
-        .map(|(key, name)| (key, label(&name)))
+        .iter()
+        .map(|(key, name)| (*key, label(name)))
         .collect();
     ordered.sort_unstable_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
     let mut slugs = HashSet::new();
@@ -562,19 +563,20 @@ pub(super) enum Leaves {
 }
 
 pub(super) fn build(
-    mut guild: CachedGuild,
+    guild: CachedGuild,
     workspace: &str,
     leaves: Leaves,
     now: i64,
     hidden: &HashSet<u64>,
+    event: Option<Range<i64>>,
 ) -> anyhow::Result<Snapshot> {
-    let (channels, lookup) = channels(std::mem::take(&mut guild.channels));
+    let (channels, lookup) = channels(&guild.channels);
     let mut data = Data::read(workspace, now, hidden, &lookup)?;
     match leaves {
         Leaves::Sqlite => data.read_sqlite_leaves(workspace, now, hidden)?,
         Leaves::Filesystem(leaves) => data.add_leaves(&leaves, now, hidden),
     }
-    assemble(guild, &data, &channels, now, hidden)
+    assemble(guild, &data, &channels, now, hidden, workspace, event)
 }
 
 fn pack_explore(plain: Vec<u8>, budget: usize) -> anyhow::Result<Vec<u8>> {
@@ -596,13 +598,15 @@ fn assemble(
     channels: &[Channel],
     now: i64,
     hidden: &HashSet<u64>,
+    workspace: &str,
+    event: Option<Range<i64>>,
 ) -> anyhow::Result<Snapshot> {
     let CachedGuild {
         name,
         members,
         icon,
         people: cached,
-        ..
+        channels: public_channels,
     } = guild;
     let members = members.saturating_sub(
         cached
@@ -614,15 +618,22 @@ fn assemble(
     let (people, avatars) = people(cached, data, hidden);
     let icon_path = if icon.is_some() { "/stats/icon" } else { "" };
     let totals = aggregate(data, &people, data::today(now), channels.len());
-    let overview = serde_json::to_vec(&overview(
+    let mut overview = overview(
         (&label(&name), members, icon_path),
         data,
         &totals,
         &people,
         channels,
         now,
-    ))?
-    .into();
+    );
+    if let Some(event) = event {
+        match super::doomsday::read(workspace, event, now, hidden, &people, &public_channels) {
+            Ok(Some(doomsday)) => overview["doomsday"] = serde_json::to_value(doomsday)?,
+            Ok(None) => {}
+            Err(err) => tracing::warn!(%err, "stats: Doomsday unavailable"),
+        }
+    }
+    let overview = serde_json::to_vec(&overview)?.into();
     let explore = super::explore::payload(
         data,
         &people,
@@ -679,6 +690,7 @@ mod tests {
 
     use super::*;
     use crate::channels::discord::control::web::stats::{CachedPerson, SNOWFLAKE, handle_shaped};
+    use crate::channels::discord::doomsday::{Team, score, team};
 
     const ADA: u64 = 123_456_789_012_345_678;
     const BEA: u64 = 234_567_890_123_456_789;
@@ -735,7 +747,7 @@ mod tests {
     }
 
     #[test]
-    fn stats_finished_public_bodies_keep_snowflakes_and_hidden_people_out() {
+    fn stats_finished_public_bodies_keep_snowflakes_and_hidden_people_out_including_doomsday() {
         let dir = tempfile::tempdir().unwrap();
         let runtime = dir.path().join(".runtime");
         std::fs::create_dir(&runtime).unwrap();
@@ -750,6 +762,7 @@ mod tests {
         let day = data::day_label(data::today(now));
         let public = 456_789_012_345_678_901u64;
         let private = 567_890_123_456_789_012u64;
+        let restored = 678_901_234_567_890_123u64;
         for (user, channel, count) in [
             (ADA, public, 7),
             (ADA, private, 3),
@@ -769,6 +782,62 @@ mod tests {
             )
             .unwrap();
         }
+        let event_db = Connection::open(runtime.join("doomsday.db")).unwrap();
+        event_db.execute_batch(score::SCHEMA).unwrap();
+        event_db.execute_batch(team::SCHEMA).unwrap();
+        for (user, team, points) in [
+            (ADA, Team::Avengers, 35),
+            (BEA, Team::FantasticFour, 25),
+            (HIDDEN, Team::Avengers, 1_000),
+        ] {
+            team::set(&event_db, user, team, now - 300).unwrap();
+            score::add(
+                &event_db,
+                user,
+                team,
+                score::Kind::Damage,
+                points,
+                now - 1,
+                &user.to_string(),
+            )
+            .unwrap();
+        }
+        event_db.execute_batch(
+            "CREATE TABLE dd_raids(id INTEGER PRIMARY KEY, channel_id, finished_at, state, max_hp, hp, final_battle);
+             CREATE TABLE dd_raid_hitters(raid_id, user_id, name, damage);
+             CREATE TABLE dd_stone_holding(stone TEXT PRIMARY KEY, holder INTEGER NOT NULL);
+             CREATE TABLE dd_raid_takeovers(channel_id INTEGER NOT NULL, state TEXT NOT NULL, old_name TEXT NOT NULL);",
+        ).unwrap();
+        event_db
+            .execute(
+                "INSERT INTO dd_stone_holding VALUES ('space', ?1), ('mind', ?2)",
+                params![ADA as i64, HIDDEN as i64],
+            )
+            .unwrap();
+        event_db.execute(
+            "INSERT INTO dd_raid_takeovers VALUES (?1, 'held', 'general'), (?2, 'held', 'staff-room'),
+             (?3, 'restored', 'restored-room')",
+            params![public as i64, private as i64, restored as i64],
+        ).unwrap();
+        event_db.execute(
+            "INSERT INTO dd_raids VALUES (1, ?1, ?2, 'won', 60, 0, 1), (2, ?1, ?2, 'lost', 50, 30, 0),
+             (3, ?1, NULL, 'open', 100, 80, 0)",
+            params![private as i64, now - 1],
+        ).unwrap();
+        for (user, name, damage) in [(ADA, "Ada", 35), (HIDDEN, "Hidden Resident", 25)] {
+            event_db
+                .execute(
+                    "INSERT INTO dd_raid_hitters VALUES (1, ?1, ?2, ?3)",
+                    params![user as i64, name, damage],
+                )
+                .unwrap();
+        }
+        event_db
+            .execute(
+                "INSERT INTO dd_raid_hitters VALUES (2, ?1, 'Bea', 20)",
+                params![BEA as i64],
+            )
+            .unwrap();
         std::fs::write(runtime.join("msglog.db"), "This file must never be opened.").unwrap();
         let hidden = HashSet::from([HIDDEN]);
         let curated = |user, name: String| CachedPerson {
@@ -787,7 +856,10 @@ mod tests {
                 curated(BEA, "Bea".into()),
                 curated(HIDDEN, "Hidden Resident".into()),
             ],
-            channels: vec![(public, format!("general-{private}"))],
+            channels: vec![
+                (public, format!("general-{private}")),
+                (restored, "restored-room".to_owned()),
+            ],
         };
         let snapshot = build(
             guild,
@@ -795,6 +867,7 @@ mod tests {
             Leaves::Sqlite,
             now,
             &hidden,
+            Some((now - 300)..(now + 300)),
         )
         .unwrap();
         let mut decoded = Vec::new();
@@ -833,6 +906,49 @@ mod tests {
             json!([["general-…", 12], ["Other channels", 3]])
         );
         assert_eq!(snapshot.people.len(), 2);
+        let event = &overview["doomsday"];
+        let leader = event["leaders"][0]["handle"].as_str().unwrap();
+        assert!(
+            overview["people"][leader][0]
+                .as_str()
+                .unwrap()
+                .starts_with("Ada")
+        );
+        assert!(
+            overview["people"][leader][1]
+                .as_str()
+                .unwrap()
+                .starts_with("/stats/avatar/")
+        );
+        assert_eq!(event["leaders"][0]["team"], "avengers");
+        assert_eq!(event["leaders"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            event["stones"][0],
+            json!({
+                "name": "Space Stone", "color": "#2f7bff", "holder": leader
+            })
+        );
+        assert!(event["stones"][1]["holder"].is_null());
+        assert_eq!(event["channels"], json!(["general-…"]));
+        assert_eq!(
+            event["teams"][0],
+            json!({
+                "key": "avengers", "name": "Avengers", "color": "#2b6cff", "score": 35
+            })
+        );
+        assert_eq!(
+            event["raids"],
+            json!([
+                {"time":now-1,"won":false,"damage":20,"hitters":1,"final":false},
+                {"time":now-1,"won":true,"damage":35,"hitters":1,"final":true},
+            ])
+        );
+        assert!(!event.to_string().contains("Hidden Resident"));
+        assert!(
+            !event
+                .to_string()
+                .contains(&super::super::housecup::handle(HIDDEN))
+        );
         assert!(
             !snapshot
                 .people
@@ -856,5 +972,4 @@ mod tests {
                 .contains("Hidden Resident")
         );
     }
-
 }
