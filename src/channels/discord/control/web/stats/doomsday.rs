@@ -11,10 +11,12 @@ use serde::Serialize;
 use super::data::{self, Day};
 use super::snapshot::Person;
 use crate::channels::discord::control;
-use crate::channels::discord::doomsday::{self, Joker, Phase, Stone, score::Kind};
+use crate::channels::discord::doomsday::{
+    self, Joker, Phase, Stone,
+    score::{DAILY_CAP, Kind},
+};
 
 const DB_NAME: &str = "doomsday.db";
-const DAILY_CAP: i64 = 600;
 
 fn runtime(workspace: &str) -> PathBuf {
     crate::utils::build_path(workspace, &[".runtime"])
@@ -31,8 +33,11 @@ pub(super) struct Event {
     phase: &'static str,
     daily_cap: i64,
     rules: Rules,
-    squads: Vec<Standing>,
-    days: Vec<Daily>,
+    squads_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    squads: Option<Vec<Standing>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    days: Option<Vec<Daily>>,
     stones: Vec<Holder>,
     raids: Vec<Raid>,
     live_raid: Option<LiveRaid>,
@@ -109,6 +114,7 @@ struct Raid {
     won: bool,
     damage: i64,
     hitters: i64,
+    top_hitters: Vec<RaidHitter>,
     #[serde(rename = "final")]
     final_battle: bool,
 }
@@ -118,6 +124,7 @@ struct LiveRaid {
     hp: i64,
     max_hp: i64,
     ends_at: i64,
+    top_hitters: Vec<RaidHitter>,
     #[serde(rename = "final")]
     final_battle: bool,
 }
@@ -133,6 +140,7 @@ struct RaidWindow {
 #[derive(Serialize)]
 struct Leader {
     handle: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     squad: Option<String>,
     score: i64,
     today: i64,
@@ -143,13 +151,34 @@ struct Leader {
 
 #[derive(Default, Serialize)]
 pub(super) struct Member {
+    rank: usize,
     score: i64,
     today: i64,
     daily_points: i64,
     breakdown: Vec<Breakdown>,
-    cards: Vec<Card>,
+    cards: Vec<PlayerCard>,
     stones: Vec<Holding>,
     snapper: bool,
+    snaps: i64,
+    recent: Vec<Recent>,
+}
+
+impl Member {
+    pub(super) fn held_cards(&self) -> impl Iterator<Item = &Card> {
+        self.cards
+            .iter()
+            .filter(|card| !card.used)
+            .map(|card| &card.card)
+    }
+}
+
+#[derive(Serialize)]
+struct Recent {
+    kind: &'static str,
+    label: String,
+    time: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    damage: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -173,11 +202,18 @@ const KINDS: [(Kind, &str); 10] = [
 ];
 
 #[derive(Clone, Serialize)]
-struct Card {
+pub(super) struct Card {
     key: &'static str,
     name: &'static str,
     emoji: &'static str,
     effect: &'static str,
+}
+
+#[derive(Serialize)]
+struct PlayerCard {
+    #[serde(flatten)]
+    card: Card,
+    used: bool,
 }
 
 impl From<Joker> for Card {
@@ -204,11 +240,12 @@ struct Rules {
     jokers: Vec<Card>,
     stones: Vec<StoneAppearance>,
     timeline: Vec<Milestone>,
-    squad_size: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    squad_size: Option<usize>,
     raids_per_day: usize,
 }
 
-fn rules(window: &Range<i64>, final_at: i64, raids_per_day: usize) -> Rules {
+fn rules(window: &Range<i64>, final_at: i64, raids_per_day: usize, squads_enabled: bool) -> Rules {
     let (marvel_start, marvel_end) = doomsday::marvel_week();
     Rules {
         jokers: Joker::ALL.into_iter().map(Card::from).collect(),
@@ -232,6 +269,7 @@ fn rules(window: &Range<i64>, final_at: i64, raids_per_day: usize) -> Rules {
             ("results", "Results + titles", window.end, None),
         ]
         .into_iter()
+        .filter(|(key, ..)| *key != "squads" || squads_enabled)
         .map(|(key, label, start, end)| Milestone {
             key,
             label,
@@ -239,7 +277,7 @@ fn rules(window: &Range<i64>, final_at: i64, raids_per_day: usize) -> Rules {
             end,
         })
         .collect(),
-        squad_size: doomsday::squad_size(),
+        squad_size: squads_enabled.then(doomsday::squad_size),
         raids_per_day,
     }
 }
@@ -316,9 +354,10 @@ impl Scores {
         today: Day,
         hidden: &HashSet<u64>,
         people: &BTreeMap<u64, Person>,
+        squads_enabled: bool,
     ) -> Result<Self> {
         let mut out = Self::default();
-        let has_squad_col: bool = conn.query_row(
+        let has_squad_col: bool = squads_enabled && conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('dd_score') WHERE name = 'squad_id')",
             [],
             |row| row.get(0),
@@ -545,6 +584,67 @@ fn holding_score(
     Ok((Some(since), points))
 }
 
+fn stone_activity(
+    conn: &Connection,
+    cutoff: i64,
+    people: &BTreeMap<u64, Person>,
+    members: &mut BTreeMap<String, Member>,
+) -> Result<()> {
+    let Some(mut stmt) = optional_table(conn.prepare(
+        "SELECT stone, challenger, holder, first_correct_by, winner, closed_at,
+                first_correct_at_ms / 1000
+         FROM dd_stone_round WHERE started_at <= ?1 ORDER BY id DESC",
+    ))?
+    else {
+        return Ok(());
+    };
+    let mut rows = stmt.query([cutoff])?;
+    while let Some(row) = rows.next()? {
+        let stone = row
+            .get::<_, Option<String>>(0)?
+            .as_deref()
+            .and_then(Stone::from_key);
+        let challenger: Option<i64> = row.get(1)?;
+        let holder: Option<i64> = row.get(2)?;
+        let answered_at: Option<i64> = row.get(6)?;
+        let answerer: Option<i64> = row.get(3)?;
+        let winner: Option<i64> = row.get(4)?;
+        let closed_at: Option<i64> = row.get(5)?;
+        for user in [
+            challenger,
+            holder,
+            answerer.filter(|_| answered_at.is_some_and(|at| at <= cutoff)),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(person) = people.get(&(user as u64)) {
+                members.entry(person.handle.clone()).or_default();
+            }
+        }
+        if let Some(closed_at) = closed_at.filter(|&at| at <= cutoff)
+            && let Some(person) = winner.and_then(|user| people.get(&(user as u64)))
+        {
+            let recent = &mut members.entry(person.handle.clone()).or_default().recent;
+            let (kind, label) = match (stone, challenger) {
+                (Some(stone), None) => ("stone_claim", format!("Claimed {}", stone.name())),
+                (Some(stone), Some(user)) if Some(user) == winner => {
+                    ("stone_steal", format!("Stole {}", stone.name()))
+                }
+                (Some(stone), Some(_)) => ("stone_defend", format!("Kept {}", stone.name())),
+                (None, _) => ("trivia", "Solved a Doomsday riddle".to_owned()),
+            };
+            recent.push(Recent {
+                kind,
+                label,
+                time: answered_at.unwrap_or(closed_at).min(closed_at),
+                damage: None,
+            });
+        }
+    }
+    Ok(())
+}
+
 fn read_cards(
     conn: &Connection,
     cutoff: i64,
@@ -552,33 +652,36 @@ fn read_cards(
     members: &mut BTreeMap<String, Member>,
 ) -> Result<()> {
     if let Some(mut stmt) = optional_table(conn.prepare(
-        "SELECT user_id, card FROM dd_cards
-         WHERE got_ts <= ?1 AND (used_ts IS NULL OR used_ts > ?1)
-         ORDER BY got_ts DESC, card",
+        "SELECT user_id, card, COALESCE(used_ts <= ?1, 0) FROM dd_cards
+         WHERE got_ts <= ?1 ORDER BY got_ts DESC, id DESC",
     ))? {
         let mut rows = stmt.query([cutoff])?;
         while let Some(row) = rows.next()? {
             let user = row.get::<_, i64>(0)? as u64;
             if let Some(person) = people.get(&user)
                 && let Some(card) = Joker::from_key(row.get_ref(1)?.as_str()?)
-                && card != Joker::Huang
             {
                 members
                     .entry(person.handle.clone())
                     .or_default()
                     .cards
-                    .push(card.into());
+                    .push(PlayerCard {
+                        card: card.into(),
+                        used: card == Joker::Huang || row.get(2)?,
+                    });
             }
         }
     }
-    if let Some(mut stmt) =
-        optional_table(conn.prepare("SELECT DISTINCT user_id FROM dd_snaps WHERE ts <= ?1"))?
-    {
+    if let Some(mut stmt) = optional_table(
+        conn.prepare("SELECT user_id, COUNT(*) FROM dd_snaps WHERE ts <= ?1 GROUP BY user_id"),
+    )? {
         let mut rows = stmt.query([cutoff])?;
         while let Some(row) = rows.next()? {
             let user = row.get::<_, i64>(0)? as u64;
             if let Some(person) = people.get(&user) {
-                members.entry(person.handle.clone()).or_default().snapper = true;
+                let member = members.entry(person.handle.clone()).or_default();
+                member.snapper = true;
+                member.snaps = row.get(1)?;
             }
         }
     }
@@ -605,7 +708,80 @@ fn held_channels(conn: &Connection, cutoff: i64, public: &[(u64, String)]) -> Re
     Ok(channels)
 }
 
-fn raids(conn: &Connection, cutoff: i64, hidden: &HashSet<u64>) -> Result<Vec<Raid>> {
+#[derive(Serialize)]
+struct RaidHitter {
+    handle: String,
+    damage: i64,
+}
+
+#[derive(Default)]
+struct RaidActivity {
+    damage: i64,
+    hitters: i64,
+    top_hitters: Vec<RaidHitter>,
+}
+
+fn raid_activity(
+    conn: &Connection,
+    cutoff: i64,
+    hidden: &HashSet<u64>,
+    people: &BTreeMap<u64, Person>,
+    members: &mut BTreeMap<String, Member>,
+) -> Result<HashMap<i64, RaidActivity>> {
+    let mut activity = HashMap::<i64, RaidActivity>::new();
+    let Some(mut stmt) = optional_table(conn.prepare(
+        "SELECT h.raid_id, h.user_id, h.damage, r.final_battle,
+                COALESCE(h.last_hit_ms / 1000, r.finished_at, r.created_at)
+         FROM dd_raid_hitters h JOIN dd_raids r ON r.id = h.raid_id
+         WHERE r.created_at <= ?1
+         ORDER BY h.damage DESC, h.user_id",
+    ))?
+    else {
+        return Ok(activity);
+    };
+    let mut rows = stmt.query([cutoff])?;
+    while let Some(row) = rows.next()? {
+        let user = row.get::<_, i64>(1)? as u64;
+        let time: i64 = row.get(4)?;
+        if user == 0 || hidden.contains(&user) || time > cutoff {
+            continue;
+        }
+        let damage: i64 = row.get(2)?;
+        let hits = activity.entry(row.get(0)?).or_default();
+        hits.damage += damage;
+        hits.hitters += 1;
+        if let Some(person) = people.get(&user) {
+            if hits.top_hitters.len() < 5 {
+                hits.top_hitters.push(RaidHitter {
+                    handle: person.handle.clone(),
+                    damage,
+                });
+            }
+            let label = if row.get(3)? {
+                "Hit Doom in the Final Battle"
+            } else {
+                "Hit Doom"
+            };
+            members
+                .entry(person.handle.clone())
+                .or_default()
+                .recent
+                .push(Recent {
+                    kind: "raid_hit",
+                    label: label.to_owned(),
+                    time,
+                    damage: Some(damage),
+                });
+        }
+    }
+    Ok(activity)
+}
+
+fn raids(
+    conn: &Connection,
+    cutoff: i64,
+    activity: &mut HashMap<i64, RaidActivity>,
+) -> Result<Vec<Raid>> {
     let Some(mut stmt) = optional_table(conn.prepare(
         "SELECT id, finished_at, state = 'won', final_battle
          FROM dd_raids WHERE state IN ('won', 'lost') AND finished_at <= ?1
@@ -614,42 +790,36 @@ fn raids(conn: &Connection, cutoff: i64, hidden: &HashSet<u64>) -> Result<Vec<Ra
     else {
         return Ok(Vec::new());
     };
-    let mut hits = HashMap::<i64, (i64, i64)>::new();
-    if let Some(mut stmt) = optional_table(conn.prepare(
-        "SELECT raid_id, user_id, damage FROM dd_raid_hitters JOIN dd_raids
-         ON dd_raids.id = dd_raid_hitters.raid_id
-         WHERE state IN ('won', 'lost') AND finished_at <= ?1",
-    ))? {
-        let mut rows = stmt.query([cutoff])?;
-        while let Some(row) = rows.next()? {
-            let user = row.get::<_, i64>(1)? as u64;
-            if user != 0 && !hidden.contains(&user) {
-                let (damage, hitters) = hits.entry(row.get(0)?).or_default();
-                *damage += row.get::<_, i64>(2)?;
-                *hitters += 1;
-            }
-        }
-    }
     stmt.query_map([cutoff], |row| {
-        let (damage, hitters) = hits.remove(&row.get(0)?).unwrap_or_default();
+        let RaidActivity {
+            damage,
+            hitters,
+            top_hitters,
+        } = activity.remove(&row.get(0)?).unwrap_or_default();
         Ok(Raid {
             time: row.get(1)?,
             won: row.get(2)?,
             final_battle: row.get(3)?,
             damage,
             hitters,
+            top_hitters,
         })
     })?
     .collect()
 }
 
-fn live_raid(conn: &Connection, now: i64, phase: Phase) -> Result<Option<LiveRaid>> {
+fn live_raid(
+    conn: &Connection,
+    now: i64,
+    phase: Phase,
+    activity: &mut HashMap<i64, RaidActivity>,
+) -> Result<Option<LiveRaid>> {
     if !matches!(phase, Phase::Running | Phase::Final) {
         return Ok(None);
     }
     optional_table(
         conn.query_row(
-            "SELECT hp, max_hp, ends_at, final_battle FROM dd_raids
+            "SELECT hp, max_hp, ends_at, final_battle, id FROM dd_raids
              WHERE state = 'open' AND final_battle = ?1 AND message_id IS NOT NULL
              AND created_at <= ?2 AND ends_at > ?2",
             params![phase == Phase::Final, now],
@@ -659,6 +829,10 @@ fn live_raid(conn: &Connection, now: i64, phase: Phase) -> Result<Option<LiveRai
                     max_hp: row.get(1)?,
                     ends_at: row.get(2)?,
                     final_battle: row.get(3)?,
+                    top_hitters: activity
+                        .remove(&row.get(4)?)
+                        .unwrap_or_default()
+                        .top_hitters,
                 })
             },
         )
@@ -739,23 +913,11 @@ fn next_raid(
 
 fn profile_directory(
     people: &BTreeMap<u64, Person>,
-    leaders: &[Leader],
-    squads: &[Standing],
-    stones: &[Holder],
+    members: &BTreeMap<String, Member>,
 ) -> BTreeMap<String, (String, String)> {
-    let handles: HashSet<_> = leaders
-        .iter()
-        .map(|row| row.handle.as_str())
-        .chain(
-            squads
-                .iter()
-                .flat_map(|squad| squad.members.iter().map(String::as_str)),
-        )
-        .chain(stones.iter().filter_map(|stone| stone.holder.as_deref()))
-        .collect();
     people
         .values()
-        .filter(|person| handles.contains(person.handle.as_str()))
+        .filter(|person| members.contains_key(&person.handle))
         .map(|person| {
             (
                 person.handle.clone(),
@@ -772,18 +934,30 @@ fn project(
     hidden: &HashSet<u64>,
     people: &BTreeMap<u64, Person>,
     public: &[(u64, String)],
+    squads_enabled: bool,
 ) -> Result<Event> {
     let cutoff = now.min(window.end.saturating_sub(1));
     let final_at = doomsday::final_at();
     let phase = doomsday::phase_at(true, window.start, final_at, window.end, now);
     let raids_per_day =
         control::number("VIZIER_DOOMSDAY_RAIDS_PER_DAY", 3).min(RAID_HOURS.len() as u64) as usize;
-    let scores = Scores::read(conn, cutoff, data::today(now), hidden, people)?;
+    let scores = Scores::read(
+        conn,
+        cutoff,
+        data::today(now),
+        hidden,
+        people,
+        squads_enabled,
+    )?;
     let SquadBoard {
         standings: squads,
         days,
         memberships,
-    } = scores.standings(conn, window.clone(), cutoff, people)?;
+    } = if squads_enabled {
+        scores.standings(conn, window.clone(), cutoff, people)?
+    } else {
+        SquadBoard::default()
+    };
 
     let mut members: BTreeMap<_, _> = scores
         .members
@@ -792,25 +966,40 @@ fn project(
         .collect();
     read_cards(conn, cutoff, people, &mut members)?;
     let stones = stone_holders(conn, cutoff, people, &mut members)?;
+    stone_activity(conn, cutoff, people, &mut members)?;
+    let mut activity = raid_activity(conn, cutoff, hidden, people, &mut members)?;
+    for handle in memberships.keys() {
+        members.entry(handle.clone()).or_default();
+    }
     let mut board: Vec<_> = people
         .iter()
-        .filter_map(|(&user, person)| Some((user, &person.handle, members.get(&person.handle)?)))
-        .collect();
-    board.sort_unstable_by_key(|&(user, _, member)| (Reverse(member.score), user));
-    let leaders: Vec<_> = board
-        .into_iter()
-        .take(50)
-        .map(|(_, handle, member)| Leader {
-            handle: handle.clone(),
-            squad: memberships.get(handle).cloned(),
-            score: member.score,
-            today: member.today,
-            daily_points: member.daily_points,
-            cards: member.cards.clone(),
-            snapper: member.snapper,
+        .filter_map(|(&user, person)| {
+            let member = members.get(&person.handle)?;
+            Some((Reverse(member.score), user, &person.handle))
         })
         .collect();
-    let people = profile_directory(people, &leaders, &squads, &stones);
+    board.sort_unstable();
+    let mut leaders = Vec::new();
+    for (index, (_, _, handle)) in board.into_iter().enumerate() {
+        let Some(member) = members.get_mut(handle) else {
+            continue;
+        };
+        member.rank = index + 1;
+        member.recent.sort_by_key(|event| Reverse(event.time));
+        member.recent.truncate(12);
+        if index < 50 {
+            leaders.push(Leader {
+                handle: handle.clone(),
+                squad: memberships.get(handle).cloned(),
+                score: member.score,
+                today: member.today,
+                daily_points: member.daily_points,
+                cards: member.held_cards().cloned().collect(),
+                snapper: member.snapper,
+            });
+        }
+    }
+    let people = profile_directory(people, &members);
 
     Ok(Event {
         updated: now,
@@ -822,12 +1011,13 @@ fn project(
             Phase::Over => "over",
         },
         daily_cap: DAILY_CAP,
-        rules: rules(&window, final_at, raids_per_day),
-        squads,
-        days,
+        rules: rules(&window, final_at, raids_per_day, squads_enabled),
+        squads_enabled,
+        squads: squads_enabled.then_some(squads),
+        days: squads_enabled.then_some(days),
         stones,
-        raids: raids(conn, cutoff, hidden)?,
-        live_raid: live_raid(conn, now, phase)?,
+        raids: raids(conn, cutoff, &mut activity)?,
+        live_raid: live_raid(conn, now, phase, &mut activity)?,
         next_raid: next_raid(conn, &window, final_at, now, raids_per_day)?,
         channels: held_channels(conn, cutoff, public)?,
         leaders,
@@ -843,12 +1033,13 @@ pub(super) fn read(
     hidden: &HashSet<u64>,
     people: &BTreeMap<u64, Person>,
     public: &[(u64, String)],
+    squads_enabled: bool,
 ) -> Result<Option<Event>> {
     let Some(mut conn) = data::readonly(&runtime(workspace), DB_NAME)? else {
         return Ok(None);
     };
     let tx = conn.transaction()?;
-    let event = project(&tx, window, now, hidden, people, public)?;
+    let event = project(&tx, window, now, hidden, people, public, squads_enabled)?;
     tx.commit()?;
     Ok(Some(event))
 }
@@ -917,23 +1108,36 @@ mod tests {
         }
         let hidden = HashSet::from([3]);
         let people = [public_person(1), public_person(2)].into();
-        let event = project(&conn, start..end, end, &hidden, &people, &[]).unwrap();
+        let event = project(&conn, start..end, end, &hidden, &people, &[], true).unwrap();
 
-        assert_eq!(event.squads.len(), 2);
-        let squad = &event.squads[0];
+        let squads = event.squads.as_ref().unwrap();
+        let days = event.days.as_ref().unwrap();
+        assert_eq!(squads.len(), 2);
+        let squad = &squads[0];
         assert_eq!(squad.name, "Nova Crew");
         assert_eq!(squad.score, 330);
         assert_eq!(squad.members, ["member-1"]);
-        assert_eq!(event.squads[1].score, 35);
-        assert_eq!(event.days.len(), 3);
-        assert_eq!(event.days[0].day, "2026-12-12");
-        assert_eq!(event.days[0].scores[&squad.key], 10);
-        assert_eq!(event.days[1].scores[&squad.key], 330);
-        assert_eq!(event.days[2].scores, event.days[1].scores);
+        assert_eq!(squads[1].score, 35);
+        assert_eq!(days.len(), 3);
+        assert_eq!(days[0].day, "2026-12-12");
+        assert_eq!(days[0].scores[&squad.key], 10);
+        assert_eq!(days[1].scores[&squad.key], 330);
+        assert_eq!(days[2].scores, days[1].scores);
         assert_eq!(event.member("member-1").unwrap().score, 80);
         assert_eq!(event.member("member-2").unwrap().score, 35);
         assert!(event.member("member-3").is_none());
         assert_eq!(event.leaders.len(), 2);
+
+        let solo = project(&conn, start..end, end, &hidden, &people, &[], false).unwrap();
+        assert_eq!(solo.member("member-1").unwrap().score, 80);
+        let solo = serde_json::to_value(solo).unwrap();
+        assert_eq!(solo["squads_enabled"], false);
+        assert!(solo.get("squads").is_none());
+        assert!(solo.get("days").is_none());
+        assert!(solo["rules"].get("squad_size").is_none());
+        assert!(solo["leaders"][0].get("squad").is_none());
+        assert!(!solo.to_string().contains("Squads open"));
+        assert!(!solo.to_string().contains("Nova Crew"));
     }
 
     #[test]
@@ -971,7 +1175,7 @@ mod tests {
             )
             .unwrap();
         }
-        let event = project(&conn, start..end, now, &HashSet::new(), &people, &[]).unwrap();
+        let event = project(&conn, start..end, now, &HashSet::new(), &people, &[], false).unwrap();
         let member = event.member("member-1").unwrap();
         assert_eq!(
             (member.score, member.today, member.daily_points),
@@ -995,8 +1199,9 @@ mod tests {
         assert_eq!(event.leaders.len(), 50);
         assert_eq!(event.leaders.first().unwrap().handle, "member-1");
         assert_eq!(event.leaders.last().unwrap().handle, "member-50");
-        assert!(!event.people.contains_key("member-55"));
-        assert!(event.member("member-55").is_some());
+        assert_eq!(event.people.len(), 55);
+        assert!(event.people.contains_key("member-55"));
+        assert_eq!(event.member("member-55").unwrap().rank, 55);
     }
 
     #[test]
@@ -1049,6 +1254,7 @@ mod tests {
             &HashSet::from([2]),
             &[public_person(1)].into(),
             &[],
+            false,
         )
         .unwrap();
         assert_eq!(event.stones[0].holder.as_deref(), Some("member-1"));
@@ -1059,13 +1265,79 @@ mod tests {
         assert!(event.stones[1].holding.points.is_none());
         let member = event.member("member-1").unwrap();
         assert!(member.snapper);
-        assert_eq!(member.cards.len(), 2);
-        assert_eq!(member.cards[0].effect, Joker::MummyKaPhone.effect());
-        assert_eq!(member.cards[1].key, Joker::JioNetworkDown.key());
+        assert_eq!(member.snaps, 2);
+        assert_eq!(member.cards.len(), 4);
+        assert_eq!(member.cards[0].card.effect, Joker::MummyKaPhone.effect());
+        assert_eq!(member.cards[1].card.key, Joker::JioNetworkDown.key());
+        assert_eq!(member.cards[2].card.key, Joker::ChaiBreak.key());
+        assert!(member.cards[2].used);
+        assert!(member.cards[3].used);
+        assert!(!member.cards[0].used);
         assert_eq!(member.stones.len(), 1);
         assert_eq!(event.leaders[0].cards.len(), 2);
         assert!(event.leaders[0].snapper);
         assert!(event.member("member-2").is_none());
+        assert_eq!(member.recent[0].kind, "stone_defend");
+        assert_eq!(member.recent[1].kind, "stone_steal");
+        assert_eq!(member.recent[2].kind, "stone_claim");
+    }
+
+    #[test]
+    fn doomsday_stats_finds_players_with_no_ledger_rows() {
+        let conn = doomsday::memory();
+        let start = at("2026-12-12 20:00");
+        let now = start + 360;
+        let end = at("2027-01-01 00:00");
+        conn.execute(
+            "INSERT INTO dd_raids
+             (id,slot,guild_id,channel_id,message_id,created_at,launch_by,ends_at,hp,max_hp,final_battle)
+             VALUES (1,1,1,2,3,?1,?1,?2+30,100,120,0)",
+            params![start, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO dd_raid_hitters (raid_id,user_id,name,damage,last_hit_ms,power_used)
+             VALUES (1,1,'Raid hitter',20,?1*1000,0)",
+            [now - 1],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO dd_stone_round
+             (channel_id,stone,riddle,started_at,closed_at,challenger,holder,first_correct_by,
+              first_correct_at_ms,winner)
+             VALUES (99,'mind','riddle',?1-40,?1,2,3,4,(?1-2)*1000,2),
+                    (99,NULL,'riddle',?1-20,?1+1,NULL,NULL,7,(?1+1)*1000,7)",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO dd_cards (user_id,card,got_ts,used_ts)
+             VALUES (5,'chai_break',?1-10,?1-1), (8,'chai_break',?1+1,NULL)",
+            [now],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO dd_snaps (user_id,ts) VALUES (6,?1)", [now])
+            .unwrap();
+
+        let people = (1..=9).map(public_person).collect();
+        let event = project(&conn, start..end, now, &HashSet::new(), &people, &[], false).unwrap();
+        assert_eq!(event.people.len(), 6);
+        let recent = &event.member("member-1").unwrap().recent[0];
+        assert_eq!(
+            (recent.kind, recent.time, recent.damage),
+            ("raid_hit", now - 1, Some(20))
+        );
+        let live = event.live_raid.as_ref().unwrap();
+        assert_eq!(live.top_hitters[0].handle, "member-1");
+        assert_eq!(
+            event.member("member-2").unwrap().recent[0].kind,
+            "stone_steal"
+        );
+        assert!(event.member("member-5").unwrap().cards[0].used);
+        assert_eq!(event.member("member-6").unwrap().snaps, 1);
+        for user in 7..=9 {
+            assert!(event.member(&format!("member-{user}")).is_none());
+        }
     }
 
     #[test]
@@ -1093,16 +1365,21 @@ mod tests {
             params![evening, start, start + 360],
         )
         .unwrap();
-        let live = live_raid(&conn, start + 1, Phase::Running)
+        let mut activity = HashMap::new();
+        let live = live_raid(&conn, start + 1, Phase::Running, &mut activity)
             .unwrap()
             .unwrap();
         assert_eq!((live.hp, live.max_hp), (450, 600));
         assert!(
-            live_raid(&conn, start + 360, Phase::Running)
+            live_raid(&conn, start + 360, Phase::Running, &mut activity)
                 .unwrap()
                 .is_none()
         );
-        assert!(live_raid(&conn, start + 1, Phase::Final).unwrap().is_none());
+        assert!(
+            live_raid(&conn, start + 1, Phase::Final, &mut activity)
+                .unwrap()
+                .is_none()
+        );
         for now in [start + 1, tonight + 2 * HOUR + 60] {
             assert_eq!(
                 next_raid(&conn, &window, final_at, now, 3).unwrap(),
@@ -1144,18 +1421,27 @@ mod tests {
                 starts,
                 &HashSet::new(),
                 &people,
-                &[]
+                &[],
+                false,
             )
             .unwrap()
             .is_none()
         );
         std::fs::create_dir(&path).unwrap();
         let db = Connection::open(path.join(DB_NAME)).unwrap();
-        let event = read(workspace, window, starts, &HashSet::new(), &people, &[])
-            .unwrap()
-            .unwrap();
-        assert!(event.squads.is_empty());
-        assert!(event.days.is_empty());
+        let event = read(
+            workspace,
+            window,
+            starts,
+            &HashSet::new(),
+            &people,
+            &[],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(event.squads.is_none());
+        assert!(event.days.is_none());
         assert_eq!(event.stones.len(), 6);
         assert!(event.stones.iter().all(|stone| stone.holder.is_none()));
         assert!(event.channels.is_empty());

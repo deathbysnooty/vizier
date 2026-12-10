@@ -371,6 +371,308 @@
 .dd-person-stones { display: grid; gap: .35rem; }
 .dd-person-stones li { padding: .36rem .55rem; border: 1px solid var(--dd-line); border-radius: .4rem; }
 
+.dd-search.member-search {
+  --surface: #241a35;
+  --line: #796195;
+  --ink: var(--dd-ink);
+  --muted: var(--dd-muted);
+  --accent: var(--dd-gold);
+  --accent-tint: #452f62;
+  --shadow: 0 .55rem 1.4rem #0b0719ac;
+  width: min(100%, 28rem);
+}
+.dd-search .member-results button {
+  justify-content: center;
+  min-height: 2.75rem;
+}
+
+.dd-profile,
+.dd-profile-body,
+.dd-profile-detail {
+  display: grid;
+  align-items: start;
+  gap: .8rem;
+  min-width: 0;
+}
+
+.dd-profile-nav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .45rem .75rem;
+}
+.dd-profile-back {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.75rem;
+  color: var(--dd-violet);
+  font-size: .88rem;
+  font-weight: 720;
+}
+.dd-profile-back:hover { color: var(--dd-gold); }
+
+.dd-profile-hero {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  gap: .95rem;
+  min-width: 0;
+  padding: clamp(.85rem, 3vw, 1.65rem);
+  border: 1px solid #bb91e6;
+  border-bottom: .28rem solid #69409a;
+  border-radius: .68rem .68rem .45rem .45rem;
+  background: linear-gradient(115deg, #25173b 10%, #3e245b 64%, #4d2a6a);
+  overflow: hidden;
+}
+.dd-profile-hero::before {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  background:
+    radial-gradient(circle, #fff6fd76 1px, transparent 1.35px) 0 0 / 7px 7px,
+    repeating-conic-gradient(from 84deg at 80% 25%, #30144266 0 12deg, transparent 12deg 24deg);
+  mask-image: linear-gradient(138deg, transparent 20%, #000 85%);
+  opacity: .47;
+  content: '';
+  pointer-events: none;
+}
+.dd-profile-identity {
+  display: flex;
+  gap: clamp(.65rem, 3vw, 1.25rem);
+  align-items: center;
+  min-width: 0;
+}
+.dd-profile-identity .avatar {
+  width: clamp(3.65rem, 12vw, 6rem);
+  height: auto;
+  aspect-ratio: 1;
+  border: .18rem solid var(--dd-gold);
+  box-shadow: .22rem .3rem 0 #1a1028;
+  background: #573981;
+  color: var(--dd-ink);
+  font-size: clamp(1.45rem, 6vw, 2.85rem);
+}
+.dd-profile-name { min-width: 0; }
+.dd-dashboard .dd-profile-name h2 {
+  color: #fff1cf;
+  font-size: clamp(1.8rem, 6.2vw, 3.7rem);
+  font-weight: 900;
+  line-height: 1.01;
+  letter-spacing: -.06em;
+  text-shadow: .045em .065em 0 #190e29;
+  overflow-wrap: anywhere;
+}
+.dd-profile-name .dd-snapper {
+  margin-top: .45rem;
+  padding: .13rem .45rem;
+  font-size: .74rem;
+}
+.dd-profile-stats {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: .45rem;
+}
+.dd-profile-stat {
+  display: grid;
+  align-content: center;
+  min-width: 0;
+  padding: .45rem .65rem;
+  border: 1px solid #9371a9;
+  border-radius: .38rem;
+  background: #22162fef;
+}
+.dd-profile-stat > span {
+  color: #e2cbed;
+  font-size: .73rem;
+  font-weight: 670;
+}
+.dd-profile-stat > strong {
+  color: var(--dd-gold);
+  font-size: clamp(1.32rem, 5vw, 2.15rem);
+  font-weight: 850;
+  line-height: 1.14;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -.035em;
+  overflow-wrap: anywhere;
+}
+.dd-profile-cap { grid-column: 1 / -1; }
+.dd-profile-cap > :first-child { margin-bottom: .2rem; }
+.dd-profile-cap .dd-cap { gap: .55rem; }
+.dd-profile-cap .dd-cap small { color: var(--dd-ink); font-size: .78rem; }
+.dd-profile-cap .dd-meter--cap {
+  --dd-track: #1d142b;
+  --dd-meter: repeating-linear-gradient(120deg, transparent 0 9px, #46265d42 9px 13px), linear-gradient(90deg, #a584ff, #f2b8ff);
+  height: .65rem;
+  outline: 1px solid #9d7cbc;
+}
+
+.dd-profile-shelf {
+  background: linear-gradient(170deg, #2b2040, var(--dd-panel) 70%);
+  border-top-color: #7a6399;
+}
+.dd-profile-shelf > .dd-panel-head { margin-bottom: .85rem; }
+.dd-profile-stones {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: .33rem;
+}
+.dd-profile-stone {
+  --dd-stone: var(--dd-violet);
+  display: grid;
+  justify-items: center;
+  align-content: start;
+  min-width: 0;
+  padding: .5rem .1rem;
+  border: 1px solid #4b3a60;
+  border-bottom-width: .18rem;
+  border-radius: .35rem;
+  background: #1c1429;
+  text-align: center;
+}
+.dd-profile-stone--held {
+  border-color: color-mix(in srgb, var(--dd-stone) 52%, #705380);
+  background: radial-gradient(ellipse at 50% 40%, color-mix(in srgb, var(--dd-stone) 29%, #241630), #231832 75%);
+}
+.dd-profile-gem {
+  display: grid;
+  place-items: center;
+  width: clamp(2.25rem, 9vw, 3.45rem);
+  height: auto;
+  aspect-ratio: 1;
+  margin-bottom: .36rem;
+  border: 1px solid #694d80;
+  border-radius: 50%;
+  background: #100b1b;
+  box-shadow: inset 0 .13rem .34rem #05030b;
+}
+.dd-profile-gem::before {
+  width: 51%;
+  height: 67%;
+  clip-path: polygon(50% 0, 88% 18%, 100% 52%, 72% 86%, 49% 100%, 16% 82%, 0 51%, 12% 21%);
+  background: linear-gradient(150deg, #2f233e, #080612 36% 70%, #281d36);
+  content: '';
+}
+.dd-profile-stone--held .dd-profile-gem {
+  border-color: color-mix(in srgb, var(--dd-stone) 72%, #b89cbd);
+  background: color-mix(in srgb, var(--dd-stone) 26%, #1d122b);
+  box-shadow: 0 0 .84rem color-mix(in srgb, var(--dd-stone) 66%, transparent), inset 0 0 .55rem #100a1b80;
+}
+.dd-profile-stone--held .dd-profile-gem::before {
+  background:
+    linear-gradient(134deg, #fffd 0 22%, #fffa 23% 36%, transparent 37% 59%, #2a0a5059 60% 71%, transparent 72%),
+    linear-gradient(48deg, #21092e77 0 19%, transparent 20% 52%, #fff8 53% 63%, transparent 64%),
+    var(--dd-stone);
+}
+.dd-profile-stone strong { font-size: .82rem; line-height: 1.18; overflow-wrap: anywhere; }
+.dd-profile-stone small { margin-top: .19rem; color: var(--dd-muted); font-size: .69rem; line-height: 1.2; }
+
+.dd-profile-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 7rem), 1fr));
+  gap: .5rem;
+}
+.dd-profile-card {
+  --dd-card-color: #a28cfa;
+  --dd-card-accent: #d9c9ff;
+  display: grid;
+  grid-template-rows: auto auto 1fr auto;
+  gap: .38rem;
+  min-width: 0;
+  max-width: 15rem;
+  padding: .38rem .38rem .55rem;
+  border: 1px solid var(--dd-card-color);
+  border-bottom-width: .2rem;
+  border-radius: .55rem;
+  background: #261b38;
+}
+.dd-profile-card:where(:nth-child(4n + 2)) { --dd-card-color: #e5a167; --dd-card-accent: #ffe0a2; }
+.dd-profile-card:where(:nth-child(4n + 3)) { --dd-card-color: #79c5b7; --dd-card-accent: #bcf0ce; }
+.dd-profile-card:where(:nth-child(4n + 4)) { --dd-card-color: #ec95b6; --dd-card-accent: #ffcce3; }
+.dd-profile-card--used { --dd-card-color: #786c94; --dd-card-accent: #d9cce9; }
+.dd-profile-card-art {
+  display: grid;
+  place-items: center;
+  min-height: 3.5rem;
+  border: 1px solid color-mix(in srgb, var(--dd-card-color) 54%, #251633);
+  border-radius: .3rem;
+  background:
+    radial-gradient(circle, #160b2e66 1px, transparent 1.35px) 0 0 / 5px 5px,
+    repeating-conic-gradient(from -9deg at center, #fff2 0 12deg, transparent 12deg 25deg),
+    radial-gradient(ellipse, var(--dd-card-accent), color-mix(in srgb, var(--dd-card-color) 54%, #2e1a40));
+  font-size: clamp(1.75rem, 6vw, 2.55rem);
+  line-height: 1;
+  text-shadow: .08em .1em 0 #20103084;
+}
+.dd-profile-card > strong,
+.dd-profile-card > p,
+.dd-profile-card .dd-profile-card-status { margin-inline: .18rem; overflow-wrap: anywhere; }
+.dd-profile-card > strong { color: var(--dd-card-accent); font-size: .87rem; line-height: 1.16; }
+.dd-profile-card > p { color: var(--dd-muted); font-size: .74rem; line-height: 1.35; }
+.dd-profile-card-status {
+  justify-self: start;
+  padding: .12rem .42rem;
+  border: 1px solid var(--dd-card-color);
+  border-radius: 99rem;
+  color: var(--dd-card-accent);
+  font-size: .68rem;
+  font-weight: 700;
+}
+
+.dd-profile-bars { display: grid; gap: .55rem; }
+.dd-profile-bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: .17rem .55rem;
+  font-size: .85rem;
+}
+.dd-profile-bar > span { overflow-wrap: anywhere; }
+.dd-profile-bar > strong { color: var(--dd-mint); font-variant-numeric: tabular-nums; }
+.dd-profile-bar--loss > strong { color: var(--dd-rose); }
+.dd-profile-bar-track {
+  display: block;
+  grid-column: 1 / -1;
+  height: .39rem;
+  border-radius: 99rem;
+  background: #120e1b;
+  overflow: hidden;
+}
+.dd-profile-bar-track > i {
+  display: block;
+  width: var(--dd-fill);
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #619caa, var(--dd-mint));
+}
+.dd-profile-bar--loss .dd-profile-bar-track > i { background: linear-gradient(90deg, #a55194, var(--dd-rose)); }
+.dd-profile-events { display: grid; gap: .49rem; }
+.dd-profile-events li {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: .1rem .55rem;
+  padding: 0 0 .49rem .55rem;
+  border-bottom: 1px solid var(--dd-line);
+  border-left: .16rem solid #9471ba;
+  font-size: .84rem;
+}
+.dd-profile-events li:last-child { padding-bottom: 0; border-bottom: 0; }
+.dd-profile-events time { color: var(--dd-muted); font-size: .73rem; }
+
+.dd-panel .dd-raid-hitters { margin-top: .35rem; }
+.dd-panel .dd-raid-hitters li {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: .3rem .55rem;
+  padding: .2rem 0;
+  border-bottom: 0;
+  font-size: .8rem;
+}
+.dd-raid-hitters .dd-link { min-height: 1.8rem; }
+
 #dd-rules, #dd-standings { scroll-margin-top: 1rem; }
 
 @media (max-width: 35rem) {
@@ -382,8 +684,20 @@
   .dd-panel { padding: 1rem; }
   .dd-tactics, .dd-standings { grid-template-columns: minmax(0, .88fr) minmax(0, 1.12fr); }
   .dd-standings { grid-template-columns: minmax(0, 1.2fr) minmax(0, .8fr); }
+  .dd-standings--solo { grid-template-columns: minmax(0, 1fr); }
   .dd-today { width: 7rem; }
   .dd-solo td + td, .dd-solo th + th { padding-left: .75rem; }
+  .dd-profile, .dd-profile-body, .dd-profile-detail { gap: 1rem; }
+  .dd-profile-hero { grid-template-columns: minmax(0, 1.1fr) minmax(0, .9fr); align-items: center; }
+  .dd-profile-identity { grid-row: span 2; }
+  .dd-profile-cap { grid-column: 2; }
+  .dd-profile-stones { grid-template-columns: repeat(6, minmax(0, 1fr)); gap: .56rem; }
+  .dd-profile-stone { padding-block: .7rem; }
+  .dd-profile-cards { grid-template-columns: repeat(auto-fill, minmax(min(100%, 9rem), 1fr)); gap: .68rem; }
+  .dd-profile-card { padding: .5rem .5rem .7rem; }
+  .dd-profile-card-art { min-height: 4.4rem; }
+  .dd-profile-detail { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .dd-profile-detail > :only-child { grid-column: 1 / -1; }
 }
 
 @media (min-width: 62rem) {

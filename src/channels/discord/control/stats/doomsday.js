@@ -22,6 +22,12 @@ function anchor(label, href) {
   return link;
 }
 
+const dashboardUrl = '/stats?view=doomsday';
+
+function playerUrl(handle) {
+  return dashboardUrl + '&player=' + encodeURIComponent(handle);
+}
+
 function panel(title, note) {
   const section = node('section', 'dd-panel');
   const heading = node('div', 'dd-panel-head');
@@ -54,8 +60,8 @@ function chip(name, color, className = '') {
   return label;
 }
 
-function snapperBadge() {
-  return node('span', 'dd-snapper', '✦ Snapper');
+function snapperBadge(snaps) {
+  return node('span', 'dd-snapper', snaps > 1 ? '✦ Snapper ×' + number.format(snaps) : '✦ Snapper');
 }
 
 function copy(label) {
@@ -78,7 +84,19 @@ function raidWindow(raid) {
   return first + ' · ' + time.format(start) + ' to ' + endLabel + ' IST';
 }
 
-function raidPanel({live_raid: live, next_raid: next}) {
+function raidHitters(hitters, memberLink, context) {
+  if (!hitters.length) return null;
+  const list = node('ul', 'dd-raid-hitters');
+  list.setAttribute('aria-label', 'Top raid hitters');
+  for (const {handle, damage} of hitters) {
+    const item = node('li');
+    item.append(memberLink(handle, context, true), node('strong', 'dd-number', number.format(damage) + ' dmg'));
+    list.append(item);
+  }
+  return list;
+}
+
+function raidPanel({live_raid: live, next_raid: next}, memberLink) {
   const section = panel(live?.final ? 'Final Battle' : 'Doom’s raid');
   const details = node('div', 'dd-raid-detail');
   if (live) {
@@ -88,6 +106,8 @@ function raidPanel({live_raid: live, next_raid: next}) {
     const closes = node('p', 'dd-note dd-raid-closes');
     closes.append('Ends ', dateTime(live.ends_at), ' IST');
     details.append(status, meter(live.hp, live.max_hp, 'Doom’s remaining HP', 'hp'), closes);
+    const hitters = raidHitters(live.top_hitters, memberLink, 'live-raid');
+    if (hitters) details.append(hitters);
   } else {
     details.append(copy('No raid open right now.'));
   }
@@ -186,7 +206,7 @@ function leaderCards(leader, expanded) {
   return details;
 }
 
-function soloPanel({leaders, squads, daily_cap: cap}, memberLink, previous) {
+function soloPanel({leaders, squads_enabled: squadsEnabled, squads = [], daily_cap: cap}, memberLink, previous) {
   const section = panel('Solo leaderboard', leaders.length ? `Top ${leaders.length} · ranked by total` : undefined);
   if (!leaders.length) {
     section.append(copy('Solo scores will appear here.'));
@@ -216,7 +236,7 @@ function soloPanel({leaders, squads, daily_cap: cap}, memberLink, previous) {
     player.className = 'dd-player';
     player.append(memberLink(handle, 'solo', true));
     const badges = node('div', 'dd-player-badges');
-    const team = squadByKey.get(squad);
+    const team = squadsEnabled && squadByKey.get(squad);
     if (team) badges.append(chip(team.name, team.color));
     if (snapper) badges.append(snapperBadge());
     if (badges.childElementCount) player.append(badges);
@@ -267,7 +287,7 @@ function squadPanel(squads, memberLink) {
   return section;
 }
 
-function raidHistory(raids) {
+function raidHistory(raids, memberLink) {
   const list = node('ul', 'dd-raid-history');
   for (const raid of raids) {
     const row = node('li');
@@ -277,6 +297,8 @@ function raidHistory(raids) {
     const details = number.format(raid.damage) + ' damage · ' + number.format(raid.hitters) + hitters;
     const caption = (raid.final ? 'Final Battle · ' : '') + details;
     row.append(heading, node('p', 'dd-note', caption));
+    const topHitters = raidHitters(raid.top_hitters, memberLink, 'raid-' + raid.time);
+    if (topHitters) row.append(topHitters);
     list.append(row);
   }
   return list;
@@ -294,7 +316,7 @@ function historyPanel(title) {
 
 function refreshHeld(root, now) {
   for (const label of root.querySelectorAll('[data-dd-held-since]')) {
-    const elapsed = 'Held ' + formatHeldFor(now, Number(label.dataset.ddHeldSince));
+    const elapsed = 'Held for ' + formatHeldFor(now, Number(label.dataset.ddHeldSince));
     if (elapsed !== label.textContent) label.textContent = elapsed;
   }
 }
@@ -352,7 +374,137 @@ export function renderDoomsdayPerson(details) {
   return section;
 }
 
-export function createDoomsday(root, {personLink, squadHistory}) {
+function profileStoneShelf(stones, heldStones) {
+  const section = panel('Stones', heldStones.length + ' of ' + stones.length + ' held');
+  section.classList.add('dd-profile-shelf');
+  const holding = new Map(heldStones.map(stone => [stone.name, stone]));
+  const list = node('ul', 'dd-profile-stones');
+  for (const stone of stones) {
+    const owned = holding.get(stone.name);
+    const cell = node('li', 'dd-profile-stone' + (owned ? ' dd-profile-stone--held' : ''));
+    cell.style.setProperty('--dd-stone', stone.color);
+    const gem = node('span', 'dd-profile-gem');
+    gem.setAttribute('aria-hidden', 'true');
+    const status = node('small', '', owned ? 'Held' : 'Empty');
+    if (Number.isFinite(owned?.held_since)) status.dataset.ddHeldSince = owned.held_since;
+    cell.append(gem, node('strong', '', stone.name.replace(/ Stone$/, '')), status);
+    list.append(cell);
+  }
+  section.append(list);
+  return section;
+}
+
+function profileCardShelf(cards) {
+  const section = panel('Cards', cards.length ? number.format(cards.length) + ' collected' : undefined);
+  section.classList.add('dd-profile-shelf');
+  if (!cards.length) {
+    section.append(copy('No Joker cards collected yet.'));
+    return section;
+  }
+  const list = node('ul', 'dd-profile-cards');
+  for (const card of cards) {
+    const item = node('li', 'dd-profile-card' + (card.used ? ' dd-profile-card--used' : ''));
+    const art = node('span', 'dd-profile-card-art', card.emoji);
+    art.setAttribute('aria-hidden', 'true');
+    item.append(art, node('strong', '', card.name), node('p', '', card.effect),
+      node('small', 'dd-profile-card-status', card.used ? 'Used' : 'Unused'));
+    list.append(item);
+  }
+  section.append(list);
+  return section;
+}
+
+function profileBreakdown(breakdown) {
+  const section = panel('Points breakdown');
+  if (!breakdown.length) {
+    section.append(copy('No points earned yet.'));
+    return section;
+  }
+  const maximum = Math.max(1, ...breakdown.map(entry => Math.abs(entry.points)));
+  const bars = node('ul', 'dd-profile-bars');
+  for (const entry of breakdown) {
+    const row = node('li', 'dd-profile-bar' + (entry.points < 0 ? ' dd-profile-bar--loss' : ''));
+    const track = node('span', 'dd-profile-bar-track');
+    track.setAttribute('aria-hidden', 'true');
+    const fill = node('i');
+    fill.style.setProperty('--dd-fill', 100 * Math.abs(entry.points) / maximum + '%');
+    track.append(fill);
+    row.append(node('span', '', entry.label), node('strong', 'dd-number', number.format(entry.points)), track);
+    bars.append(row);
+  }
+  section.append(bars);
+  return section;
+}
+
+function profileRecent(events) {
+  const section = panel('Recent activity');
+  const list = node('ol', 'dd-profile-events');
+  for (const event of events) {
+    const item = node('li');
+    const text = Number.isFinite(event.damage) ? event.label + ' · ' + number.format(event.damage) + ' dmg' : event.label;
+    item.append(node('span', '', text), dateTime(event.time));
+    list.append(item);
+  }
+  section.append(list);
+  return section;
+}
+
+function playerCollection(details, name, avatar, stones, cap, badge) {
+  const collection = document.createDocumentFragment();
+  const hero = node('header', 'dd-profile-hero');
+  const identity = node('div', 'dd-profile-identity');
+  const title = node('div', 'dd-profile-name');
+  title.append(node('h2', '', name));
+  if (details.snapper) title.append(snapperBadge(details.snaps));
+  identity.append(badge(name, avatar), title);
+
+  const stats = node('div', 'dd-profile-stats');
+  const rank = details.rank > 0 ? '#' + number.format(details.rank) : 'Unranked';
+  for (const [label, value] of [['Rank', rank], ['Total points', number.format(details.score)]]) {
+    const stat = node('div', 'dd-profile-stat');
+    stat.append(node('span', '', label), node('strong', 'dd-number', value));
+    stats.append(stat);
+  }
+  const capBox = node('div', 'dd-profile-cap');
+  capBox.append(node('h3', '', 'Today’s cap'), capMeter(details.daily_points, cap));
+  hero.append(identity, stats, capBox);
+
+  const detail = node('div', 'dd-profile-detail');
+  detail.append(profileBreakdown(details.breakdown));
+  if (details.recent.length) detail.append(profileRecent(details.recent));
+  collection.append(hero, profileStoneShelf(stones, details.stones), profileCardShelf(details.cards), detail);
+  return collection;
+}
+
+function playerSearch(searchIcon) {
+  const wrapper = node('div', 'member-search dd-search');
+  const label = node('label', 'visually-hidden', 'Find a Doomsday player');
+  const input = node('input');
+  input.id = 'dd-player-query';
+  label.htmlFor = input.id;
+  input.type = 'search';
+  input.placeholder = 'Find a Doomsday player';
+  input.autocomplete = 'off';
+  input.maxLength = 100;
+  input.setAttribute('role', 'combobox');
+  input.setAttribute('aria-autocomplete', 'list');
+  input.setAttribute('aria-expanded', 'false');
+  const results = node('div', 'member-results');
+  results.hidden = true;
+  const options = node('div');
+  options.id = 'dd-player-options';
+  options.setAttribute('role', 'listbox');
+  options.setAttribute('aria-label', 'Matching Doomsday players');
+  input.setAttribute('aria-controls', options.id);
+  results.append(options);
+  const status = node('p', 'visually-hidden');
+  status.setAttribute('role', 'status');
+  wrapper.append(label, searchIcon.cloneNode(true), input, results, status);
+  wrapper.hidden = true;
+  return wrapper;
+}
+
+export function createDoomsday(root, {personLink, squadHistory, badge, searchIcon, createSearch}) {
   root.classList.add('dd-dashboard');
 
   const hero = node('header', 'dd-hero');
@@ -367,6 +519,20 @@ export function createDoomsday(root, {personLink, squadHistory}) {
   links.hidden = true;
   heroFooter.append(freshness, links);
   hero.append(heroTitle, heroFooter);
+
+  const searchBar = playerSearch(searchIcon);
+  const search = createSearch(searchBar, (handle) => memberLink(handle, 'search', true));
+  const profile = node('section', 'dd-profile');
+  profile.hidden = true;
+  profile.tabIndex = -1;
+  profile.setAttribute('aria-label', 'Doomsday player profile');
+  const profileNav = node('nav', 'dd-profile-nav');
+  profileNav.setAttribute('aria-label', 'Player profile navigation');
+  const back = anchor('← Back to Doomsday', dashboardUrl);
+  back.classList.add('dd-profile-back');
+  profileNav.append(back);
+  const profileBody = node('div', 'dd-profile-body');
+  profile.append(profileNav, profileBody);
 
   const notice = node('div', 'dd-panel dd-load');
   const message = node('p', '', 'Loading live scores…');
@@ -395,15 +561,20 @@ export function createDoomsday(root, {personLink, squadHistory}) {
   const squad = node('div');
   const historicalSquads = historyPanel('Squad score history');
   const historicalRaids = historyPanel('Raid results');
-  side.append(squad, historicalSquads.details, historicalRaids.details);
+  historicalRaids.details.open = true;
+  side.append(historicalRaids.details);
   standings.append(solo, side);
   standings.hidden = true;
-  root.replaceChildren(hero, notice, tactics, rules, standings);
+  root.replaceChildren(hero, searchBar, notice, profile, tactics, rules, standings);
 
   let active = false;
   let poll;
   let clock;
   let request;
+  let profileRequest;
+  let selectedHandle;
+  let profileLoaded = false;
+  let peopleSignature;
   let people;
   let snapshot;
   let pauseRace;
@@ -429,16 +600,114 @@ export function createDoomsday(root, {personLink, squadHistory}) {
     }
   }
 
+  function useTabNavigation(link, handle) {
+    link.addEventListener('click', event => {
+      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey ||
+          event.shiftKey || event.altKey || location.pathname !== '/stats') return;
+      event.preventDefault();
+      if (selectedHandle !== handle) history.pushState(null, '', link.href);
+      syncPlayer(true);
+    });
+  }
+
   function memberLink(handle, context, withAvatar) {
     const [name, avatar] = people[handle] || ['Member'];
     const link = personLink(handle, name, withAvatar ? avatar || '' : undefined);
+    link.href = playerUrl(handle);
     link.classList.add('dd-link');
     link.dataset.ddFocus = context + '-' + handle;
+    useTabNavigation(link, handle);
     return link;
   }
 
+  function stopProfileRequest() {
+    profileRequest?.abort();
+    profileRequest = undefined;
+  }
+
+  function showProfileMessage(text, retryable = false) {
+    const status = node('p', '', text);
+    status.setAttribute('role', 'status');
+    const box = node('div', 'dd-panel dd-load');
+    box.append(status);
+    if (retryable) {
+      const button = node('button', 'dd-button', 'Try again');
+      button.type = 'button';
+      button.addEventListener('click', loadProfile);
+      box.append(button);
+    }
+    profileBody.replaceChildren(box);
+    signatures.delete(profileBody);
+  }
+
+  async function loadProfile() {
+    const handle = selectedHandle;
+    if (!active || document.hidden || !handle || !Object.hasOwn(people, handle) || profileRequest) return;
+    const controller = new AbortController();
+    profileRequest = controller;
+    const deadline = window.setTimeout(() => controller.abort(), 15_000);
+    try {
+      const response = await fetch('/stats/api/doomsday/player/' + encodeURIComponent(handle) + '.json', {
+        cache: 'no-store', credentials: 'omit', signal: controller.signal
+      });
+      if (profileRequest !== controller) return;
+      if (response.status === 404) {
+        profileLoaded = false;
+        showProfileMessage('Player profile not found.');
+        return;
+      }
+      if (!response.ok) throw new Error('Doomsday player response ' + response.status);
+      const details = await response.json();
+      if (profileRequest !== controller) return;
+      const summary = people[handle];
+      const stones = snapshot.stones.map(({name, color}) => ({name, color}));
+      const cap = snapshot.daily_cap;
+      updateRegion(profileBody, [details, summary, stones, cap], () => playerCollection(details, ...summary, stones, cap, badge));
+      profileLoaded = true;
+      refreshHeld(profile, eventNow());
+    } catch {
+      if (profileRequest === controller && !profileLoaded) {
+        showProfileMessage('Player stats are temporarily unavailable.', true);
+      }
+    } finally {
+      window.clearTimeout(deadline);
+      if (profileRequest === controller) profileRequest = undefined;
+    }
+  }
+
+  function syncPlayer(focus = false) {
+    if (!snapshot) return;
+    const handle = new URLSearchParams(location.search).get('player');
+    const open = handle !== null;
+    if (selectedHandle !== handle) {
+      stopProfileRequest();
+      profileLoaded = false;
+      selectedHandle = handle;
+      if (open) showProfileMessage('Loading player stats…');
+    }
+    profile.hidden = !open;
+    tactics.hidden = open;
+    rules.hidden = open;
+    standings.hidden = open;
+    links.hidden = open;
+    if (open) {
+      if (Object.hasOwn(people, handle)) loadProfile();
+      else {
+        stopProfileRequest();
+        profileLoaded = false;
+        showProfileMessage('Player profile not found.');
+      }
+    }
+    if (focus) {
+      search.clear();
+      const target = open ? profile : hero;
+      root.scrollIntoView({block: 'start'});
+      target.focus({preventScroll: true});
+    }
+  }
+
   function refreshSquadHistory() {
-    if (!squadHistory || !snapshot) return;
+    if (!squadHistory || !snapshot?.squads_enabled) return;
     const {details, body} = historicalSquads;
     if (details.open && body.childElementCount) return;
     details.hidden = !snapshot.squads.length || snapshot.days.length < 2;
@@ -452,25 +721,41 @@ export function createDoomsday(root, {personLink, squadHistory}) {
   }
 
   function render(data) {
-    const firstRender = tactics.hidden;
+    const firstRender = notice.hidden === false;
     people = data.people;
+    const directory = JSON.stringify(people);
+    if (directory !== peopleSignature) {
+      search.update(people);
+      peopleSignature = directory;
+    }
+    searchBar.hidden = false;
     state.textContent = phases[data.phase] || 'Doomsday';
     state.classList.toggle('dd-state--live', data.phase === 'running' || data.phase === 'final');
-    updateRegion(raid, [data.live_raid, data.next_raid], () => raidPanel(data));
+    updateRegion(raid, [data.live_raid, data.next_raid, people], () => raidPanel(data, memberLink));
     updateRegion(channels, data.channels, () => channelsPanel(data.channels));
     updateRegion(stones, [data.stones, people], () => stonesPanel(data.stones, memberLink));
-    renderDoomsdayRules(rules, data.rules);
-    updateRegion(solo, [data.leaders, data.squads, data.daily_cap, people], () => soloPanel(data, memberLink, solo));
-    updateRegion(squad, [data.squads, people], () => squadPanel(data.squads, memberLink));
-    updateRegion(historicalRaids.body, data.raids, () => raidHistory(data.raids));
+    renderDoomsdayRules(rules, data.rules, data.squads_enabled);
+    updateRegion(solo, [data.leaders, data.squads_enabled, data.squads, data.daily_cap, people], () => soloPanel(data, memberLink, solo));
+    if (data.squads_enabled) {
+      if (!squad.isConnected) historicalRaids.details.before(squad, historicalSquads.details);
+      updateRegion(squad, [data.squads, people], () => squadPanel(data.squads, memberLink));
+      refreshSquadHistory();
+    } else if (squad.isConnected) {
+      pauseRace?.();
+      pauseRace = undefined;
+      squad.remove();
+      historicalSquads.details.open = false;
+      historicalSquads.details.remove();
+      historicalSquads.body.replaceChildren();
+      signatures.delete(historicalSquads.body);
+    }
+    updateRegion(historicalRaids.body, [data.raids, people], () => raidHistory(data.raids, memberLink));
     historicalRaids.details.hidden = !data.raids.length;
-    refreshSquadHistory();
-    tactics.hidden = false;
-    rules.hidden = false;
-    standings.hidden = false;
-    links.hidden = false;
+    side.hidden = !data.squads_enabled && historicalRaids.details.hidden;
+    standings.classList.toggle('dd-standings--solo', side.hidden);
     notice.hidden = true;
-    if (firstRender && (location.hash === '#dd-standings' || location.hash === '#dd-rules')) {
+    syncPlayer();
+    if (firstRender && profile.hidden && (location.hash === '#dd-standings' || location.hash === '#dd-rules')) {
       const target = location.hash === '#dd-standings' ? standings : rules;
       window.requestAnimationFrame(() => { if (active) target.scrollIntoView(); });
     }
@@ -480,15 +765,26 @@ export function createDoomsday(root, {personLink, squadHistory}) {
     return ageAtReceipt + Math.floor((performance.now() - receivedAt) / 1000);
   }
 
+  function eventNow() {
+    const now = snapshot.updated + age();
+    const ends = snapshot.rules.timeline.find(milestone => milestone.key === 'results')?.start;
+    return Math.min(now, ends ?? now);
+  }
+
   function tick() {
     if (!snapshot) return;
     const seconds = age();
     freshness.textContent = 'Updated ' + number.format(seconds) + 's ago' + (disconnected ? ' · reconnecting' : '');
-    refreshHeld(stones, snapshot.updated + seconds);
+    const now = eventNow();
+    refreshHeld(stones, now);
+    if (!profile.hidden) refreshHeld(profile, now);
   }
 
   function unavailable() {
     snapshot = undefined;
+    stopProfileRequest();
+    selectedHandle = undefined;
+    profileLoaded = false;
     pauseRace?.();
     pauseRace = undefined;
     for (const region of [raid, channels, stones, solo, squad, historicalSquads.body, historicalRaids.body]) {
@@ -499,6 +795,11 @@ export function createDoomsday(root, {personLink, squadHistory}) {
     rules.hidden = true;
     standings.hidden = true;
     links.hidden = true;
+    search.hide();
+    searchBar.hidden = true;
+    profile.hidden = true;
+    profileBody.replaceChildren();
+    signatures.delete(profileBody);
     freshness.textContent = '';
     freshness.removeAttribute('datetime');
     state.classList.remove('dd-state--live');
@@ -569,11 +870,15 @@ export function createDoomsday(root, {personLink, squadHistory}) {
       clock = undefined;
       request?.abort();
       request = undefined;
+      stopProfileRequest();
       pauseRace?.();
     }
   }
 
   retry.addEventListener('click', refresh);
+  hero.tabIndex = -1;
+  useTabNavigation(back, null);
+  function onPopState() { syncPlayer(); }
   historicalSquads.details.addEventListener('toggle', () => {
     if (!historicalSquads.details.open) {
       pauseRace?.();
@@ -585,11 +890,15 @@ export function createDoomsday(root, {personLink, squadHistory}) {
     open() {
       active = true;
       document.addEventListener('visibilitychange', syncVisibility);
+      window.addEventListener('popstate', onPopState);
+      syncPlayer();
       syncVisibility();
     },
     close() {
       active = false;
       document.removeEventListener('visibilitychange', syncVisibility);
+      window.removeEventListener('popstate', onPopState);
+      search.hide();
       syncVisibility();
     },
   };
