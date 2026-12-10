@@ -221,7 +221,7 @@ fn raids(c: &mut Canvas, _: bool) {
     panel(&mut c.px, 61.0, 854.0, 1078.0, 252.0, mix(INK, RED, 0.17));
     c.text("LOSE", 91.0, 911.0, 380.0, 41.0, RED);
     c.paragraph(
-        "Doom takes a channel.",
+        "Doom locks a channel.",
         (91.0, 963.0),
         485.0,
         36.0,

@@ -16,3 +16,14 @@ CREATE TABLE IF NOT EXISTS dd_raid_no_channel_effect (
 CREATE TABLE IF NOT EXISTS dd_raid_snap_release (
     raid_id INTEGER PRIMARY KEY REFERENCES dd_raid_takeovers (raid_id)
 );
+
+-- What each locked role's overwrite was before Doom made the channel read-only,
+-- so the release puts it back exactly ("had" 0 = there was no overwrite).
+CREATE TABLE IF NOT EXISTS dd_raid_locks (
+    raid_id INTEGER NOT NULL REFERENCES dd_raid_takeovers (raid_id),
+    role_id INTEGER NOT NULL,
+    had INTEGER NOT NULL,
+    allow INTEGER NOT NULL,
+    deny INTEGER NOT NULL,
+    PRIMARY KEY (raid_id, role_id)
+);

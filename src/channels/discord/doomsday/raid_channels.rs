@@ -9,7 +9,7 @@ use rand::prelude::IteratorRandom;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serenity::all::{
     Channel, ChannelId, ChannelType, Context, EditChannel, Guild, GuildChannel, GuildId, HttpError,
-    PermissionOverwriteType, Permissions, StatusCode, UserId,
+    PermissionOverwrite, PermissionOverwriteType, Permissions, RoleId, StatusCode, UserId,
 };
 
 use super::super::super::{msglog, stats};
@@ -18,6 +18,105 @@ use super::discord;
 
 const PREFIX: &str = "🔒doom-";
 const MAX_HELD: u8 = 3;
+/// What a taken channel loses for the locked roles (owner, 10 Dec: read-only).
+const LOCKED: Permissions = Permissions::SEND_MESSAGES
+    .union(Permissions::SEND_MESSAGES_IN_THREADS)
+    .union(Permissions::CREATE_PUBLIC_THREADS)
+    .union(Permissions::CREATE_PRIVATE_THREADS)
+    .union(Permissions::ADD_REACTIONS);
+/// The aam aadmi role, locked out with @everyone unless the panel says otherwise.
+const AAM_AADMI: u64 = 1_516_527_865_070_489_722;
+
+/// Roles a taken channel is made read-only for: @everyone always, plus
+/// `VIZIER_DOOMSDAY_LOCK_ROLES` (default aam aadmi).
+fn lock_roles(guild: u64) -> Vec<u64> {
+    let mut roles = vec![guild];
+    match control::var("VIZIER_DOOMSDAY_LOCK_ROLES") {
+        Some(value) => roles.extend(value.split(',').filter_map(|id| id.trim().parse::<u64>().ok())),
+        None => roles.push(AAM_AADMI),
+    }
+    roles.retain(|&id| id != 0);
+    roles.dedup();
+    roles
+}
+
+/// The overwrite a role gets while Doom holds the channel.
+fn locked_overwrite(had: Option<(u64, u64)>) -> (u64, u64) {
+    let (allow, deny) = had.unwrap_or((0, 0));
+    (allow & !LOCKED.bits(), deny | LOCKED.bits())
+}
+
+fn saved_locks(conn: &Connection, raid: i64) -> rusqlite::Result<Vec<(u64, bool, u64, u64)>> {
+    let mut stmt = conn.prepare("SELECT role_id, had, allow, deny FROM dd_raid_locks WHERE raid_id = ?1")?;
+    stmt.query_map(params![raid], |row| {
+        Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? != 0, row.get::<_, i64>(2)? as u64, row.get::<_, i64>(3)? as u64))
+    })?
+    .collect()
+}
+
+/// Make a held channel read-only for the locked roles. The overwrites as they
+/// were are saved first, once, so a retry never saves the locked state as the original.
+async fn lock(ctx: &Context, holding: &Holding) -> anyhow::Result<()> {
+    let store = db().context("Doomsday database unavailable")?;
+    let id = ChannelId::new(holding.channel);
+    let mut saved = saved_locks(&store.lock(), holding.raid)?;
+    if saved.is_empty() {
+        let Channel::Guild(channel) = discord(ctx.http.get_channel(id)).await? else { return Ok(()) };
+        let conn = store.lock();
+        for role in lock_roles(holding.guild) {
+            let had = channel.permission_overwrites.iter().find_map(|o| {
+                (o.kind == PermissionOverwriteType::Role(RoleId::new(role))).then_some((o.allow.bits(), o.deny.bits()))
+            });
+            let (allow, deny) = had.unwrap_or((0, 0));
+            conn.execute(
+                "INSERT OR IGNORE INTO dd_raid_locks (raid_id, role_id, had, allow, deny) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![holding.raid, role as i64, had.is_some() as i64, allow as i64, deny as i64],
+            )?;
+            saved.push((role, had.is_some(), allow, deny));
+        }
+    }
+    for (role, had, allow, deny) in saved {
+        let (allow, deny) = locked_overwrite(had.then_some((allow, deny)));
+        let overwrite = PermissionOverwrite {
+            allow: Permissions::from_bits_truncate(allow),
+            deny: Permissions::from_bits_truncate(deny),
+            kind: PermissionOverwriteType::Role(RoleId::new(role)),
+        };
+        if let Err(err) = discord(id.create_permission(&ctx.http, overwrite)).await {
+            tracing::warn!(channel = holding.channel, role, %err, "doomsday: could not lock channel for role");
+        }
+    }
+    Ok(())
+}
+
+/// Put the locked roles' overwrites back as they were before the takeover.
+async fn unlock(ctx: &Context, holding: &Holding) -> anyhow::Result<()> {
+    let store = db().context("Doomsday database unavailable")?;
+    let id = ChannelId::new(holding.channel);
+    let saved = saved_locks(&store.lock(), holding.raid)?;
+    for (role, had, allow, deny) in saved {
+        let result = if had {
+            let overwrite = PermissionOverwrite {
+                allow: Permissions::from_bits_truncate(allow),
+                deny: Permissions::from_bits_truncate(deny),
+                kind: PermissionOverwriteType::Role(RoleId::new(role)),
+            };
+            discord(id.create_permission(&ctx.http, overwrite)).await
+        } else {
+            discord(id.delete_permission(&ctx.http, PermissionOverwriteType::Role(RoleId::new(role)))).await
+        };
+        match result {
+            Ok(()) => {}
+            Err(err) if unknown_channel(&err) => {}
+            Err(err) => return Err(err).context("could not unlock channel"),
+        }
+        store.lock().execute(
+            "DELETE FROM dd_raid_locks WHERE raid_id = ?1 AND role_id = ?2",
+            params![holding.raid, role as i64],
+        )?;
+    }
+    Ok(())
+}
 
 pub(super) fn raid_channel(ctx: &Context, guild: GuildId, now: i64, except: Option<ChannelId>) -> Option<ChannelId> {
     let preferred = announcement_channel().map(ChannelId::new);
@@ -128,6 +227,7 @@ impl ChannelFilter {
     fn allows(&self, guild: &Guild, channel: &GuildChannel, bot: UserId) -> bool {
         let id = channel.id.get();
         if channel.kind != ChannelType::Text
+            || channel.name.starts_with(PREFIX)
             || channel.nsfw
             || self.excluded.contains(&id)
             || self.allowed.as_ref().is_some_and(|allowed| !allowed.contains(&id))
@@ -436,6 +536,9 @@ pub(super) async fn take(ctx: &Context, guild: GuildId, raid: i64, now: i64) -> 
         }
         _ => false,
     };
+    if taken && let Err(err) = lock(ctx, &holding).await {
+        tracing::warn!(channel = holding.channel, %err, "doomsday: channel renamed but not locked");
+    }
     Ok(taken.then_some(holding.old_name))
 }
 
@@ -455,6 +558,8 @@ pub(super) async fn liberate(ctx: &Context, guild: GuildId, raid: i64) -> anyhow
 
 async fn restore(ctx: &Context, holding: &Holding) -> anyhow::Result<bool> {
     let store = db().context("Doomsday database unavailable")?;
+    // Permissions first: a channel must never stay read-only after it is freed.
+    unlock(ctx, holding).await?;
     let restored = matches!(rename(ctx, holding, None).await?, RenameResult::Applied);
     set_state(
         &store.lock(),
@@ -581,6 +686,19 @@ async fn rename(ctx: &Context, holding: &Holding, take: Option<&ChannelFilter>) 
 mod tests {
     use super::*;
     use crate::channels::discord::doomsday::memory;
+
+    #[test]
+    fn lock_denies_talking_and_keeps_everything_else() {
+        let send = Permissions::SEND_MESSAGES.bits();
+        let view = Permissions::VIEW_CHANNEL.bits();
+        let attach = Permissions::ATTACH_FILES.bits();
+        assert_eq!(locked_overwrite(None), (0, LOCKED.bits()));
+        let (allow, deny) = locked_overwrite(Some((send | view, attach)));
+        assert_eq!(allow, view);
+        assert_eq!(deny, attach | LOCKED.bits());
+        assert_eq!(lock_roles(42)[0], 42);
+        assert!(lock_roles(42).contains(&AAM_AADMI));
+    }
 
     #[test]
     fn newest_held_channel_is_claimed_once_per_winning_raid() {

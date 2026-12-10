@@ -181,7 +181,7 @@ export function renderDoomsdayRules(target, rules, squadsEnabled = false) {
       stoneChips(rules.stones)),
     illustratedTile('raids', 'Raid Doom',
       'Tap Hit or Power Move. Voice or recent chat boosts your Power Move.',
-      `${raidWindows}Lose and Doom takes a channel. Win to free one.`, '⚡')
+      `${raidWindows}Lose and Doom locks a channel read-only. Win to free one.`, '⚡')
   );
   if (squadsEnabled) {
     tiles.append(illustratedTile('squads', 'Form a squad',

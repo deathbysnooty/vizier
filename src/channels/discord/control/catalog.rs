@@ -430,6 +430,7 @@ pub fn sections() -> Vec<Section> {
                 setting("VIZIER_DOOMSDAY_RAID_MINS", "Raid duration", "Time to beat a regular Doom raid.", number(1, 60, "minutes"), "4"),
                 setting("VIZIER_DOOMSDAY_TAKE_CHANNELS", "Takeover channels", "Public channels Doom can rename. Leave empty for automatic selection.", Kind::Channels, ""),
                 setting("VIZIER_DOOMSDAY_PROTECT_CHANNELS", "Never take", "Channels Doom may never rename. Chatting-hori is always protected.", Kind::Channels, ""),
+                setting("VIZIER_DOOMSDAY_LOCK_ROLES", "Locked out roles", "Roles that lose sending in a channel Doom takes, besides @everyone. Their permissions come back when the channel is freed.", Kind::Roles, "1516527865070489722"),
                 setting("VIZIER_DOOMSDAY_SPOILER_DAYS", "Spoiler Shield duration", "How many days the shield runs from release time.", number(0, 30, "days"), "7"),
                 setting("VIZIER_DOOMSDAY_SPOILER_CHANNEL", "Spoiler channel", "Extra channel exempt from the shield. Rooms with spoiler in the name and their threads are already exempt.", Kind::Channel, ""),
                 setting("VIZIER_DOOMSDAY_SPOILER_WORDS", "Spoiler keywords", "Replacement list of titles and character names, separated by commas or new lines. Leave empty for the built-in list.", Kind::Text, ""),
