@@ -1,3 +1,5 @@
+import {createDoomsday, renderDoomsdayPerson} from './doomsday.js';
+
 const byId = (name) => document.getElementById(name);
 const overview = byId('overview');
 const explore = byId('explore');
@@ -15,9 +17,6 @@ const decimal = new Intl.NumberFormat(undefined, {maximumFractionDigits: 1});
 const short = new Intl.NumberFormat(undefined, {notation: 'compact', maximumFractionDigits: 1});
 const monthDay = new Intl.DateTimeFormat(undefined, {month: 'short', day: 'numeric', timeZone: 'UTC'});
 const fullDate = new Intl.DateTimeFormat(undefined, {year: 'numeric', month: 'short', day: 'numeric', timeZone: 'UTC'});
-const raidTime = new Intl.DateTimeFormat('en-IN', {
-  day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'Asia/Kolkata'
-});
 
 function node(tag, classes = '', content = '') {
   const value = document.createElement(tag);
@@ -563,91 +562,19 @@ function squadRace(squads, days) {
   return [container, pause];
 }
 
-function doomRaidHistory(raids) {
-  if (!raids.length) return empty('Raid results will appear here.');
-  const list = node('ul', 'rows');
-  for (const raid of raids) {
-    const row = node('li', 'stat-row raid-row');
-    const when = new Date(raid.time * 1000);
-    const time = node('time', '', raidTime.format(when));
-    time.dateTime = when.toISOString();
-    const outcome = node('span', raid.won ? 'raid-won' : 'raid-lost', raid.won ? 'Won' : 'Lost');
-    const result = node('div');
-    result.append(time);
-    if (raid.final) result.append(node('span', 'raid-kind', 'Final Battle'));
-    const stats = integer.format(raid.damage) + ' damage · ' + integer.format(raid.hitters) +
-      (raid.hitters === 1 ? ' hitter' : ' hitters');
-    row.append(result, outcome, node('div', 'section-note raid-stats', stats));
-    list.append(row);
-  }
-  return list;
+function squadHistory({squads, days}) {
+  const [standings, pause] = squadRace(squads, days);
+  const timeline = card('Leading squads by day');
+  const series = squads.slice(0, 6).map(({key, name, color}) => ({
+    name, color, values: days.map(({scores}) => scores[key])
+  }));
+  timeline.append(lineChart(days.map(({day}) => day), series, 'Cumulative points for the six highest scoring public squads'));
+  const element = node('div', 'card-grid');
+  element.append(standings, timeline);
+  return {element, pause};
 }
 
-let pauseDoomsdayRace;
-
-function showDoomsday(data, people) {
-  pauseDoomsdayRace?.();
-  pauseDoomsdayRace = undefined;
-  const hero = node('div', 'hero');
-  hero.append(node('h1', '', 'Doomsday'));
-
-  const person = peopleLabel(people);
-  const [leaders] = section('Solo leaderboard', 'Public scores');
-  const leaderCard = card();
-  const lookup = new Map(data.squads.map((squad) => [squad.key, squad]));
-  const leaderboard = data.leaders.map(({handle, squad, score}) => [handle, lookup.get(squad), score]);
-  leaderCard.append(rows(leaderboard, ([key, squad]) => {
-    const member = node('div', 'doom-member');
-    member.append(person([key]));
-    if (squad) member.append(colorLabel(squad.name, squad.color));
-    return member;
-  }, messageCount, 'Event scores will appear here.'));
-  leaders.append(leaderCard);
-
-  const [squads] = section('Squads');
-  if (data.squads.length) {
-    const [standings, pauseRace] = squadRace(data.squads, data.days);
-    pauseDoomsdayRace = pauseRace;
-    const timeline = card('Leading squads by day');
-    timeline.append(lineChart(data.days.map(({day}) => day), data.squads.slice(0, 6).map(({key, name, color}) => ({
-      name, color, values: data.days.map(({scores}) => scores[key])
-    })), 'Cumulative points for the six highest scoring public squads'));
-    const squadCards = node('div', 'card-grid');
-    squadCards.append(standings, timeline);
-    squads.append(squadCards);
-  } else {
-    const waiting = card();
-    waiting.append(empty('No public squads yet.'));
-    squads.append(waiting);
-  }
-
-  const [stones] = section('Stone holders');
-  const stoneCard = card();
-  const stoneList = node('ul', 'rows');
-  for (const {name, color, holder} of data.stones) {
-    const row = node('li', 'stat-row stone-row');
-    row.append(colorLabel(name, color), holder ? person([holder]) : node('span', 'section-note', 'No public holder'));
-    stoneList.append(row);
-  }
-  stoneCard.append(data.stones.length ? stoneList : empty('Stone holders will appear here.'));
-  stones.append(stoneCard);
-
-  const [channels] = section('Channels Doom holds');
-  const channelCard = card();
-  const channelList = node('ul', 'rows');
-  for (const channel of data.channels) channelList.append(node('li', 'stat-row held-channel', '#' + channel));
-  channelCard.append(data.channels.length ? channelList : empty('Doom holds no public channels.'));
-  channels.append(channelCard);
-  const holdings = node('div', 'card-grid');
-  holdings.append(stones, channels);
-
-  const [raids] = section('Raid history');
-  const raidCard = card();
-  raidCard.append(doomRaidHistory(data.raids));
-  raids.append(raidCard);
-
-  doomsday.replaceChildren(hero, leaders, squads, holdings, raids);
-}
+const doomsdayView = createDoomsday(doomsday, {personLink, squadHistory});
 
 function showServer(data) {
   const hero = node('div', 'hero');
@@ -727,7 +654,8 @@ function showPerson(data) {
   partners.append(rows(data.partners, personName, messageCount, 'No reply or mention activity.'));
   grid.append(inChannels, besties, partners);
   details.append(grid);
-  overview.replaceChildren(hero, summary, patterns, details);
+  const event = renderDoomsdayPerson(data.doomsday);
+  overview.replaceChildren(hero, ...(event ? [event] : []), summary, patterns, details);
   document.title = name + ' · Server stats';
 }
 
@@ -825,12 +753,12 @@ memberSearch.addEventListener('focusout', (event) => {
 
 let snapshotAt;
 function updateAge() {
-  if (!Number.isFinite(snapshotAt)) return;
   const value = byId('updated');
+  value.hidden = activeView === 'doomsday' || !Number.isFinite(snapshotAt);
+  if (value.hidden) return;
   const minutes = Math.max(0, Math.floor((Date.now() / 1000 - snapshotAt) / 60));
   value.textContent = 'Updated ' + integer.format(minutes) + ' min ago';
   value.dateTime = new Date(snapshotAt * 1000).toISOString();
-  value.hidden = false;
 }
 
 function serverHeader(data) {
@@ -876,21 +804,12 @@ function showProblem(container, label, retry) {
 
 function requestOverview() {
   overview.replaceChildren(node('p', 'notice', 'Loading stats…'));
-  if (activeView === 'doomsday') {
-    const loading = node('p', 'notice', 'Loading Doomsday…');
-    loading.setAttribute('role', 'status');
-    doomsday.replaceChildren(loading);
-  }
   const server = jsonAt('/stats/api/server.json').then((data) => {
     serverHeader(data);
     doomsdayAvailable = Boolean(data.doomsday);
     doomsdayButton.hidden = !doomsdayAvailable;
-    if (doomsdayAvailable) showDoomsday(data.doomsday, data.people);
-    else if (activeView === 'doomsday') selectView('overview');
+    if (!doomsdayAvailable && activeView === 'doomsday') selectView('overview');
     return data;
-  }).catch((error) => {
-    if (activeView === 'doomsday') showProblem(doomsday, 'Doomsday stats are temporarily unavailable.', requestOverview);
-    throw error;
   });
   if (!handle) {
     server.then(showServer).catch(() => showProblem(overview, 'Server stats are temporarily unavailable.', requestOverview));
@@ -924,11 +843,13 @@ function selectView(view, push = false) {
   if (activeView === view) return;
   const current = ++generation;
   activeView = view;
+  updateAge();
   if (push) {
     const url = new URL(location.href);
     if (view === 'overview') url.searchParams.delete('view');
     else url.searchParams.set('view', view);
     if (view !== 'explore') for (const key of exploreKeys) url.searchParams.delete(key);
+    if (view !== 'doomsday' && ['#dd-rules', '#dd-standings'].includes(url.hash)) url.hash = '';
     history.pushState(null, '', url);
   }
   for (const [key, [panel, button]] of Object.entries(views)) {
@@ -936,7 +857,8 @@ function selectView(view, push = false) {
     if (key === view) button.setAttribute('aria-current', 'page');
     else button.removeAttribute('aria-current');
   }
-  pauseDoomsdayRace?.();
+  if (view === 'doomsday') doomsdayView.open();
+  else doomsdayView.close();
   exploreCleanup?.();
   exploreCleanup = undefined;
   if (view !== 'explore') return;
