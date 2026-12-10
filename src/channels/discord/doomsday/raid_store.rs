@@ -175,7 +175,7 @@ pub(super) fn mark_reported(conn: &Connection, id: i64) -> Result<()> {
 
 pub(super) fn max_hp(active: usize, final_battle: bool) -> i64 {
     let active = i64::try_from(active).unwrap_or(i64::MAX);
-    let regular = active.saturating_mul(200).saturating_add(300);
+    let regular = active.saturating_mul(100).saturating_add(300);
     if final_battle {
         regular.saturating_mul(16).max(8_000)
     } else {

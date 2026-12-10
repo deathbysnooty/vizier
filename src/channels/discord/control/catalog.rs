@@ -427,7 +427,7 @@ pub fn sections() -> Vec<Section> {
                 setting("VIZIER_DOOMSDAY_STONE_EVERY_MINS", "Stone drop interval", "Target time between Stone riddles.", number(1, 1440, "minutes"), "180"),
                 setting("VIZIER_DOOMSDAY_CARD_EVERY_MINS", "Mystery card interval", "Target time between face-down mystery card drops.", number(1, 1440, "minutes"), "150"),
                 setting("VIZIER_DOOMSDAY_RAIDS_PER_DAY", "Raids per day", "Number of regular Doom raids. The Final Battle has its own start time.", number(0, 3, "raids"), "3"),
-                setting("VIZIER_DOOMSDAY_RAID_MINS", "Raid duration", "Time to beat a regular Doom raid.", number(1, 60, "minutes"), "4"),
+                setting("VIZIER_DOOMSDAY_RAID_MINS", "Raid duration", "Time to beat a regular Doom raid.", number(1, 60, "minutes"), "6"),
                 setting("VIZIER_DOOMSDAY_TAKE_CHANNELS", "Takeover channels", "Public channels Doom can rename. Leave empty for automatic selection.", Kind::Channels, ""),
                 setting("VIZIER_DOOMSDAY_PROTECT_CHANNELS", "Never take", "Channels Doom may never rename. Chatting-hori is always protected.", Kind::Channels, ""),
                 setting("VIZIER_DOOMSDAY_LOCK_ROLES", "Locked out roles", "Roles that lose sending in a channel Doom takes, besides @everyone. Their permissions come back when the channel is freed.", Kind::Roles, "1516527865070489722"),
