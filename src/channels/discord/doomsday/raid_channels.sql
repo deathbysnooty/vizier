@@ -13,3 +13,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS dd_raid_takeovers_active
 CREATE TABLE IF NOT EXISTS dd_raid_no_channel_effect (
     raid_id INTEGER PRIMARY KEY
 );
+CREATE TABLE IF NOT EXISTS dd_raid_snap_release (
+    raid_id INTEGER PRIMARY KEY REFERENCES dd_raid_takeovers (raid_id)
+);

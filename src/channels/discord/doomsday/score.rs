@@ -1,9 +1,13 @@
 //! The event's own score: an append-only ledger, one row per thing that scored,
 //! with a dedupe key so a rerun never pays twice. Pays the House Cup NOTHING.
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, named_params};
 
+use super::super::month::IST_OFFSET;
 use super::squad::{self, Squad};
+
+pub const DAILY_CAP: i64 = 600;
+const DAY: i64 = 24 * 60 * 60;
 
 pub const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS dd_score (
@@ -33,9 +37,9 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         )?;
         tx.commit()?;
     }
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS dd_score_squad ON dd_score (squad_id)",
-        [],
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS dd_score_squad ON dd_score (squad_id);
+         CREATE INDEX IF NOT EXISTS dd_score_user_ts ON dd_score (user_id, ts);",
     )?;
     Ok(())
 }
@@ -83,9 +87,42 @@ impl Kind {
             Kind::SquadBonus => "squad_bonus",
         }
     }
+
+    fn uses_daily_cap(self) -> bool {
+        !matches!(self, Self::Final | Self::Snap | Self::SquadBonus)
+    }
+}
+
+fn ist_day_bounds(ts: i64) -> (i64, i64) {
+    let elapsed = (ts.rem_euclid(DAY) + IST_OFFSET).rem_euclid(DAY);
+    (
+        ts.saturating_sub(elapsed),
+        ts.saturating_add(DAY - 1 - elapsed),
+    )
+}
+
+// The positive capped points already earned. Huang still subtracts from the
+// score, and does not restore any of the day's earning allowance.
+macro_rules! daily_usage_sql {
+    () => {
+        "SELECT COALESCE(SUM(amount), 0) FROM dd_score
+         WHERE user_id = :user AND ts BETWEEN :start AND :last AND amount > 0
+           AND kind NOT IN ('final', 'snap', 'squad_bonus')"
+    };
+}
+
+/// Points already used from this member's daily cap at the supplied IST date.
+pub fn daily_cap_used(conn: &Connection, user: u64, ts: i64) -> rusqlite::Result<i64> {
+    let (start, last) = ist_day_bounds(ts);
+    conn.query_row(
+        daily_usage_sql!(),
+        named_params! { ":user": user as i64, ":start": start, ":last": last },
+        |row| row.get(0),
+    )
 }
 
 /// Write one score row. Returns false when `dedupe` was already paid.
+/// A capped award can be clipped to zero. The row still records the event.
 pub fn add(
     conn: &Connection,
     user: u64,
@@ -95,11 +132,33 @@ pub fn add(
     ts: i64,
     dedupe: &str,
 ) -> rusqlite::Result<bool> {
+    let (start, last) = ist_day_bounds(ts);
     let n = conn.execute(
-        "INSERT OR IGNORE INTO dd_score (user_id, squad_id, kind, amount, ts, dedupe) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![user as i64, squad_id, kind.key(), amount, ts, dedupe],
+        concat!(
+            "INSERT OR IGNORE INTO dd_score (user_id, squad_id, kind, amount, ts, dedupe)
+             SELECT :user, :squad, :kind,
+                    CASE WHEN :uses_cap AND :amount > 0 THEN MIN(:amount, MAX(0, :cap - (",
+            daily_usage_sql!(),
+            "))) ELSE :amount END, :ts, :dedupe"
+        ),
+        named_params! {
+            ":user": user as i64, ":squad": squad_id, ":kind": kind.key(),
+            ":amount": amount, ":ts": ts, ":dedupe": dedupe, ":start": start,
+            ":last": last, ":cap": DAILY_CAP, ":uses_cap": kind.uses_daily_cap(),
+        },
     )?;
     Ok(n == 1)
+}
+
+pub(super) fn paid(conn: &Connection, dedupe: &str) -> rusqlite::Result<i64> {
+    Ok(conn
+        .query_row(
+            "SELECT amount FROM dd_score WHERE dedupe = ?1",
+            [dedupe],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or_default())
 }
 
 /// Active squads ranked by points credited to them when earned.
@@ -120,10 +179,10 @@ pub fn top_members(
     limit: usize,
 ) -> rusqlite::Result<Vec<(u64, i64)>> {
     let mut stmt = conn.prepare(
-        "SELECT user_id, SUM(amount) AS s FROM dd_score WHERE (?1 IS NULL OR kind = ?1)
+        "SELECT user_id, SUM(amount) AS s FROM dd_score WHERE user_id > 0 AND (?1 IS NULL OR kind = ?1)
          GROUP BY user_id ORDER BY s DESC, user_id LIMIT ?2",
     )?;
-    let rows = stmt.query_map(params![kind.map(|k| k.key()), limit as i64], |r| {
+    let rows = stmt.query_map((kind.map(Kind::key), limit as i64), |r| {
         Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)?))
     })?;
     rows.collect()
@@ -132,7 +191,7 @@ pub fn top_members(
 /// One member's total.
 pub fn member_total(conn: &Connection, user: u64) -> rusqlite::Result<i64> {
     conn.query_row(
-        "SELECT COALESCE(SUM(amount),0) FROM dd_score WHERE user_id = ?1",
+        "SELECT COALESCE(SUM(amount),0) FROM dd_score WHERE user_id = ?1 AND user_id > 0",
         [user as i64],
         |r| r.get(0),
     )
@@ -143,7 +202,7 @@ pub fn member_rank(conn: &Connection, user: u64) -> rusqlite::Result<Option<usiz
     conn.query_row(
         "WITH ranked AS (
              SELECT user_id, ROW_NUMBER() OVER (ORDER BY SUM(amount) DESC,user_id) AS position
-             FROM dd_score GROUP BY user_id
+             FROM dd_score WHERE user_id > 0 GROUP BY user_id
          ) SELECT position FROM ranked WHERE user_id=?1",
         [user as i64],
         |row| Ok(row.get::<_, i64>(0)? as usize),
@@ -154,6 +213,75 @@ pub fn member_rank(conn: &Connection, user: u64) -> rusqlite::Result<Option<usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doomsday_daily_cap_clips_one_ist_day_across_kinds_and_resets_at_midnight() {
+        let conn = super::super::memory();
+        let midnight = crate::channels::discord::month::parse_ist("2026-12-18 00:00").unwrap();
+        for (key, kind, amount) in [
+            ("damage", Kind::Damage, 405),
+            ("outcome", Kind::RaidOutcome, 60),
+            ("steal", Kind::StoneSteal, 75),
+            ("liberated", Kind::Liberation, 50),
+            ("claim", Kind::StoneClaim, 50),
+            ("held", Kind::StoneHeld, 15),
+        ] {
+            assert!(add(&conn, 1, None, kind, amount, midnight - 2, key).unwrap());
+        }
+        assert_eq!(paid(&conn, "claim").unwrap(), 10);
+        assert_eq!(paid(&conn, "held").unwrap(), 0);
+        assert!(!add(&conn, 1, None, Kind::StoneHeld, 15, midnight, "held").unwrap());
+        assert!(
+            add(
+                &conn,
+                1,
+                None,
+                Kind::StoneHeld,
+                15,
+                midnight,
+                "held-tomorrow"
+            )
+            .unwrap()
+        );
+        assert!(
+            add(
+                &conn,
+                2,
+                None,
+                Kind::StoneHeld,
+                15,
+                midnight - 1,
+                "held-other"
+            )
+            .unwrap()
+        );
+        assert_eq!(daily_cap_used(&conn, 1, midnight - 1).unwrap(), DAILY_CAP);
+        assert_eq!(daily_cap_used(&conn, 1, midnight).unwrap(), 15);
+        assert_eq!(daily_cap_used(&conn, 2, midnight - 1).unwrap(), 15);
+    }
+
+    #[test]
+    fn doomsday_final_snap_and_squad_bonus_bypass_daily_cap_and_huang_still_pays_negative() {
+        let mut conn = super::super::memory();
+        let squad = squad::create(&mut conn, 1, "Chai Force", 0).unwrap();
+        for (key, user, kind, amount) in [
+            ("ordinary", 1, Kind::Damage, 600),
+            ("trap", 1, Kind::Huang, -25),
+            ("good-card", 1, Kind::Card, 10),
+            ("final", 1, Kind::Final, 500),
+            ("snap", 1, Kind::Snap, 300),
+            ("bonus", 0, Kind::SquadBonus, 300),
+        ] {
+            assert!(add(&conn, user, Some(squad.id), kind, amount, 0, key).unwrap());
+        }
+        assert_eq!(paid(&conn, "trap").unwrap(), -25);
+        assert_eq!(paid(&conn, "good-card").unwrap(), 0);
+        assert_eq!(daily_cap_used(&conn, 1, 0).unwrap(), DAILY_CAP);
+        assert_eq!(top_members(&conn, None, 5).unwrap(), [(1, 1_375)]);
+        assert_eq!(member_rank(&conn, 0).unwrap(), None);
+        assert_eq!(member_total(&conn, 0).unwrap(), 0);
+        assert_eq!(squad_totals(&conn).unwrap(), [(squad, 1_675)]);
+    }
 
     #[test]
     fn score_stays_with_squad_at_write_time_and_dedupe_pays_once() {

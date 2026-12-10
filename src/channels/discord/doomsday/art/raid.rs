@@ -403,7 +403,7 @@ fn points_to_path(points: &[Point], closed: bool) -> Option<Path> {
     p.finish()
 }
 
-fn doom(px: &mut Pixmap, origin: Point, scale: f32, rim: Rgb, defeated: bool) {
+pub(super) fn doom(px: &mut Pixmap, origin: Point, scale: f32, rim: Rgb, defeated: bool) {
     let mut d = Inker::new(px, origin, scale);
     cloak(&mut d, rim);
     breastplate(&mut d, rim);

@@ -10,13 +10,17 @@ use chrono::Utc;
 use rusqlite::{Connection, params};
 use serenity::all::{
     ButtonStyle, ChannelId, CommandInteraction, ComponentInteraction, Context, CreateActionRow,
-    CreateAllowedMentions, CreateAttachment, CreateButton, CreateCommand, CreateMessage,
-    EditInteractionResponse, InteractionContext, Member, ModalInteraction, Nonce, User, UserId,
+    CreateAllowedMentions, CreateAttachment, CreateButton, CreateCommand, CreateEmbed,
+    CreateMessage, EditInteractionResponse, InteractionContext, Member, MessageFlags,
+    ModalInteraction, Nonce, User, UserId,
 };
 use serenity::http::HttpError;
 
 use super::super::{house, image_fetch, stats};
-use super::{Phase, art, finale, raid, score, squad, stones};
+use super::{Joker, Phase, art, cards, finale, raid, score, squad, stones};
+
+const LIVE_STATS: &str = "https://37-27-180-72.sslip.io/stats?view=doomsday";
+const CHAI_BUTTON: &str = "dd:card:chai";
 
 pub(super) const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS dd_entry_post (
@@ -51,13 +55,59 @@ fn navigation(now: i64) -> CreateActionRow {
     CreateActionRow::Buttons(tabs)
 }
 
-fn guide() -> String {
-    format!(
-        "🛡️ **Doomsday | How to play**\n         💎 Answer drop riddles in chat. Claim Stones, hold them for daily points, or win one in a Clash.\n         ⚔️ Tap **Hit** or **Power move** on Doom's raid card. If Doom wins, he takes a channel until you win it back.\n         🫂 Start solo. From <t:{}:f>, use **Squads** to team up. Hit together for a combo.\n         🔥 Final Battle <t:{}:f> · Results <t:{}:t>.\n         Your Doomsday score lives here. House Cup points are separate.",
-        super::squads_at(),
-        super::final_at(),
-        super::ends_at(),
-    )
+fn rule_caption(page: usize) -> String {
+    match page {
+        1 => format!(
+            "**Doomsday** · <t:{}:f> to <t:{}:f>\nStart solo. Squads open <t:{}:f>.",
+            super::starts_at(), super::ends_at(), super::squads_at(),
+        ),
+        2 => "**Stones** · Solve chat riddles to claim one (+50), Clash to steal (+75), or hold for +15 per Stone per IST day.\nAll six? SNAP for +300 and the Snapper badge. Doom's channels are freed and the Stones scatter.".into(),
+        3 => "**Doom Raids** · Hit or tap Power Move. Join voice for more damage.\nUp to 150 damage points per raid, plus 60 on a win or 20 on a loss if you hit. A win frees a channel. A loss puts one in Doom's hands.".into(),
+        4 => "**Mystery Cards** · Drops are face-down. First Grab wins. One grab per 30 min, up to three held.\nEarn up to +10 for a good card. Huang is a trap worth −25.".into(),
+        5 => format!(
+            "**Squads & Final Battle** · Squads open <t:{}:f>. Hit together for a combo.\nFinal Battle <t:{}:f> · Titles and results <t:{}:t>.",
+            super::squads_at(), super::final_at(), super::ends_at(),
+        ),
+        _ => format!(
+            "**Points & Spoiler Shield** · Earn up to 600 per IST day. Final Battle and Snap have their own points.\nFrom <t:{}:f>, keep plot talk in spoiler rooms or behind spoiler tags. [Live scores]({LIVE_STATS})",
+            super::release_at(),
+        ),
+    }
+}
+
+fn guide_page(tab: &str) -> Option<usize> {
+    if tab == "dd:guide" {
+        return Some(1);
+    }
+    let page = tab.strip_prefix("dd:guide:")?.parse().ok()?;
+    (1..=art::RULE_PAGES).contains(&page).then_some(page)
+}
+
+fn rule_attachment(page: usize) -> Option<CreateAttachment> {
+    art::rules(page).map(|png| CreateAttachment::bytes(png, format!("doomsday-rules-{page}.png")))
+}
+
+async fn rules_page(now: i64, page: usize) -> EditInteractionResponse {
+    let mut pages = vec![
+        button(format!("dd:guide:{}", page.saturating_sub(1)), "◀").disabled(page == 1),
+        button(format!("dd:guide:{}", page + 1), "▶").disabled(page == art::RULE_PAGES),
+    ];
+    if page == art::RULE_PAGES {
+        pages.push(CreateButton::new_link(LIVE_STATS).label("Live scores"));
+    }
+    let response = EditInteractionResponse::new()
+        .allowed_mentions(CreateAllowedMentions::new())
+        .components(vec![navigation(now), CreateActionRow::Buttons(pages)])
+        .content(format!(
+            "**How to play · {page}/{}**\n{}",
+            art::RULE_PAGES,
+            rule_caption(page)
+        ))
+        .clear_attachments();
+    match tokio::task::spawn_blocking(move || rule_attachment(page)).await {
+        Ok(Some(image)) => response.new_attachment(image),
+        _ => response,
+    }
 }
 
 pub async fn on_command(ctx: &Context, command: &CommandInteraction) {
@@ -79,7 +129,16 @@ pub async fn on_component(ctx: &Context, c: &ComponentInteraction) {
         squads::on_component(ctx, c).await;
         return;
     }
-    if c.defer_ephemeral(&ctx.http).await.is_ok() {
+    let private = c
+        .message
+        .flags
+        .is_some_and(|flags| flags.contains(MessageFlags::EPHEMERAL));
+    let deferred = if private {
+        c.defer(&ctx.http).await
+    } else {
+        c.defer_ephemeral(&ctx.http).await
+    };
+    if deferred.is_ok() {
         let response = if c
             .guild_id
             .is_some_and(|id| super::event_guild(ctx) == Some(id))
@@ -105,10 +164,13 @@ async fn page(
     let now = Utc::now().timestamp();
     let response = EditInteractionResponse::new()
         .allowed_mentions(CreateAllowedMentions::new())
-        .components(vec![navigation(now)]);
-    match super::phase(now) {
+        .components(vec![navigation(now)])
+        .clear_attachments();
+    let phase = super::phase(now);
+    let guide = guide_page(tab);
+    match phase {
         Phase::Off => return response.content("Doomsday is switched off."),
-        Phase::Before if tab != "dd:guide" => {
+        Phase::Before if guide.is_none() => {
             return response.content(format!(
                 "Doomsday opens <t:{}:f>. Abhi se ready!",
                 super::starts_at()
@@ -116,14 +178,32 @@ async fn page(
         }
         _ => {}
     }
-    let result = match tab {
-        "dd:open" | "dd:card" => member_card(user, member).await,
-        "dd:standings" => standings(ctx).await,
-        _ => Ok((guide(), None)),
+    if let Some(guide) = guide {
+        return rules_page(now, guide).await;
+    }
+    let result = if tab == "dd:standings" {
+        standings(ctx)
+            .await
+            .map(|(copy, image)| (copy, image, false))
+    } else {
+        member_card(user, member, now, phase, tab == CHAI_BUTTON).await
     };
     match result {
-        Ok((copy, Some(image))) => response.content(copy).new_attachment(image),
-        Ok((copy, None)) => response.content(copy),
+        Ok((copy, image, chai_ready)) => {
+            let response = response.content(copy);
+            let response = if chai_ready {
+                response.components(vec![
+                    navigation(now),
+                    CreateActionRow::Buttons(vec![button(CHAI_BUTTON, "☕ Use Chai Break")]),
+                ])
+            } else {
+                response
+            };
+            match image {
+                Some(image) => response.new_attachment(image),
+                None => response,
+            }
+        }
         Err(err) => {
             tracing::warn!(%err, "doomsday: could not open event card");
             response.content("Couldn't load Doomsday. Try again in a bit?")
@@ -151,11 +231,16 @@ async fn avatar(url: String) -> Option<Vec<u8>> {
 async fn member_card(
     user: &User,
     member: Option<&Member>,
-) -> anyhow::Result<(String, Option<CreateAttachment>)> {
+    now: i64,
+    phase: Phase,
+    use_chai: bool,
+) -> anyhow::Result<(String, Option<CreateAttachment>, bool)> {
     let store = super::db().ok_or_else(|| anyhow::anyhow!("event store closed"))?;
     let id = user.id.get();
-    let (points, rank, squad, held) = {
-        let conn = store.lock();
+    let clashes_open = phase == Phase::Running;
+    let (points, rank, daily_points, squad, held, jokers, snapped, chai_until, chai_used) = {
+        let mut conn = store.lock();
+        let chai_used = use_chai && clashes_open && cards::use_chai(&mut conn, id, now)?;
         let held = stones::holders(&conn)?
             .into_iter()
             .filter_map(|(stone, holder)| (holder == Some(id)).then_some(stone))
@@ -163,13 +248,27 @@ async fn member_card(
         (
             score::member_total(&conn, id)?,
             score::member_rank(&conn, id)?,
+            score::daily_cap_used(&conn, id, now)?,
             squad::of(&conn, id)?.map(badge),
             held,
+            cards::held(&conn, id)?,
+            cards::has_snapped(&conn, id)?,
+            cards::chai_until(&conn, id, now)?,
+            chai_used,
         )
     };
     let side = squad.as_ref().map_or("Solo", |b| b.name.as_str());
     let rank_line = rank.map_or_else(|| "Unranked".to_owned(), |i| format!("#{i} solo"));
     let mut copy = format!("**Your Doomsday card** · {rank_line} · {points} pts · {side}");
+    if snapped {
+        copy.push_str(" · ✨ **Snapper**");
+    }
+    if matches!(phase, Phase::Running | Phase::Final) {
+        copy.push_str(&format!(
+            "\nToday's cap · {daily_points}/{}",
+            score::DAILY_CAP
+        ));
+    }
     if !held.is_empty() {
         let names = held
             .iter()
@@ -178,6 +277,37 @@ async fn member_card(
             .join(", ");
         copy.push_str(&format!("\n💎 {names}"));
     }
+    if clashes_open && let Some(until) = chai_until {
+        copy.push_str(&format!(
+            "\n☕ {} Stones protected until <t:{until}:t>.",
+            if chai_used {
+                "Chai time!"
+            } else {
+                "Chai Break active."
+            }
+        ));
+    } else if use_chai {
+        copy.push_str(if clashes_open {
+            "\n☕ Grab a Chai Break card to use it."
+        } else {
+            "\n☕ Chai Break is available while Stone Clashes are open."
+        });
+    }
+    if !jokers.is_empty() {
+        copy.push_str(&format!("\n🎴 **Jokers · {}/3**", jokers.len()));
+        for &joker in &jokers {
+            copy.push_str(&format!(
+                "\n{} **{}** · {}",
+                joker.emoji(),
+                joker.name(),
+                joker.effect()
+            ));
+        }
+        if jokers.iter().any(|&joker| joker != Joker::ChaiBreak) {
+            copy.push_str("\nMummy, Jio and Restart play automatically in Clashes.");
+        }
+    }
+    let chai_ready = clashes_open && chai_until.is_none() && jokers.contains(&Joker::ChaiBreak);
     let name = member
         .map_or_else(|| user.display_name(), Member::display_name)
         .to_owned();
@@ -188,12 +318,13 @@ async fn member_card(
         squad,
     };
     let image = tokio::task::spawn_blocking(move || {
-        art::member_card(&person, points, rank.unwrap_or(0), &held)
+        art::member_inventory(&person, points, rank.unwrap_or(0), &held, &jokers, snapped)
     })
     .await?;
     Ok((
         copy,
         image.map(|png| CreateAttachment::bytes(png, "doomsday-card.png")),
+        chai_ready,
     ))
 }
 
@@ -202,6 +333,7 @@ struct Standings {
     squads: Vec<(art::SquadBadge, i64)>,
     holders: Vec<(super::Stone, Option<u64>)>,
     badges: BTreeMap<u64, Option<art::SquadBadge>>,
+    jokers: BTreeMap<u64, Vec<Joker>>,
 }
 
 impl Standings {
@@ -222,11 +354,16 @@ impl Standings {
             .into_iter()
             .map(|id| Ok((id, squad::of(conn, id)?.map(badge))))
             .collect::<rusqlite::Result<_>>()?;
+        let jokers = solo
+            .iter()
+            .map(|&(id, _)| Ok((id, cards::held(conn, id)?)))
+            .collect::<rusqlite::Result<_>>()?;
         Ok(Self {
             solo,
             squads,
             holders,
             badges,
+            jokers,
         })
     }
 }
@@ -267,6 +404,7 @@ async fn standings(ctx: &Context) -> anyhow::Result<(String, Option<CreateAttach
         squads,
         holders,
         badges,
+        jokers,
     } = Standings::read(&store.lock())?;
     let people: BTreeMap<_, _> = futures::future::join_all(
         badges
@@ -276,16 +414,16 @@ async fn standings(ctx: &Context) -> anyhow::Result<(String, Option<CreateAttach
     .await
     .into_iter()
     .collect();
-    let solo: Vec<_> = solo
-        .into_iter()
-        .filter_map(|(id, score)| Some((people.get(&id)?.clone(), score)))
+    let solo_art: Vec<_> = solo
+        .iter()
+        .filter_map(|&(id, score)| Some((people.get(&id)?.clone(), score)))
         .collect();
     let holders: Vec<_> = holders
         .into_iter()
         .map(|(stone, id)| (stone, id.and_then(|id| people.get(&id)).cloned()))
         .collect();
     let mut copy = String::from("**Doomsday standings**");
-    if let Some((person, points)) = solo.first() {
+    if let Some((person, points)) = solo_art.first() {
         copy.push_str(&format!("\n🥇 Solo lead · {} · {points} pts", person.name));
     } else {
         copy.push_str("\nThe solo board is waiting for its first points.");
@@ -293,8 +431,20 @@ async fn standings(ctx: &Context) -> anyhow::Result<(String, Option<CreateAttach
     if let Some((badge, points)) = squads.first() {
         copy.push_str(&format!("\n🫂 Squad lead · {} · {points} pts", badge.name));
     }
+    for (id, _) in solo {
+        if let (Some(person), Some(hand)) = (people.get(&id), jokers.get(&id))
+            && !hand.is_empty()
+        {
+            let names = hand
+                .iter()
+                .map(|card| format!("{} {}", card.emoji(), card.name()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            copy.push_str(&format!("\n🎴 {} · {names}", person.name));
+        }
+    }
     let image =
-        tokio::task::spawn_blocking(move || art::standings(&solo, &squads, &holders)).await?;
+        tokio::task::spawn_blocking(move || art::standings(&solo_art, &squads, &holders)).await?;
     Ok((
         copy,
         image.map(|png| CreateAttachment::bytes(png, "doomsday-standings.png")),
@@ -339,52 +489,40 @@ impl Notice {
     }
 
     async fn post(self, ctx: &Context) -> anyhow::Result<CreateMessage> {
-        let (text, attachment) = match self {
-            Self::Launch => {
-                let png = tokio::task::spawn_blocking(|| {
-                    art::banner("DOOMSDAY", "THE HUNT BEGINS", [104, 216, 157])
-                })
-                .await?;
-                (
-                    guide(),
-                    png.map(|png| CreateAttachment::bytes(png, "doomsday-launch.png")),
-                )
-            }
-            Self::SquadsOpen => {
-                let size = super::squad_size();
-                let png = tokio::task::spawn_blocking(move || art::squads_open(size)).await?;
-                (
-                    format!(
-                        "🫂 **Squads are open!** Tap **Doomsday → Squads** to make one and invite friends. Up to {size} per squad. Your solo score keeps counting."
-                    ),
-                    png.map(|png| CreateAttachment::bytes(png, "doomsday-squads.png")),
-                )
-            }
-            Self::Release => {
-                let subtitle = if super::spoiler_days() > 0 {
-                    "SPOILER SHIELD UP"
-                } else {
-                    "KEEP PLOT TALK TAGGED"
-                };
-                let png = tokio::task::spawn_blocking(move || {
-                    art::banner("RELEASE DAY", subtitle, [228, 170, 86])
-                })
-                .await?;
-                (
-                    "🎬 **It's release day!** Keep plot talk in spoiler rooms or behind spoiler tags. Baaki log bhi dekhenge!".to_owned(),
-                    png.map(|png| CreateAttachment::bytes(png, "doomsday-release.png")),
-                )
-            }
-            Self::Daily(_) => standings(ctx).await?,
-        };
         let message = CreateMessage::new()
-            .content(text)
             .allowed_mentions(CreateAllowedMentions::new())
             .components(vec![CreateActionRow::Buttons(vec![event_button()])]);
-        Ok(match attachment {
-            Some(file) => message.add_file(file),
-            None => message,
+        let (text, pages) = match self {
+            Self::Launch => ("🛡️ **Doomsday is live!** Chalo, the hunt begins.".to_owned(), 1..=art::RULE_PAGES),
+            Self::SquadsOpen => (format!(
+                "🫂 **Squads are open!** Tap **Doomsday → Squads** and invite friends. Up to {} per squad.",
+                super::squad_size(),
+            ), 5..=5),
+            Self::Release => (
+                "🎬 **It's release day!** Use spoiler rooms or tag plot talk. Baaki log bhi dekhenge!".to_owned(),
+                6..=6,
+            ),
+            Self::Daily(_) => {
+                let (text, image) = standings(ctx).await?;
+                return Ok(message.content(text).add_files(image));
+            }
+        };
+        let rendered = tokio::task::spawn_blocking(move || {
+            pages
+                .map(|page| (page, rule_attachment(page)))
+                .collect::<Vec<_>>()
         })
+        .await?;
+        let mut message = message.content(text);
+        for (page, image) in rendered {
+            let mut panel = CreateEmbed::new().description(rule_caption(page));
+            if let Some(image) = image {
+                panel = panel.image(format!("attachment://{}", image.filename));
+                message = message.add_file(image);
+            }
+            message = message.add_embed(panel);
+        }
+        Ok(message)
     }
 }
 
@@ -514,6 +652,18 @@ pub fn spawn(ctx: Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rule_navigation_stays_inside_the_six_page_series() {
+        assert_eq!(guide_page("dd:guide"), Some(1));
+        for page in 1..=art::RULE_PAGES {
+            assert_eq!(guide_page(&format!("dd:guide:{page}")), Some(page));
+        }
+        assert_eq!(guide_page("dd:guide:0"), None);
+        assert_eq!(guide_page("dd:guide:7"), None);
+        assert_eq!(guide_page(CHAI_BUTTON), None);
+        assert!(rule_caption(6).contains(LIVE_STATS));
+    }
 
     #[test]
     fn notices_follow_the_ist_day_and_event_window() {

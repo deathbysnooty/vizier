@@ -244,14 +244,28 @@ pub async fn tick(ctx: &Context, now: i64) {
         if cleanup(ctx, &mut runtime, now).await {
             runtime.retry_cleanup(ctx);
         }
-    } else if let Err(err) = advance(ctx, &mut runtime, now).await {
-        tracing::warn!(%err, "doomsday: raid tick failed");
+    } else {
+        channels::release_all(ctx, true).await;
+        if let Err(err) = advance(ctx, &mut runtime, now).await {
+            tracing::warn!(%err, "doomsday: raid tick failed");
+        }
     }
 }
 
 /// Channels Doom holds right now.
 pub fn taken_channels(conn: &Connection) -> rusqlite::Result<Vec<u64>> {
     channels::taken_channels(conn)
+}
+
+/// Mark every current channel takeover inside the transaction that creates a Snap.
+pub(super) fn queue_snap_release(conn: &Connection) -> rusqlite::Result<()> {
+    channels::queue_snap_release(conn)
+}
+
+/// Restore the channels marked by a Snap. The raid tick retries pending renames.
+pub(super) async fn release_snap_channels(ctx: &Context) {
+    let _runtime = RUNTIME.lock().await;
+    channels::release_all(ctx, true).await;
 }
 
 /// Give every taken channel its name back (event switched off, or the end).
@@ -271,7 +285,7 @@ async fn cleanup(ctx: &Context, runtime: &mut Runtime, now: i64) -> bool {
     } else {
         false
     };
-    let channels_pending = channels::release_all(ctx).await;
+    let channels_pending = channels::release_all(ctx, false).await;
     let reports_pending = inactive
         && db()
             .is_some_and(|db| !store::unreported(&db.lock()).is_ok_and(|raids| raids.is_empty()));
@@ -631,8 +645,13 @@ async fn post_result(
     if let Some(name) = &freed {
         caption.push_str(&format!("\n🔓 **#{name}** is free!"));
     }
-    if raid.final_battle {
-        caption.push_str(" Final Battle damage scores **2×**.");
+    if raid.final_battle
+        && let Some(squad) = db()
+            .map(|db| store::final_bonus_squad(&db.lock(), raid.id))
+            .transpose()?
+            .flatten()
+    {
+        caption.push_str(&format!("\n🏆 **{squad}** gets **+{} squad points**.", store::SQUAD_BONUS));
     }
     let won = raid.state == RaidState::Won;
     let top = hitters(raid.id)?;
@@ -717,9 +736,9 @@ fn buttons(id: i64) -> CreateActionRow {
 
 fn live_caption(raid: &Raid) -> String {
     let title = if raid.final_battle {
-        "**Final Battle!** Damage scores **2×**."
+        format!("**Final Battle!** Damage scores **2×**, up to **{} points** each.", store::FINAL_CAP)
     } else {
-        "**Doom aa gaya!**"
+        "**Doom aa gaya!**".to_owned()
     };
     let combo = if super::squads_open(Utc::now().timestamp()) {
         " Squadmates hit within 10s for +10% damage."

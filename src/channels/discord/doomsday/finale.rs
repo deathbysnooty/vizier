@@ -114,9 +114,9 @@ async fn publish(
         return Ok(());
     }
     let message = match notice {
-        Notice::Opening => {
-            CreateMessage::new().content("**Final Battle is live!** Hit Doom. Sab saath mein!")
-        }
+        Notice::Opening => CreateMessage::new().content(
+            "**Final Battle is live!** Sab saath mein! Damage scores 2×, up to 500 each. Top squad gets +300 squad points.",
+        ),
         Notice::TenMinutes => {
             CreateMessage::new().content("**Final 10 minutes!** Jaldi, get your last hits in.")
         }
@@ -273,7 +273,7 @@ fn titles(conn: &Connection) -> rusqlite::Result<Vec<(String, u64)>> {
     Ok([
         ("MVP", mvp),
         ("Doom Slayer", doom_slayer),
-        ("The Snap", snap(conn)?),
+        ("Snapper", snap(conn)?),
         ("Stone Thief", top_acts(conn, Kind::StoneSteal)?),
         ("Doom's Favourite", most_stones_lost(conn)?),
         ("Liberator", top_acts(conn, Kind::Liberation)?),
@@ -285,21 +285,10 @@ fn titles(conn: &Connection) -> rusqlite::Result<Vec<(String, u64)>> {
 }
 
 fn snap(conn: &Connection) -> rusqlite::Result<Option<u64>> {
-    // A successful claim or steal starts the current uninterrupted hold.
-    // Stones records answers in milliseconds and round closure in seconds.
     top(
         conn,
-        "WITH tenures AS (
-            SELECT h.holder, (
-                SELECT MAX(COALESCE(r.first_correct_at_ms, r.closed_at * 1000))
-                FROM dd_stone_round r
-                WHERE r.stone = h.stone AND r.winner = h.holder AND r.closed_at IS NOT NULL
-                AND (r.challenger IS NULL OR (r.winner = r.challenger AND r.winner <> r.holder))
-            ) AS held_since
-            FROM dd_stone_holding h WHERE h.holder > 0
-         )
-         SELECT holder FROM tenures GROUP BY holder
-         ORDER BY COUNT(*) DESC, MIN(held_since) NULLS LAST, holder LIMIT 1",
+        "SELECT user_id FROM dd_snaps WHERE user_id > 0
+         GROUP BY user_id ORDER BY COUNT(*) DESC, MIN(ts), user_id LIMIT 1",
         [],
     )
 }
@@ -417,7 +406,7 @@ mod tests {
     }
 
     #[test]
-    fn doomsday_finale_stone_titles_use_current_holds_and_successful_steals() {
+    fn doomsday_finale_stone_titles_use_completed_snaps_and_successful_steals() {
         let conn = memory();
         conn.execute_batch(
             "INSERT INTO dd_stone_holding (stone, holder) VALUES
@@ -437,11 +426,14 @@ mod tests {
                 (1, 'time', '', 0, 1, NULL, NULL, NULL, 3);",
         )
         .unwrap();
-        // The answer time breaks the count tie. A defense preserves the hold,
-        // and regaining a lost Stone starts a new hold.
+        assert_eq!(titles(&conn).unwrap(), [("Doom's Favourite".to_owned(), 3)]);
+        conn.execute_batch(
+            "INSERT INTO dd_snaps (user_id, ts) VALUES (13, 8), (13, 9), (14, 9), (14, 10);",
+        )
+        .unwrap();
         assert_eq!(
             titles(&conn).unwrap(),
-            [("The Snap", 12), ("Doom's Favourite", 3)].map(|(title, id)| (title.to_owned(), id))
+            [("Snapper", 13), ("Doom's Favourite", 3)].map(|(title, id)| (title.to_owned(), id))
         );
     }
 

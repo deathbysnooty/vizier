@@ -3,7 +3,9 @@
 
 mod canvas;
 mod finale;
+mod jokers;
 mod raid;
+mod rules;
 mod stones;
 
 use tiny_skia::Pixmap;
@@ -12,7 +14,7 @@ use self::canvas::{
     Canvas, INK, MUTED, PAPER, Rgb, burst, circle, dots, frame, glow, line, mix, panel, poly, rect, score_label,
     speed_lines,
 };
-use super::Stone;
+use super::{Joker, Stone};
 
 /// The squad name and accent colour shown on a card.
 #[derive(Clone, Debug)]
@@ -37,6 +39,7 @@ impl Person {
 }
 
 /// A wide announcement header (event launch, phase changes, release week).
+#[allow(dead_code, reason = "Retained art entry point for the event banner and previews")]
 pub fn banner(title: &str, subtitle: &str, accent: [u8; 3]) -> Option<Vec<u8>> {
     let mut c = Canvas::new(1200, 500, accent)?;
     speed_lines(&mut c.px, (941.0, 131.0), mix(INK, accent, 0.32));
@@ -137,6 +140,7 @@ fn spark(px: &mut Pixmap, x: f32, y: f32, r: f32, accent: Rgb) {
 }
 
 /// The announcement when players can start forming squads.
+#[allow(dead_code, reason = "Retained art entry point for the standalone announcement and previews")]
 pub fn squads_open(max_size: usize) -> Option<Vec<u8>> {
     let accent = [255, 185, 97];
     let mut c = Canvas::new(1200, 690, accent)?;
@@ -166,9 +170,22 @@ pub fn squads_open(max_size: usize) -> Option<Vec<u8>> {
 }
 
 /// A member's card with their squad, personal rank, and Stones.
+#[allow(dead_code, reason = "Retained art entry point for callers without inventory")]
 pub fn member_card(person: &Person, score: i64, rank: usize, stones: &[Stone]) -> Option<Vec<u8>> {
+    member_inventory(person, score, rank, stones, &[], false)
+}
+
+pub(super) fn member_inventory(
+    person: &Person,
+    score: i64,
+    rank: usize,
+    stones: &[Stone],
+    jokers: &[Joker],
+    snapped: bool,
+) -> Option<Vec<u8>> {
     let accent = person.accent([164, 142, 255]);
-    let mut c = Canvas::new(1000, 1000, accent)?;
+    let height = if jokers.is_empty() { 1000 } else { 1144 };
+    let mut c = Canvas::new(1000, height, accent)?;
     speed_lines(&mut c.px, (274.0, 348.0), mix(INK, accent, 0.37));
     glow(&mut c.px, 246.0, 348.0, 304.0, accent, 140);
     c.title("PLAYER CARD", 53.0, 132.0, 870.0, 117.0, accent);
@@ -193,6 +210,13 @@ pub fn member_card(person: &Person, score: i64, rank: usize, stones: &[Stone]) -
     c.paragraph(&person.name, (427.0, name_baseline), 493.0, 46.0, 2, PAPER);
     if let Some(squad) = &person.squad {
         c.text(&squad.name, 418.0, 426.0, 495.0, 36.0, mix(accent, PAPER, 0.60));
+    }
+
+    if snapped {
+        let gold = [255, 201, 100];
+        panel(&mut c.px, 415.0, 462.0, 258.0, 45.0, gold);
+        spark(&mut c.px, 452.0, 484.0, 13.0, INK);
+        c.text("SNAPPER", 477.0, 495.0, 167.0, 29.0, INK);
     }
 
     panel(&mut c.px, 47.0, 520.0, 904.0, 204.0, [22, 27, 44]);
@@ -244,6 +268,17 @@ pub fn member_card(person: &Person, score: i64, rank: usize, stones: &[Stone]) -
                 mix(INK, MUTED, 0.36),
                 3.0,
             );
+        }
+    }
+    if !jokers.is_empty() {
+        panel(&mut c.px, 47.0, 969.0, 904.0, 121.0, [22, 27, 44]);
+        c.text("JOKERS HELD", 75.0, 1007.0, 600.0, 28.0, PAPER);
+        for (index, &joker) in jokers.iter().take(3).enumerate() {
+            let x = 75.0 + index as f32 * 284.0;
+            let color = mix(jokers::accent(joker), PAPER, 0.28);
+            panel(&mut c.px, x, 1018.0, 274.0, 54.0, mix(INK, color, 0.19));
+            rect(&mut c.px, x + 4.0, 1024.0, 5.0, 42.0, color);
+            c.text(joker.name(), x + 15.0, 1054.0, 250.0, 24.0, color);
         }
     }
     frame(&mut c.px, accent);
@@ -335,33 +370,24 @@ mod tests;
 
 // --- added for the caps / Snap / mystery cards round (signatures are the contract) ---
 
-/// Rule card `page` (1..=RULE_PAGES) of the "How to play" series.
 pub const RULE_PAGES: usize = 6;
+
+/// Rule card `page` (1..=RULE_PAGES) of the "How to play" series.
 pub fn rules(page: usize) -> Option<Vec<u8>> {
-    let _ = page;
-    flat_card(1200, 1200, [20, 20, 30])
+    rules::rules(page)
 }
 
 /// A face-down mystery card drop: the card back with a big "?".
 pub fn card_back(seconds_left: i64) -> Option<Vec<u8>> {
-    let _ = seconds_left;
-    flat_card(1000, 1000, [60, 20, 90])
+    jokers::card_back(seconds_left)
 }
 
 /// The flip: `who` grabbed it and this is what it was.
 pub fn card_reveal(card: super::Joker, who: &Person) -> Option<Vec<u8>> {
-    let _ = (card, who);
-    flat_card(1000, 1000, [60, 20, 90])
+    jokers::card_reveal(card, who)
 }
 
 /// The Snap: `who` holds all six Stones.
 pub fn snap(who: &Person) -> Option<Vec<u8>> {
-    let _ = who;
-    flat_card(1200, 900, [200, 160, 40])
-}
-
-fn flat_card(w: u32, h: u32, rgb: [u8; 3]) -> Option<Vec<u8>> {
-    let mut px = tiny_skia::Pixmap::new(w, h)?;
-    px.fill(tiny_skia::Color::from_rgba8(rgb[0], rgb[1], rgb[2], 255));
-    px.encode_png().ok()
+    jokers::snap(who)
 }

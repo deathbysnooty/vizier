@@ -236,14 +236,32 @@ fn holding_for(conn: &Connection, raid: i64) -> rusqlite::Result<Option<Holding>
     .optional()
 }
 
-fn active_holdings(conn: &Connection) -> rusqlite::Result<Vec<Holding>> {
+fn active_holdings(conn: &Connection, snap_only: bool) -> rusqlite::Result<Vec<Holding>> {
     conn.prepare(
         "SELECT raid_id, channel_id, old_name, locked_name, state, guild_id
-         FROM dd_raid_takeovers WHERE state IN ('reserved', 'held', 'unverified')
+         FROM dd_raid_takeovers AS t WHERE state IN ('reserved', 'held', 'unverified')
+         AND (NOT ?1 OR EXISTS (SELECT 1 FROM dd_raid_snap_release WHERE raid_id = t.raid_id))
          ORDER BY taken_at DESC, raid_id DESC",
     )?
-    .query_map([], Holding::from_row)?
+    .query_map([snap_only], Holding::from_row)?
     .collect()
+}
+
+pub(super) fn queue_snap_release(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO dd_raid_snap_release (raid_id)
+         SELECT raid_id FROM dd_raid_takeovers WHERE state IN ('reserved', 'held', 'unverified')",
+        [],
+    )?;
+    Ok(())
+}
+
+fn queued_for_snap(conn: &Connection, raid: i64) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM dd_raid_snap_release WHERE raid_id = ?1)",
+        [raid],
+        |row| row.get(0),
+    )
 }
 
 fn reserve_take(
@@ -285,8 +303,9 @@ fn claim_restore(conn: &Connection, guild: u64, raid: i64) -> rusqlite::Result<O
     }
     conn.execute(
         "UPDATE dd_raid_takeovers SET release_raid_id = ?1 WHERE raid_id = (
-            SELECT raid_id FROM dd_raid_takeovers
+            SELECT raid_id FROM dd_raid_takeovers AS t
             WHERE guild_id = ?2 AND raid_id < ?1 AND state = 'held' AND release_raid_id IS NULL
+            AND NOT EXISTS (SELECT 1 FROM dd_raid_snap_release WHERE raid_id = t.raid_id)
             ORDER BY taken_at DESC, raid_id DESC LIMIT 1
          ) AND NOT EXISTS (SELECT 1 FROM dd_raid_takeovers WHERE release_raid_id = ?1)",
         params![raid, guild as i64],
@@ -294,7 +313,8 @@ fn claim_restore(conn: &Connection, guild: u64, raid: i64) -> rusqlite::Result<O
     let holding = conn
         .query_row(
             "SELECT raid_id, channel_id, old_name, locked_name, state, guild_id
-         FROM dd_raid_takeovers WHERE release_raid_id = ?1 AND guild_id = ?2",
+             FROM dd_raid_takeovers AS t WHERE release_raid_id = ?1 AND guild_id = ?2
+             AND NOT EXISTS (SELECT 1 FROM dd_raid_snap_release WHERE raid_id = t.raid_id)",
             params![raid, guild as i64],
             Holding::from_row,
         )
@@ -335,7 +355,7 @@ fn mark_held(conn: &Connection, raid: i64, now: i64) -> rusqlite::Result<()> {
 }
 
 pub(super) fn taken_channels(conn: &Connection) -> rusqlite::Result<Vec<u64>> {
-    Ok(active_holdings(conn)?
+    Ok(active_holdings(conn, false)?
         .into_iter()
         .filter(|entry| entry.state == "held")
         .map(|entry| entry.channel)
@@ -347,7 +367,7 @@ pub(super) async fn take(ctx: &Context, guild: GuildId, raid: i64, now: i64) -> 
     let filter = ChannelFilter::new(true);
     let saved = {
         let conn = store.lock();
-        if no_effect(&conn, raid)? {
+        if no_effect(&conn, raid)? || queued_for_snap(&conn, raid)? {
             return Ok(None);
         }
         holding_for(&conn, raid)?
@@ -356,7 +376,7 @@ pub(super) async fn take(ctx: &Context, guild: GuildId, raid: i64, now: i64) -> 
     let holding = if let Some(saved) = saved {
         saved
     } else {
-        let active = active_holdings(&store.lock())?;
+        let active = active_holdings(&store.lock(), false)?;
         if active.len() >= usize::from(MAX_HELD) {
             remember_no_effect(&store.lock(), raid)?;
             return Ok(None);
@@ -432,18 +452,19 @@ async fn restore(ctx: &Context, holding: &Holding) -> anyhow::Result<bool> {
 }
 
 /// Returns whether the caller should retry cleanup.
-pub(super) async fn release_all(ctx: &Context) -> bool {
+pub(super) async fn release_all(ctx: &Context, snap_only: bool) -> bool {
     let Some(store) = db() else { return false };
-    let holdings = match active_holdings(&store.lock()) {
+    let holdings = match active_holdings(&store.lock(), snap_only) {
         Ok(holdings) => holdings,
         Err(err) => {
             tracing::warn!(%err, "doomsday: could not read channels to restore");
             return true;
         }
     };
+    let outcomes = futures::future::join_all(holdings.iter().map(|holding| restore(ctx, holding))).await;
     let mut retry = false;
-    for holding in holdings {
-        if let Err(err) = restore(ctx, &holding).await {
+    for (holding, outcome) in holdings.iter().zip(outcomes) {
+        if let Err(err) = outcome {
             tracing::warn!(%err, channel = holding.channel, "doomsday: channel restore will be retried");
             retry = true;
         }
@@ -593,6 +614,31 @@ mod tests {
         mark_held(&conn, 2, 23).unwrap();
         assert_eq!(taken_channels(&conn).unwrap(), [101, 102]);
         assert_eq!(claim_restore(&conn, 10, 3).unwrap().unwrap().channel, 101);
+    }
+
+    #[test]
+    fn doomsday_snap_restore_retries_only_takeovers_active_at_the_snap() {
+        let conn = memory();
+        reserve_take(&conn, 1, 10, 101, "chat", 10).unwrap().unwrap();
+        reserve_take(&conn, 2, 10, 102, "movies", 20).unwrap().unwrap();
+        mark_held(&conn, 1, 11).unwrap();
+        assert_eq!(claim_restore(&conn, 10, 3).unwrap().unwrap().channel, 101);
+
+        let tx = conn.unchecked_transaction().unwrap();
+        queue_snap_release(&tx).unwrap();
+        tx.commit().unwrap();
+        assert!(queued_for_snap(&conn, 1).unwrap());
+        assert!(queued_for_snap(&conn, 2).unwrap());
+        assert!(claim_restore(&conn, 10, 3).unwrap().is_none());
+        assert!(claim_restore(&conn, 10, 4).unwrap().is_none());
+
+        set_state(&conn, 1, "restored").unwrap();
+        reserve_take(&conn, 5, 10, 101, "chat", 40).unwrap().unwrap();
+        mark_held(&conn, 5, 41).unwrap();
+        super::super::super::init(&conn).unwrap();
+        let pending = active_holdings(&conn, true).unwrap();
+        assert_eq!(pending.iter().map(|holding| holding.raid).collect::<Vec<_>>(), [2]);
+        assert_eq!(claim_restore(&conn, 10, 6).unwrap().unwrap().raid, 5);
     }
 
     #[test]

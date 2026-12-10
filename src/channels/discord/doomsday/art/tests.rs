@@ -4,8 +4,9 @@ use tiny_skia::Pixmap;
 
 use super::canvas::{INK, PAPER, circle, line, mix, poly, rect};
 use super::{
-    Person, SquadBadge, Stone, banner, finale, member_card, raid, raid_result, spoiler_notice, squads_open, standings,
-    stone_claimed, stone_clash, stone_drop, takeover,
+    Joker, Person, RULE_PAGES, SquadBadge, Stone, banner, card_back, card_reveal, finale,
+    member_card, member_inventory, raid, raid_result, rules, snap, spoiler_notice, squads_open,
+    standings, stone_claimed, stone_clash, stone_drop, takeover,
 };
 
 struct Preview {
@@ -221,10 +222,39 @@ fn samples(mut render: impl FnMut(Preview)) {
     capture("21-release-banner-shield-off", (1200, 500), &|| {
         banner("RELEASE DAY", "KEEP PLOT TALK TAGGED", [228, 170, 86])
     });
+    for (i, name) in [
+        "22-rules-launch",
+        "23-rules-stones",
+        "24-rules-raids",
+        "25-rules-jokers",
+        "26-rules-squads",
+        "27-rules-points",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        capture(name, (1200, 1200), &|| rules(i + 1));
+    }
+    capture("28-joker-back", (1000, 1000), &|| card_back(120));
+    for (joker, name) in Joker::ALL.into_iter().zip([
+        "29-joker-huang",
+        "30-joker-chai",
+        "31-joker-mummy",
+        "32-joker-jio",
+        "33-joker-restart",
+    ]) {
+        capture(name, (1000, 1000), &|| card_reveal(joker, &long));
+    }
+    capture("34-snap", (1200, 900), &|| snap(&long));
+    capture("35-member-inventory", (1000, 1144), &|| {
+        member_inventory(&long, 542, 15, &Stone::ALL[..3], &Joker::ALL[2..], true)
+    });
 }
 
 #[test]
 fn doomsday_art_cards_encode_at_contract_sizes() {
+    assert!(rules(0).is_none());
+    assert!(rules(RULE_PAGES + 1).is_none());
     samples(|Preview { name, size, png, .. }| {
         let png = png.unwrap_or_else(|| panic!("{name}: card returned no PNG"));
         let pixmap = Pixmap::decode_png(&png).unwrap_or_else(|e| panic!("{name}: {e}"));

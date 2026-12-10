@@ -1,12 +1,19 @@
 //! Raid state, combat, and scoring. Network operations happen after committing SQLite changes.
 
+use std::{collections::BTreeMap, fmt::Write as _};
+
 use rusqlite::{Connection, OptionalExtension, Result, Row, Transaction, TransactionBehavior, params};
 
 use super::super::{art, score, squad};
 
 const HIT_COOLDOWN_MS: i64 = 4_000;
 const COMBO_WINDOW_MS: i64 = 10_000;
+const DAMAGE_CAP: i64 = 150;
+const RAID_WON_POINTS: i64 = 60;
+const RAID_LOST_POINTS: i64 = 20;
 const LIBERATION_POINTS: i64 = 50;
+pub(super) const FINAL_CAP: i64 = 500;
+pub(super) const SQUAD_BONUS: i64 = 300;
 
 /// Preserve raid history from before squads opened. Those strikes count as solo.
 pub(super) fn migrate(conn: &Connection) -> Result<()> {
@@ -339,29 +346,108 @@ fn award_damage(conn: &Connection, raid: &Raid, ts: i64) -> Result<()> {
         score::Kind::Damage
     };
     let mut stmt = conn.prepare(
-        "SELECT user_id, squad_id, SUM(damage) FROM dd_raid_strikes WHERE raid_id = ?1 GROUP BY user_id, squad_id",
+        "SELECT user_id, squad_id, damage FROM dd_raid_strikes WHERE raid_id = ?1
+         ORDER BY user_id, at_ms, id",
     )?;
-    let damage = stmt.query_map([raid.id], |row| {
+    let strikes = stmt.query_map([raid.id], |row| {
         Ok((
-            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(0)? as u64,
             row.get::<_, Option<i64>>(1)?,
             row.get::<_, i64>(2)?,
         ))
     })?;
-    for entry in damage {
-        let (user, squad, damage) = entry?;
-        let mut dedupe = format!("raid:{}:{}:{user}", raid.id, kind.key());
-        if let Some(squad_id) = squad {
-            dedupe.push_str(&format!(":{squad_id}"));
+    // Spend each user's cap in strike order before grouping by squad. A swap
+    // mid-fight cannot reset the cap or move earlier strikes to the new squad.
+    let mut user_in_progress = None;
+    let mut remaining = 0;
+    let mut credits = BTreeMap::new();
+    for strike in strikes {
+        let (user, squad, damage) = strike?;
+        if user_in_progress != Some(user) {
+            user_in_progress = Some(user);
+            remaining = if raid.final_battle {
+                FINAL_CAP
+            } else {
+                let used = score::daily_cap_used(conn, user, ts)?;
+                DAMAGE_CAP.min(score::DAILY_CAP.saturating_sub(used).max(0))
+            };
         }
         let points = if raid.final_battle {
             damage.saturating_mul(2)
         } else {
             damage
-        };
-        score::add(conn, user as u64, squad, kind, points, ts, &dedupe)?;
+        }
+        .min(remaining);
+        *credits.entry((user, squad)).or_insert(0) += points;
+        remaining -= points;
+    }
+    for ((user, squad), points) in credits {
+        let mut dedupe = format!("raid:{}:{}:{user}", raid.id, kind.key());
+        if let Some(squad_id) = squad {
+            let _ = write!(dedupe, ":{squad_id}");
+        }
+        score::add(conn, user, squad, kind, points, ts, &dedupe)?;
     }
     Ok(())
+}
+
+fn award_outcome(conn: &Connection, raid_id: i64, points: i64, ts: i64) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT user_id, squad_id FROM (
+             SELECT user_id, squad_id,
+                    ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY at_ms DESC, id DESC) AS recent
+             FROM dd_raid_strikes WHERE raid_id = ?1
+         ) WHERE recent = 1",
+    )?;
+    let hitters = stmt.query_map([raid_id], |row| {
+        Ok((row.get::<_, i64>(0)? as u64, row.get(1)?))
+    })?;
+    for hitter in hitters {
+        let (user, squad_id) = hitter?;
+        score::add(
+            conn,
+            user,
+            squad_id,
+            score::Kind::RaidOutcome,
+            points,
+            ts,
+            &format!("raid:{raid_id}:raid_outcome:{user}"),
+        )?;
+    }
+    Ok(())
+}
+
+fn award_final_bonus(conn: &Connection, raid_id: i64, ts: i64) -> Result<()> {
+    let winner = conn
+        .query_row(
+            "SELECT s.id FROM dd_score p JOIN dd_squad s ON s.id = p.squad_id
+             WHERE p.dedupe GLOB ?1 AND s.dissolved_ts IS NULL
+             GROUP BY s.id HAVING SUM(p.amount) > 0 ORDER BY SUM(p.amount) DESC, s.id LIMIT 1",
+            [format!("raid:{raid_id}:final:*")],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(squad_id) = winner {
+        score::add(
+            conn,
+            0,
+            Some(squad_id),
+            score::Kind::SquadBonus,
+            SQUAD_BONUS,
+            ts,
+            &format!("raid:{raid_id}:squad_bonus"),
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn final_bonus_squad(conn: &Connection, raid_id: i64) -> Result<Option<String>> {
+    conn.query_row(
+        "SELECT s.name FROM dd_score p JOIN dd_squad s ON s.id = p.squad_id WHERE p.dedupe = ?1",
+        [format!("raid:{raid_id}:squad_bonus")],
+        |row| row.get(0),
+    )
+    .optional()
 }
 
 pub(super) fn settle(conn: &Connection, raid_id: i64, liberated: bool) -> Result<()> {
@@ -372,8 +458,21 @@ pub(super) fn settle(conn: &Connection, raid_id: i64, liberated: bool) -> Result
     let Some(ts) = raid.finished_at else {
         return Ok(());
     };
-    if !raid.settled && (raid.state == RaidState::Won || raid.final_battle) {
-        award_damage(&tx, &raid, ts)?;
+    if !raid.settled {
+        if raid.final_battle {
+            award_damage(&tx, &raid, ts)?;
+            if matches!(raid.state, RaidState::Won | RaidState::Lost) {
+                award_final_bonus(&tx, raid_id, ts)?;
+            }
+        } else if matches!(raid.state, RaidState::Won | RaidState::Lost) {
+            award_damage(&tx, &raid, ts)?;
+            let points = if raid.state == RaidState::Won {
+                RAID_WON_POINTS
+            } else {
+                RAID_LOST_POINTS
+            };
+            award_outcome(&tx, raid_id, points, ts)?;
+        }
     }
     if liberated && raid.state == RaidState::Won {
         let mut stmt = tx.prepare("SELECT user_id, liberation_squad_id FROM dd_raid_hitters WHERE raid_id = ?1")?;
@@ -552,10 +651,67 @@ mod tests {
         squad::leave(&mut conn, 1, squad.id, START + 7).unwrap();
         settle(&conn, raid, true).unwrap();
         settle(&conn, raid, true).unwrap();
-        assert_eq!(score::member_total(&conn, 1).unwrap(), 90);
-        assert_eq!(score::member_total(&conn, 2).unwrap(), 180);
+        assert_eq!(score::member_total(&conn, 1).unwrap(), 150);
+        assert_eq!(score::member_total(&conn, 2).unwrap(), 240);
         let totals = score::squad_totals(&conn).unwrap();
-        assert_eq!((totals[0].0.id, totals[0].1), (squad.id, 250));
+        assert_eq!((totals[0].0.id, totals[0].1), (squad.id, 370));
+    }
+
+    #[test]
+    fn doomsday_raid_uses_uncapped_hp_damage_and_personal_score_caps_even_on_a_loss() {
+        let mut conn = memory();
+        let raid = reserve(&conn, planned_raid(START, 500, false)).unwrap().unwrap().id;
+        let squad = squad::create(&mut conn, 2, "Chai Crew", START).unwrap();
+        score::add(&conn, 2, Some(squad.id), score::Kind::StoneHeld, 560, START, "before-raid").unwrap();
+
+        assert_eq!(hit(&conn, press(raid, 1, 0, Action::Power)).unwrap(), applied(100, false));
+        assert_eq!(hit(&conn, press(raid, 1, 1_000, Action::Hit)).unwrap(), applied(20, false));
+        join_squad(&mut conn, 2, 1, START + 2);
+        for delay in [5_000, 9_000, 13_000] {
+            assert_eq!(hit(&conn, press(raid, 1, delay, Action::Hit)).unwrap(), applied(20, false));
+        }
+        assert_eq!(hit(&conn, press(raid, 2, 30_000, Action::Hit)).unwrap(), applied(20, false));
+        assert_eq!(get(&conn, raid).unwrap().unwrap().hp, 300);
+        close_open(&conn, raid, END, false).unwrap();
+        settle(&conn, raid, false).unwrap();
+        settle(&conn, raid, false).unwrap();
+
+        assert_eq!(score::paid(&conn, &format!("raid:{raid}:damage:1")).unwrap(), 120);
+        assert_eq!(score::paid(&conn, &format!("raid:{raid}:damage:1:{}", squad.id)).unwrap(), 30);
+        assert_eq!(score::top_members(&conn, Some(score::Kind::Damage), 5).unwrap(), [(1, 150), (2, 20)]);
+        assert_eq!(score::top_members(&conn, Some(score::Kind::RaidOutcome), 5).unwrap(), [(1, 20), (2, 20)]);
+        assert_eq!(score::member_total(&conn, 1).unwrap(), 170);
+        assert_eq!(score::member_total(&conn, 2).unwrap(), 600);
+    }
+
+    #[test]
+    fn doomsday_final_doubles_then_caps_per_person_and_credits_one_squad_bonus() {
+        let mut conn = memory();
+        let first = squad::create(&mut conn, 2, "Chai Crew", START).unwrap();
+        let second = squad::create(&mut conn, 3, "Metro Guardians", START).unwrap();
+        join_squad(&mut conn, 2, 1, START);
+        score::add(&conn, 1, None, score::Kind::Damage, 600, START, "daily-cap").unwrap();
+        let raid = reserve(&conn, planned_raid(0, 8_000, true)).unwrap().unwrap().id;
+        hit(&conn, press(raid, 1, 0, Action::Power)).unwrap();
+        hit(&conn, press(raid, 1, 1_000, Action::Hit)).unwrap();
+        squad::leave(&mut conn, 1, first.id, START + 2).unwrap();
+        join_squad(&mut conn, 3, 1, START + 3);
+        for delay in (5_000..=45_000).step_by(4_000) {
+            hit(&conn, press(raid, 1, delay, Action::Hit)).unwrap();
+        }
+        hit(&conn, press(raid, 3, 50_000, Action::Power)).unwrap();
+        assert_eq!(get(&conn, raid).unwrap().unwrap().hp, 7_550);
+        close_open(&conn, raid, END, false).unwrap();
+        settle(&conn, raid, false).unwrap();
+        settle(&conn, raid, false).unwrap();
+
+        assert_eq!(score::top_members(&conn, Some(score::Kind::Final), 5).unwrap(), [(1, 500), (3, 220)]);
+        assert_eq!(score::member_total(&conn, 1).unwrap(), 1_100);
+        assert_eq!(score::member_total(&conn, 3).unwrap(), 220);
+        assert!(score::top_members(&conn, Some(score::Kind::SquadBonus), 5).unwrap().is_empty());
+        assert!(score::top_members(&conn, Some(score::Kind::RaidOutcome), 5).unwrap().is_empty());
+        assert_eq!(final_bonus_squad(&conn, raid).unwrap().as_deref(), Some("Metro Guardians"));
+        assert_eq!(score::squad_totals(&conn).unwrap(), [(second, 780), (first, 240)]);
     }
 
     #[test]
@@ -610,6 +766,10 @@ mod tests {
             score::top_members(&conn, Some(score::Kind::Liberation), 5).unwrap(),
             vec![(1, LIBERATION_POINTS)]
         );
+        assert_eq!(
+            score::top_members(&conn, Some(score::Kind::RaidOutcome), 5).unwrap(),
+            vec![(1, RAID_WON_POINTS)]
+        );
         mark_reported(&conn, id).unwrap();
         assert!(unreported(&conn).unwrap().is_empty());
         assert!(reserve(&conn, planned_raid(START, 50, false)).unwrap().is_none());
@@ -640,11 +800,11 @@ mod tests {
             applied(30, false)
         );
         settle(&conn, raid, false).unwrap();
-        assert_eq!(score::member_total(&conn, 1).unwrap(), 50);
+        assert_eq!(score::member_total(&conn, 1).unwrap(), 110);
     }
 
     #[test]
-    fn dropped_posts_cancel_and_only_final_damage_scores_on_timeout() {
+    fn dropped_posts_cancel_and_posted_raids_settle_on_timeout() {
         let conn = memory();
         let no_post = reserve(&conn, planned_raid(START, 1_000, false)).unwrap().unwrap().id;
         assert!(reserve(&conn, planned_raid(START + 1, 1_000, false)).unwrap().is_none());
@@ -677,10 +837,9 @@ mod tests {
             assert_eq!(lost.finished_at, Some(END));
             settle(&conn, id, true).unwrap();
         }
-        assert!(
-            score::top_members(&conn, Some(score::Kind::Damage), 5)
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            score::top_members(&conn, Some(score::Kind::Damage), 5).unwrap(),
+            vec![(1, 20)]
         );
         assert!(
             score::top_members(&conn, Some(score::Kind::Liberation), 5)

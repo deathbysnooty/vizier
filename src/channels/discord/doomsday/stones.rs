@@ -4,16 +4,16 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use chrono::Utc;
-use rand::seq::IndexedRandom;
+use rand::seq::{IndexedRandom, SliceRandom};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serenity::all::{
     ChannelId, ChannelType, ComponentInteraction, Context, CreateActionRow, CreateAllowedMentions,
     CreateAttachment, CreateButton, CreateMessage, EditInteractionResponse, EditMessage, Guild,
-    GuildChannel, GuildId, Message, MessageId, PermissionOverwriteType, Permissions, UserId,
+    GuildChannel, GuildId, Message, MessageId, Nonce, PermissionOverwriteType, Permissions, UserId,
 };
 
 use super::super::{allowed_channels, control, frog_answer, house, msglog, points, stats, weekly};
-use super::{Phase, Stone, art, entry, score, squad};
+use super::{Joker, Phase, Stone, art, cards, entry, raid, score, squad};
 
 const PREFIX: &str = "dd:stone:";
 const DROP_SECONDS: i64 = 5 * 60;
@@ -22,6 +22,10 @@ const SETTLE_SECONDS: i64 = 2;
 const SETTLE_MS: i64 = SETTLE_SECONDS * 1000;
 const CLASH_COOLDOWN: i64 = 60 * 60;
 const CLASH_DAILY_LIMIT: i64 = 3;
+const JIO_DELAY_MS: i64 = 5000;
+const SCATTER_FIRST_DELAY: i64 = 3600;
+const SCATTER_SPACING: i64 = 2 * 3600 + 30 * 60;
+static RESTART_POSTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const POST_TIMEOUT: i64 = 20;
 const POST_RETRY_SECONDS: i64 = 2 * 60;
 const PLAY_PERMISSIONS: Permissions = Permissions::VIEW_CHANNEL
@@ -36,6 +40,10 @@ pub const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS dd_stone_clock (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         next_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS dd_stone_scatter (
+        stone TEXT PRIMARY KEY,
+        due_at INTEGER NOT NULL
     );
     CREATE TABLE IF NOT EXISTS dd_stone_round (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -56,6 +64,10 @@ pub const SCHEMA: &str = "
         first_correct_for INTEGER,
         first_correct_squad_id INTEGER,
         first_correct_at_ms INTEGER,
+        challenger_jio INTEGER,
+        holder_jio INTEGER,
+        restart_of INTEGER,
+        restart_card INTEGER,
         winner INTEGER
     );
     CREATE UNIQUE INDEX IF NOT EXISTS dd_stone_one_drop ON dd_stone_round ((1))
@@ -71,6 +83,10 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         "holder_squad_id",
         "first_correct_for",
         "first_correct_squad_id",
+        "challenger_jio",
+        "holder_jio",
+        "restart_of",
+        "restart_card",
     ] {
         let present: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('dd_stone_round') WHERE name = ?1)",
@@ -84,6 +100,11 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             )?;
         }
     }
+    tx.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS dd_stone_one_restart ON dd_stone_round (restart_of)
+         WHERE restart_of IS NOT NULL",
+        [],
+    )?;
     tx.commit()
 }
 
@@ -93,6 +114,8 @@ struct Clash {
     holder: u64,
     challenger_squad_id: Option<i64>,
     holder_squad_id: Option<i64>,
+    challenger_jio: Option<i64>,
+    holder_jio: Option<i64>,
 }
 
 impl Clash {
@@ -112,6 +135,15 @@ impl Clash {
             }
         }
         Ok(None)
+    }
+
+    fn delayed(self, player: u64) -> bool {
+        let opposing_card = if player == self.challenger {
+            self.holder_jio
+        } else {
+            self.challenger_jio
+        };
+        opposing_card.is_some()
     }
 
     fn has_squads(self) -> bool {
@@ -138,6 +170,9 @@ struct Round {
     deadline_ms: Option<i64>,
     clash: Option<Clash>,
     first_correct: Option<CorrectAnswer>,
+    started_at: i64,
+    restart_of: Option<i64>,
+    restart_card: Option<i64>,
 }
 
 impl Round {
@@ -161,6 +196,9 @@ impl Round {
             post: row.get::<_, Option<i64>>("message_id")?.map(|id| id as u64),
             opened_at_ms: row.get("opened_at_ms")?,
             deadline_ms: row.get("deadline_ms")?,
+            started_at: row.get("started_at")?,
+            restart_of: row.get("restart_of")?,
+            restart_card: row.get("restart_card")?,
             clash: challenger
                 .map(|challenger| {
                     Ok::<_, rusqlite::Error>(Clash {
@@ -168,6 +206,8 @@ impl Round {
                         holder: row.get::<_, i64>("holder")? as u64,
                         challenger_squad_id: row.get("challenger_squad_id")?,
                         holder_squad_id: row.get("holder_squad_id")?,
+                        challenger_jio: row.get("challenger_jio")?,
+                        holder_jio: row.get("holder_jio")?,
                     })
                 })
                 .transpose()?,
@@ -191,6 +231,9 @@ impl Round {
 struct Outcome {
     round: Round,
     winner: Option<u64>,
+    earned: i64,
+    snapped: bool,
+    scattered: bool,
 }
 
 static BANK: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
@@ -275,7 +318,7 @@ fn active_rounds(conn: &Connection, channel: Option<u64>) -> rusqlite::Result<Ve
         .collect()
 }
 
-fn awake(now: i64) -> bool {
+pub(super) fn awake(now: i64) -> bool {
     matches!(points::ist_hour(now), 0 | 10..=23)
 }
 
@@ -284,7 +327,7 @@ fn can_open(now: i64, duration: i64) -> bool {
         && now + duration + SETTLE_SECONDS + POST_TIMEOUT < super::final_at()
 }
 
-fn next_drop(now: i64, delay: i64, morning_jitter: i64) -> i64 {
+pub(super) fn next_drop(now: i64, delay: i64, morning_jitter: i64) -> i64 {
     let due = now + delay;
     if awake(due) {
         return due;
@@ -326,7 +369,61 @@ fn drop_due(conn: &Connection, now: i64) -> rusqlite::Result<bool> {
         "SELECT EXISTS (SELECT 1 FROM dd_stone_round WHERE challenger IS NULL AND closed_at IS NULL)",
         [], |r| r.get(0),
     )?;
-    Ok(!active && awake(now) && now >= next)
+    let scatter = next_scattered(conn)?;
+    Ok(!active && awake(now) && now >= next && scatter.is_none_or(|(_, due)| now >= due))
+}
+
+fn next_scattered(conn: &Connection) -> rusqlite::Result<Option<(Stone, i64)>> {
+    conn.query_row(
+        "SELECT stone,due_at FROM dd_stone_scatter ORDER BY due_at LIMIT 1",
+        [],
+        |row| {
+            let key = row.get::<_, String>(0)?;
+            Ok((
+                Stone::from_key(&key).ok_or(rusqlite::Error::InvalidQuery)?,
+                row.get(1)?,
+            ))
+        },
+    )
+    .optional()
+}
+
+/// Travel through open drop hours, keeping spaced drops even when dawn interrupts the scatter.
+fn scatter_after(mut now: i64, mut seconds: i64) -> i64 {
+    loop {
+        if !awake(now) {
+            now = next_drop(now, 0, 0);
+        }
+        let day = points::ist_day_start(&points::ist_day(now)).unwrap_or(now);
+        let until_close = if points::ist_hour(now) == 0 {
+            day + 3600
+        } else {
+            day + 25 * 3600
+        };
+        let open_for = until_close - now;
+        if seconds < open_for {
+            return now + seconds;
+        }
+        seconds -= open_for;
+        now = until_close;
+    }
+}
+
+fn scatter(conn: &Connection, now: i64) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM dd_stone_holding", [])?;
+    let mut order = Stone::ALL;
+    order.shuffle(&mut rand::rng());
+    for (index, stone) in order.into_iter().enumerate() {
+        conn.execute(
+            "INSERT INTO dd_stone_scatter (stone,due_at) VALUES (?1,?2)
+             ON CONFLICT (stone) DO UPDATE SET due_at=excluded.due_at",
+            params![
+                stone.key(),
+                scatter_after(now, SCATTER_FIRST_DELAY + index as i64 * SCATTER_SPACING)
+            ],
+        )?;
+    }
+    set_next(conn, now)
 }
 
 fn reserve_drop(conn: &mut Connection, channel: u64, now: i64) -> rusqlite::Result<Option<Round>> {
@@ -339,13 +436,18 @@ fn reserve_drop(conn: &mut Connection, channel: u64, now: i64) -> rusqlite::Resu
         .into_iter()
         .filter_map(|(stone, holder)| holder.is_none().then_some(stone))
         .collect();
-    let stone = wild.choose(&mut rand::rng()).copied();
+    let scatter = next_scattered(&tx)?;
+    let stone = scatter
+        .map(|(stone, _)| stone)
+        .or_else(|| wild.choose(&mut rand::rng()).copied());
     tx.execute(
         "INSERT INTO dd_stone_round (channel_id, stone, riddle, started_at) VALUES (?1, ?2, ?3, ?4)",
         params![channel as i64, stone.map(Stone::key), next_riddle(&tx, stone)?, now],
     )?;
     let round = find_round(&tx, tx.last_insert_rowid())?;
-    set_next(&tx, schedule_drop(now))?;
+    if scatter.is_none() {
+        set_next(&tx, schedule_drop(now))?;
+    }
     tx.commit()?;
     Ok(Some(round))
 }
@@ -369,7 +471,7 @@ fn claim(conn: &Connection, round: &Round, answer: CorrectAnswer) -> rusqlite::R
             answer.player,
             answer.squad_id,
             score::Kind::StoneClaim,
-            25,
+            50,
             answer.at_ms / 1000,
             &format!("stone:claim:{}", round.id),
         )?;
@@ -387,6 +489,8 @@ enum Challenge {
     Cooldown,
     DailyLimit,
     NeedToken,
+    ChaiBreak,
+    MummyKaPhone,
 }
 
 impl Challenge {
@@ -400,6 +504,10 @@ impl Challenge {
             Self::Cooldown => "Give this holder an hour between Clashes for this Stone.",
             Self::DailyLimit => "You've started all 3 of your Clashes for today.",
             Self::NeedToken => "You need an unused Clash token. Win one in the next trivia drop!",
+            Self::ChaiBreak => {
+                "☕ This holder is on Chai Break. Try again when their shield wears off."
+            }
+            Self::MummyKaPhone => "📱 Mummy Ka Phone! The holder cancelled this Clash.",
         }
     }
 }
@@ -440,9 +548,12 @@ fn challenge_status(
     {
         return Ok(Challenge::SquadStone);
     }
+    if cards::chai_until(conn, holder, now)?.is_some() {
+        return Ok(Challenge::ChaiBreak);
+    }
     let (busy, cooldown): (bool, bool) = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM dd_stone_round WHERE stone = ?1 AND challenger IS NOT NULL AND closed_at IS NULL),
-                EXISTS (SELECT 1 FROM dd_stone_round WHERE stone = ?1 AND holder = ?2 AND started_at > ?3)",
+                EXISTS (SELECT 1 FROM dd_stone_round WHERE stone = ?1 AND holder = ?2 AND started_at > ?3 AND restart_of IS NULL)",
         params![target.stone.key(), holder as i64, now - CLASH_COOLDOWN],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -454,7 +565,7 @@ fn challenge_status(
     }
     let today = points::ist_day_start(&points::ist_day(now)).unwrap_or(now);
     let starts: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM dd_stone_round WHERE challenger = ?1 AND started_at >= ?2",
+        "SELECT COUNT(*) FROM dd_stone_round WHERE challenger = ?1 AND started_at >= ?2 AND restart_of IS NULL",
         params![user as i64, today],
         |r| r.get(0),
     )?;
@@ -486,13 +597,25 @@ fn reserve_clash(
     } else {
         None
     };
+    if cards::spend(&tx, holder, Joker::MummyKaPhone, now)?.is_some() {
+        tx.execute(
+            "INSERT INTO dd_stone_round (channel_id,stone,riddle,started_at,challenger,holder,closed_at)
+             VALUES (?1,?2,'',?3,?4,?5,?3)",
+            params![channel as i64, target.stone.key(), now, user as i64, holder as i64],
+        )?;
+        tx.commit()?;
+        return Ok(Err(Challenge::MummyKaPhone));
+    }
+    let challenger_jio = cards::spend(&tx, user, Joker::JioNetworkDown, now)?;
+    let holder_jio = cards::spend(&tx, holder, Joker::JioNetworkDown, now)?;
     tx.execute(
         "INSERT INTO dd_stone_round (
-            channel_id, stone, riddle, started_at, challenger, holder, token_id, challenger_squad_id, holder_squad_id
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            channel_id, stone, riddle, started_at, challenger, holder, token_id, challenger_squad_id,
+            holder_squad_id, challenger_jio, holder_jio
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             channel as i64, target.stone.key(), next_riddle(&tx, Some(target.stone))?, now, user as i64, holder as i64,
-            token, squad::id_of(&tx, user)?, squad::id_of(&tx, holder)?,
+            token, squad::id_of(&tx, user)?, squad::id_of(&tx, holder)?, challenger_jio, holder_jio,
         ],
     )?;
     let round = find_round(&tx, tx.last_insert_rowid())?;
@@ -506,21 +629,49 @@ fn mark_posted(
     message: u64,
     opened_at_ms: i64,
 ) -> rusqlite::Result<bool> {
-    let rows = conn.execute(
-        "UPDATE dd_stone_round SET message_id = ?1, opened_at_ms = ?2, deadline_ms = ?3 WHERE id = ?4 AND message_id IS NULL",
-        params![message as i64, opened_at_ms, opened_at_ms + round.duration() * 1000, round.id],
+    let tx = conn.unchecked_transaction()?;
+    let rows = tx.execute(
+        "UPDATE dd_stone_round SET message_id = ?1, opened_at_ms = ?2, deadline_ms = ?3
+         WHERE id = ?4 AND message_id IS NULL AND closed_at IS NULL",
+        params![
+            message as i64,
+            opened_at_ms,
+            opened_at_ms + round.duration() * 1000,
+            round.id
+        ],
     )?;
+    if rows == 1
+        && round.clash.is_none()
+        && let Some(stone) = round.stone
+    {
+        let scattered = tx.execute("DELETE FROM dd_stone_scatter WHERE stone=?1", [stone.key()])?;
+        if scattered == 1 && next_scattered(&tx)?.is_none() {
+            set_next(&tx, schedule_drop(opened_at_ms / 1000))?;
+        }
+    }
+    tx.commit()?;
     Ok(rows == 1)
+}
+
+fn refund_jio(conn: &Connection, round: &Round) -> rusqlite::Result<()> {
+    if let Some(clash) = round.clash {
+        cards::refund(conn, clash.challenger_jio)?;
+        cards::refund(conn, clash.holder_jio)?;
+    }
+    Ok(())
 }
 
 fn abandon_unposted(conn: &mut Connection, round: &Round, retry_at: i64) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
     let removed = tx.execute(
-        "DELETE FROM dd_stone_round WHERE id = ?1 AND message_id IS NULL",
+        "DELETE FROM dd_stone_round WHERE id = ?1 AND message_id IS NULL AND closed_at IS NULL",
         [round.id],
     )?;
-    if removed != 0 && round.clash.is_none() {
-        set_next(&tx, retry_at)?;
+    if removed != 0 {
+        refund_jio(&tx, round)?;
+        if round.clash.is_none() {
+            set_next(&tx, retry_at)?;
+        }
     }
     tx.commit()
 }
@@ -561,6 +712,9 @@ fn receive_answer(conn: &mut Connection, answer: Answer<'_>) -> rusqlite::Result
             let Some(player) = clash.player_for(&tx, answer.user)? else {
                 continue;
             };
+            if clash.delayed(player) && answer.sent_at_ms < opened_at_ms + JIO_DELAY_MS {
+                continue;
+            }
             player
         } else {
             if clash_reply {
@@ -597,8 +751,166 @@ fn receive_answer(conn: &mut Connection, answer: Answer<'_>) -> rusqlite::Result
     Ok(false)
 }
 
+fn reserve_restart(
+    conn: &Connection,
+    round: &Round,
+    clash: Clash,
+    stone: Stone,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    if round.restart_of.is_some()
+        || now + CLASH_SECONDS + SETTLE_SECONDS + POST_TIMEOUT >= super::final_at()
+    {
+        return Ok(false);
+    }
+    let loser = if round
+        .first_correct
+        .is_some_and(|a| a.player == clash.challenger)
+    {
+        clash.holder
+    } else {
+        clash.challenger
+    };
+    let Some(card) = cards::spend(conn, loser, Joker::LoduchandRestart, now)? else {
+        return Ok(false);
+    };
+    close_round(conn, round.id, None, now)?;
+    conn.execute(
+        "INSERT INTO dd_stone_round (
+            channel_id,stone,riddle,started_at,challenger,holder,challenger_squad_id,
+            holder_squad_id,restart_of,restart_card
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        params![
+            round.channel as i64,
+            stone.key(),
+            next_riddle(conn, Some(stone))?,
+            now,
+            clash.challenger as i64,
+            clash.holder as i64,
+            clash.challenger_squad_id,
+            clash.holder_squad_id,
+            round.id,
+            card,
+        ],
+    )?;
+    Ok(true)
+}
+
+fn unposted(conn: &Connection, restarts: bool) -> rusqlite::Result<Vec<Round>> {
+    let mut stmt = conn.prepare(
+        "SELECT * FROM dd_stone_round WHERE closed_at IS NULL AND message_id IS NULL
+         AND (restart_of IS NOT NULL)=?1 ORDER BY id",
+    )?;
+    stmt.query_map([restarts], Round::read)?.collect()
+}
+
+fn trigger_snap(
+    conn: &Connection,
+    round: &Round,
+    answer: CorrectAnswer,
+    now: i64,
+    outcomes: &mut Vec<Outcome>,
+) -> rusqlite::Result<bool> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM dd_stone_holding WHERE holder=?1",
+        [answer.player as i64],
+        |row| row.get(0),
+    )?;
+    if count != Stone::ALL.len() as i64 {
+        return Ok(false);
+    }
+    let ts = answer.at_ms / 1000;
+    pay_holdings(conn, ts)?;
+    cards::record_snap(conn, answer.player, answer.squad_id, ts, round.channel)?;
+    scatter(conn, now)?;
+    for round in active_rounds(conn, None)?
+        .into_iter()
+        .filter(|round| round.clash.is_some())
+    {
+        close_round(conn, round.id, None, now)?;
+        outcomes.push(Outcome {
+            round,
+            winner: None,
+            earned: 0,
+            snapped: false,
+            scattered: true,
+        });
+    }
+    for round in unposted(conn, false)?
+        .into_iter()
+        .chain(unposted(conn, true)?)
+    {
+        if round.clash.is_some() {
+            conn.execute(
+                "UPDATE dd_stone_round SET closed_at=?1,token_id=NULL WHERE id=?2",
+                params![now, round.id],
+            )?;
+            refund_jio(conn, &round)?;
+            cards::refund(conn, round.restart_card)?;
+        }
+    }
+    Ok(true)
+}
+
+fn settle_round(
+    conn: &Connection,
+    round: Round,
+    now: i64,
+    outcomes: &mut Vec<Outcome>,
+) -> rusqlite::Result<bool> {
+    let mut earned = 0;
+    let (winner, acquired) = if let (Some(clash), Some(stone)) = (round.clash, round.stone) {
+        if let Some(answer) = round.first_correct.filter(|a| a.player == clash.challenger) {
+            let changed = conn.execute(
+                "UPDATE dd_stone_holding SET holder = ?1 WHERE stone = ?2 AND holder = ?3",
+                params![answer.player as i64, stone.key(), clash.holder as i64],
+            )?;
+            if changed != 1 {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let dedupe = format!("stone:steal:{}", round.id);
+            score::add(
+                conn,
+                answer.player,
+                answer.squad_id,
+                score::Kind::StoneSteal,
+                75,
+                answer.at_ms / 1000,
+                &dedupe,
+            )?;
+            earned = score::paid(conn, &dedupe)?;
+            (Some(answer.player), Some(answer))
+        } else {
+            (Some(clash.holder), None)
+        }
+    } else if let Some(answer) = round.first_correct {
+        claim(conn, &round, answer)?;
+        if round.stone.is_some() {
+            earned = score::paid(conn, &format!("stone:claim:{}", round.id))?;
+        }
+        (Some(answer.player), round.stone.map(|_| answer))
+    } else {
+        (None, None)
+    };
+    close_round(conn, round.id, winner, now)?;
+    let snapped = if let Some(answer) = acquired {
+        trigger_snap(conn, &round, answer, now, outcomes)?
+    } else {
+        false
+    };
+    outcomes.push(Outcome {
+        round,
+        winner,
+        earned,
+        snapped,
+        scattered: false,
+    });
+    Ok(snapped)
+}
+
 fn finish_rounds(conn: &Connection, now_ms: i64) -> rusqlite::Result<Vec<Outcome>> {
     let mut outcomes = Vec::new();
+    let now = now_ms / 1000;
     for round in active_rounds(conn, None)? {
         let Some(decided_at) = round.first_correct.map(|a| a.at_ms).or(round.deadline_ms) else {
             continue;
@@ -606,38 +918,14 @@ fn finish_rounds(conn: &Connection, now_ms: i64) -> rusqlite::Result<Vec<Outcome
         if now_ms < decided_at + SETTLE_MS {
             continue;
         }
-        let score_at = decided_at / 1000;
-
-        let winner = if let (Some(clash), Some(stone)) = (round.clash, round.stone) {
-            if let Some(answer) = round.first_correct.filter(|a| a.player == clash.challenger) {
-                let changed = conn.execute(
-                    "UPDATE dd_stone_holding SET holder = ?1 WHERE stone = ?2 AND holder = ?3",
-                    params![answer.player as i64, stone.key(), clash.holder as i64],
-                )?;
-                if changed != 1 {
-                    return Err(rusqlite::Error::InvalidQuery);
-                }
-                score::add(
-                    conn,
-                    answer.player,
-                    answer.squad_id,
-                    score::Kind::StoneSteal,
-                    40,
-                    score_at,
-                    &format!("stone:steal:{}", round.id),
-                )?;
-                Some(answer.player)
-            } else {
-                Some(clash.holder)
-            }
-        } else if let Some(answer) = round.first_correct {
-            claim(conn, &round, answer)?;
-            Some(answer.player)
-        } else {
-            None
-        };
-        close_round(conn, round.id, winner, now_ms / 1000)?;
-        outcomes.push(Outcome { round, winner });
+        if let (Some(clash), Some(stone)) = (round.clash, round.stone)
+            && reserve_restart(conn, &round, clash, stone, now)?
+        {
+            continue;
+        }
+        if settle_round(conn, round, now, &mut outcomes)? {
+            break;
+        }
     }
     Ok(outcomes)
 }
@@ -651,7 +939,7 @@ fn pay_holdings(conn: &Connection, now: i64) -> rusqlite::Result<()> {
                 user,
                 squad::id_of(conn, user)?,
                 score::Kind::StoneHeld,
-                10,
+                15,
                 now,
                 &format!("stone:held:{}:{user}:{day}", stone.key()),
             )?;
@@ -663,18 +951,36 @@ fn pay_holdings(conn: &Connection, now: i64) -> rusqlite::Result<()> {
 fn advance(conn: &mut Connection, now_ms: i64, pay: bool) -> rusqlite::Result<Vec<Outcome>> {
     let tx = conn.transaction()?;
     let now = now_ms / 1000;
-    let stale_drop = tx.execute(
-        "DELETE FROM dd_stone_round WHERE challenger IS NULL AND message_id IS NULL AND started_at <= ?1",
-        [now - POST_RETRY_SECONDS],
-    )?;
-    if stale_drop != 0 {
-        set_next(&tx, now)?;
+    for round in unposted(&tx, false)?
+        .into_iter()
+        .filter(|round| round.started_at <= now - POST_RETRY_SECONDS)
+    {
+        tx.execute("DELETE FROM dd_stone_round WHERE id=?1", [round.id])?;
+        refund_jio(&tx, &round)?;
+        if round.clash.is_none() {
+            set_next(&tx, now)?;
+        }
     }
-    tx.execute(
-        "DELETE FROM dd_stone_round WHERE message_id IS NULL AND started_at <= ?1",
-        [now - POST_RETRY_SECONDS],
-    )?;
-    let outcomes = finish_rounds(&tx, now_ms)?;
+    let mut outcomes = Vec::new();
+    let mut snapped = false;
+    for round in unposted(&tx, true)?
+        .into_iter()
+        .filter(|round| round.started_at <= now - POST_RETRY_SECONDS)
+    {
+        let Some(parent) = round.restart_of else {
+            continue;
+        };
+        close_round(&tx, round.id, None, now)?;
+        cards::refund(&tx, round.restart_card)?;
+        let original = find_round(&tx, parent)?;
+        if settle_round(&tx, original, now, &mut outcomes)? {
+            snapped = true;
+            break;
+        }
+    }
+    if !snapped {
+        outcomes.extend(finish_rounds(&tx, now_ms)?);
+    }
     if pay {
         pay_holdings(&tx, now)?;
     }
@@ -723,7 +1029,7 @@ fn bot_can(guild: &Guild, channel: &GuildChannel, bot: UserId, needed: Permissio
         .is_none_or(|member| guild.user_permissions_in(channel, member).contains(needed))
 }
 
-fn can_attach(ctx: &Context, channel: u64) -> bool {
+pub(super) fn can_attach(ctx: &Context, channel: u64) -> bool {
     let channel = ChannelId::new(channel);
     let bot = ctx.cache.current_user().id;
     ctx.cache.guilds().into_iter().all(|id| {
@@ -773,7 +1079,7 @@ async fn recent_activity(now: i64) -> Vec<u64> {
     }
 }
 
-async fn drop_channel(ctx: &Context, now: i64) -> Option<u64> {
+pub(super) async fn drop_channel(ctx: &Context, now: i64, public_only: bool) -> Option<u64> {
     let activity = recent_activity(now).await;
     let configured = super::channel();
     let houses = house::common_room_ids(ctx);
@@ -786,6 +1092,7 @@ async fn drop_channel(ctx: &Context, now: i64) -> Option<u64> {
     for channel in guild.channels.values().filter(|channel| {
         channel_ok(channel, configured, &allowed, &hidden)
             && bot_can(&guild, channel, bot, PLAY_PERMISSIONS)
+            && (!public_only || bot_can(&guild, channel, bot, Permissions::ATTACH_FILES))
     }) {
         let id = channel.id.get();
         let public_chat = everyone_permissions(&guild, channel).contains(PLAY_PERMISSIONS);
@@ -794,7 +1101,7 @@ async fn drop_channel(ctx: &Context, now: i64) -> Option<u64> {
         if named {
             fallback.push(id);
         }
-        if (public_chat || named)
+        if (public_chat || (!public_only && named))
             && let Some(rank) = activity.iter().position(|active| *active == id)
         {
             active.push((rank, id));
@@ -802,6 +1109,9 @@ async fn drop_channel(ctx: &Context, now: i64) -> Option<u64> {
     }
     active.sort_unstable();
     let top = &active[..active.len().min(5)];
+    if public_only {
+        return top.choose(&mut rand::rng()).map(|(_, id)| *id);
+    }
     top.choose(&mut rand::rng())
         .map(|(_, id)| *id)
         .or_else(|| configured.filter(|id| fallback.contains(id)))
@@ -884,7 +1194,7 @@ async fn clash_channel(
         .or(private_fallback)
 }
 
-async fn send(ctx: &Context, channel: u64, message: CreateMessage) -> Option<Message> {
+pub(super) async fn send(ctx: &Context, channel: u64, message: CreateMessage) -> Option<Message> {
     match tokio::time::timeout(
         Duration::from_secs(POST_TIMEOUT as u64),
         ChannelId::new(channel).send_message(&ctx.http, message),
@@ -903,16 +1213,22 @@ async fn send(ctx: &Context, channel: u64, message: CreateMessage) -> Option<Mes
     }
 }
 
-async fn edit(ctx: &Context, channel: u64, post: u64, builder: EditMessage) {
+pub(super) async fn edit(ctx: &Context, channel: u64, post: u64, builder: EditMessage) -> bool {
     match tokio::time::timeout(
         Duration::from_secs(POST_TIMEOUT as u64),
         ChannelId::new(channel).edit_message(&ctx.http, MessageId::new(post), builder),
     )
     .await
     {
-        Ok(Ok(_)) => {}
-        Ok(Err(err)) => tracing::warn!(%err, post, "doomsday stones: Discord edit failed"),
-        Err(err) => tracing::warn!(%err, post, "doomsday stones: Discord edit timed out"),
+        Ok(Ok(_)) => true,
+        Ok(Err(err)) => {
+            tracing::warn!(%err, post, "doomsday stones: Discord edit failed");
+            false
+        }
+        Err(err) => {
+            tracing::warn!(%err, post, "doomsday stones: Discord edit timed out");
+            false
+        }
     }
 }
 
@@ -924,9 +1240,7 @@ fn resolve_after(ctx: &Context, seconds: i64) {
         if matches!(super::phase(now.timestamp()), Phase::Running | Phase::Final)
             && let Some(outcomes) = with_db(|conn| advance(conn, now.timestamp_millis(), false))
         {
-            for outcome in outcomes {
-                announce_outcome(&ctx, outcome).await;
-            }
+            announce_outcomes(&ctx, outcomes).await;
         }
     });
 }
@@ -942,10 +1256,32 @@ async fn post_round(ctx: &Context, round: &Round) -> Option<Message> {
         } else {
             "Both of you, reply to this post."
         };
+        let restart = if round.restart_of.is_some() {
+            builder = builder
+                .nonce(Nonce::String(format!("ddclash{:x}", round.id)))
+                .enforce_nonce(true);
+            "\n🔁 Loduchand Restart! Same Stone, fresh question."
+        } else {
+            ""
+        };
+        let jio = match (clash.challenger_jio, clash.holder_jio) {
+            (Some(_), Some(_)) => {
+                "\n📶 Jio Network Down! Both sides wait 5 seconds before answers count.".to_owned()
+            }
+            (Some(_), None) => format!(
+                "\n📶 Jio Network Down! <@{}>'s side waits 5 seconds.",
+                clash.holder
+            ),
+            (None, Some(_)) => format!(
+                "\n📶 Jio Network Down! <@{}>'s side waits 5 seconds.",
+                clash.challenger
+            ),
+            (None, None) => String::new(),
+        };
         builder = builder
             .allowed_mentions(CreateAllowedMentions::new().users([UserId::new(clash.holder)]))
             .content(format!(
-                "⚔️ **Clash for the {}**\n<@{}>, <@{}> is coming for your Stone!\n**{riddle}**\n{how_to_reply} First right answer in 3 min wins. The holder keeps it on a tie or timeout.",
+                "⚔️ **Clash for the {}**\n<@{}>, <@{}> is coming for your Stone!\n**{riddle}**\n{how_to_reply} First right answer in 3 min wins. The holder keeps it on a tie or timeout.{restart}{jio}",
                 stone.name(), clash.holder, clash.challenger,
             ));
     } else if let Some(stone) = round.stone {
@@ -995,7 +1331,9 @@ async fn post_round(ctx: &Context, round: &Round) -> Option<Message> {
         )
         .await;
     }
-    with_db(|conn| abandon_unposted(conn, round, Utc::now().timestamp() + POST_RETRY_SECONDS));
+    if round.restart_of.is_none() {
+        with_db(|conn| abandon_unposted(conn, round, Utc::now().timestamp() + POST_RETRY_SECONDS));
+    }
     None
 }
 
@@ -1039,13 +1377,46 @@ fn parse_target(id: &str) -> Option<ChallengeTarget> {
     }
 }
 
+async fn announce_outcomes(ctx: &Context, outcomes: Vec<Outcome>) {
+    if outcomes.iter().any(|outcome| outcome.snapped) {
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            tokio::join!(
+                raid::release_snap_channels(&ctx),
+                cards::publish_snaps(&ctx)
+            );
+        });
+    }
+    for outcome in outcomes {
+        announce_outcome(ctx, outcome).await;
+    }
+}
+
 async fn announce_outcome(ctx: &Context, outcome: Outcome) {
-    let Outcome { round, winner } = outcome;
+    let Outcome {
+        round,
+        winner,
+        earned,
+        snapped,
+        scattered,
+    } = outcome;
     let Some(post) = round.post else {
         return;
     };
     let channel = ChannelId::new(round.channel);
     let post = MessageId::new(post);
+    if scattered {
+        edit(
+            ctx,
+            channel.get(),
+            post.get(),
+            EditMessage::new()
+                .content("💥 The Snap ended this Clash. The Stone has scattered!")
+                .allowed_mentions(CreateAllowedMentions::new()),
+        )
+        .await;
+        return;
+    }
     let Some(winner) = winner else {
         let answer = round.riddle.split('|').nth(1).unwrap_or_default();
         let name = round.stone.map_or("Clash token", Stone::name);
@@ -1063,12 +1434,14 @@ async fn announce_outcome(ctx: &Context, outcome: Outcome) {
             serenity::all::MessageReference::from((channel, post)).fail_if_not_exists(false),
         )
         .allowed_mentions(CreateAllowedMentions::new().replied_user(false));
+    let points = if earned > 0 {
+        format!(" **+{earned}** Doomsday points.")
+    } else {
+        " Daily cap reached.".to_owned()
+    };
     if let (Some(clash), Some(stone)) = (round.clash, round.stone) {
         let mut content = if winner == clash.challenger {
-            format!(
-                "⚔️ <@{winner}> steals the **{}**! **+40** Doomsday points.",
-                stone.name()
-            )
+            format!("⚔️ <@{winner}> steals the **{}**!{points}", stone.name())
         } else {
             format!("🛡️ <@{winner}> keeps the **{}**!", stone.name())
         };
@@ -1096,7 +1469,7 @@ async fn announce_outcome(ctx: &Context, outcome: Outcome) {
     } else if let Some(stone) = round.stone {
         builder = builder
             .content(format!(
-                "💎 <@{winner}> claims the **{}**! **+25** Doomsday points.",
+                "💎 <@{winner}> claims the **{}**!{points}",
                 stone.name()
             ))
             .components(vec![clash_row(stone, winner)]);
@@ -1138,6 +1511,9 @@ async fn announce_outcome(ctx: &Context, outcome: Outcome) {
                 "⚔️ <@{winner}> wins a **Clash token**! Pick a Stone to challenge its holder once."
             ))
             .components(rows);
+    }
+    if snapped {
+        builder = builder.components(vec![CreateActionRow::Buttons(vec![entry::event_button()])]);
     }
     send(ctx, round.channel, builder).await;
 }
@@ -1234,10 +1610,20 @@ pub async fn on_component(ctx: &Context, c: &ComponentInteraction) -> bool {
     if !c.data.custom_id.starts_with(PREFIX) {
         return false;
     }
+    let grab = c.data.custom_id.strip_prefix(cards::GRAB_PREFIX).map(|id| {
+        id.parse::<i64>().ok().filter(|id| *id > 0).map_or_else(
+            || "This mystery card has expired.".into(),
+            |id| cards::grab_response(ctx, c, id),
+        )
+    });
     if c.defer_ephemeral(&ctx.http).await.is_ok() {
-        let text = match parse_target(&c.data.custom_id) {
-            Some(target) => start_from_button(ctx, c, target).await,
-            None => "This Clash button has expired.".into(),
+        let text = if let Some(grab) = grab {
+            grab
+        } else {
+            match parse_target(&c.data.custom_id) {
+                Some(target) => start_from_button(ctx, c, target).await,
+                None => "This Clash button has expired.".into(),
+            }
         };
         let response = EditInteractionResponse::new()
             .content(text)
@@ -1251,19 +1637,29 @@ pub async fn on_component(ctx: &Context, c: &ComponentInteraction) -> bool {
 
 /// Called about every 30 s to schedule drops, resolve rounds and pay holdings.
 pub async fn tick(ctx: &Context, now: i64) {
+    tokio::join!(cards::tick(ctx, now), tick_stones(ctx, now));
+}
+
+async fn tick_stones(ctx: &Context, now: i64) {
     let phase = super::phase(now);
     if !matches!(phase, Phase::Running | Phase::Final) {
         return;
     }
     if let Some(outcomes) = with_db(|conn| advance(conn, now * 1000, true)) {
-        for outcome in outcomes {
-            announce_outcome(ctx, outcome).await;
+        announce_outcomes(ctx, outcomes).await;
+    }
+    if can_open(now, CLASH_SECONDS)
+        && let Ok(_posts) = RESTART_POSTS.try_lock()
+        && let Some(restarts) = with_db(|conn| unposted(conn, true))
+    {
+        for round in restarts {
+            post_round(ctx, &round).await;
         }
     }
     if !can_open(now, DROP_SECONDS) || with_db(|conn| drop_due(conn, now)) != Some(true) {
         return;
     }
-    let Some(channel) = drop_channel(ctx, now).await else {
+    let Some(channel) = drop_channel(ctx, now, false).await else {
         return;
     };
     let now = Utc::now().timestamp();
@@ -1439,7 +1835,7 @@ mod tests {
             current_holder(&conn, Stone::Mind).unwrap(),
             Some(CHALLENGER)
         );
-        assert_eq!(score::member_total(&conn, CHALLENGER).unwrap(), 25);
+        assert_eq!(score::member_total(&conn, CHALLENGER).unwrap(), 50);
         assert_eq!(score::member_total(&conn, HOLDER).unwrap(), 0);
         assert!(squad::id_of(&conn, CHALLENGER).unwrap().is_none());
         assert!(
@@ -1451,7 +1847,7 @@ mod tests {
 
     #[test]
     fn clash_earliest_correct_reply_steals_and_equal_timestamps_favor_the_holder() {
-        for (holder_delay, winner, steal_points) in [(0, HOLDER, 0), (1, CHALLENGER, 40)] {
+        for (holder_delay, winner, steal_points) in [(0, HOLDER, 0), (1, CHALLENGER, 75)] {
             let mut conn = super::super::memory();
             hold(&conn, Stone::Mind, HOLDER);
             let start = day_start();
@@ -1573,7 +1969,7 @@ mod tests {
                 Some(winning_side)
             );
             assert_eq!(score::member_total(&conn, CHALLENGER_REP).unwrap(), 0);
-            let score = if holder_delay == 0 { 0 } else { 40 };
+            let score = if holder_delay == 0 { 0 } else { 75 };
             assert_eq!(score::member_total(&conn, CHALLENGER).unwrap(), score);
             let totals = score::squad_totals(&conn).unwrap();
             assert_eq!(
@@ -1768,18 +2164,254 @@ mod tests {
         hold(&conn, Stone::Mind, HOLDER);
         advance(&mut conn, start * 1000, true).unwrap();
         advance(&mut conn, (start + 1) * 1000, true).unwrap();
-        assert_eq!(score::member_total(&conn, HOLDER).unwrap(), 20);
+        assert_eq!(score::member_total(&conn, HOLDER).unwrap(), 30);
 
         hold(&conn, Stone::Space, CHALLENGER);
         advance(&mut conn, (start + 86399) * 1000, true).unwrap();
-        assert_eq!(score::member_total(&conn, CHALLENGER).unwrap(), 10);
+        assert_eq!(score::member_total(&conn, CHALLENGER).unwrap(), 15);
         hold(&conn, Stone::Space, HOLDER);
         advance(&mut conn, (start + 86399) * 1000, true).unwrap();
-        assert_eq!(score::member_total(&conn, HOLDER).unwrap(), 20);
+        assert_eq!(score::member_total(&conn, HOLDER).unwrap(), 30);
         hold(&conn, Stone::Space, CHALLENGER);
         advance(&mut conn, (start + 86400) * 1000, true).unwrap();
         advance(&mut conn, (start + 86401) * 1000, true).unwrap();
-        assert_eq!(score::member_total(&conn, HOLDER).unwrap(), 30);
-        assert_eq!(score::member_total(&conn, CHALLENGER).unwrap(), 20);
+        assert_eq!(score::member_total(&conn, HOLDER).unwrap(), 45);
+        assert_eq!(score::member_total(&conn, CHALLENGER).unwrap(), 30);
+    }
+
+    fn give(conn: &Connection, user: u64, joker: Joker, now: i64) {
+        conn.execute(
+            "INSERT INTO dd_cards (user_id,card,got_ts) VALUES (?1,?2,?3)",
+            params![user as i64, joker.key(), now],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn chai_blocks_clashes_for_six_hours_and_mummy_cancels_once() {
+        let mut conn = super::super::memory();
+        let now = day_start() + 12 * 3600;
+        hold(&conn, Stone::Mind, HOLDER);
+        give(&conn, HOLDER, Joker::ChaiBreak, now);
+        give(&conn, HOLDER, Joker::MummyKaPhone, now);
+        assert!(cards::use_chai(&mut conn, HOLDER, now).unwrap());
+        let target = target(Stone::Mind);
+        assert_eq!(
+            challenge_status(&conn, CHALLENGER, target, now + 6 * 3600 - 1).unwrap(),
+            Challenge::ChaiBreak
+        );
+        let after_chai = now + 6 * 3600;
+        assert_eq!(
+            reserve_clash(&mut conn, HERE, CHALLENGER, target, after_chai)
+                .unwrap()
+                .unwrap_err(),
+            Challenge::MummyKaPhone
+        );
+        assert!(cards::held(&conn, HOLDER).unwrap().is_empty());
+        assert!(active_rounds(&conn, None).unwrap().is_empty());
+        assert!(
+            reserve_clash(
+                &mut conn,
+                HERE,
+                CHALLENGER,
+                target,
+                after_chai + CLASH_COOLDOWN
+            )
+            .unwrap()
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn jio_delays_opposing_answers_for_five_seconds_once_and_refunds_unposted_clashes() {
+        let mut conn = super::super::memory();
+        let now = day_start() + 12 * 3600;
+        hold(&conn, Stone::Mind, HOLDER);
+        hold(&conn, Stone::Space, HOLDER);
+        give(&conn, HOLDER, Joker::JioNetworkDown, now);
+        let target_mind = target(Stone::Mind);
+        let pending = reserve_clash(&mut conn, HERE, CHALLENGER, target_mind, now)
+            .unwrap()
+            .unwrap();
+        assert!(cards::held(&conn, HOLDER).unwrap().is_empty());
+        abandon_unposted(&mut conn, &pending, now + 1).unwrap();
+        assert_eq!(cards::held(&conn, HOLDER).unwrap(), [Joker::JioNetworkDown]);
+
+        let round = reserve_clash(&mut conn, HERE, CHALLENGER, target_mind, now)
+            .unwrap()
+            .unwrap();
+        assert!(round.clash.unwrap().delayed(CHALLENGER));
+        assert!(!round.clash.unwrap().delayed(HOLDER));
+        post(&conn, &round, now);
+        let reply = |at| Answer {
+            reply: Some(POST),
+            ..guess(CHALLENGER, at)
+        };
+        assert!(!receive_answer(&mut conn, reply(now * 1000 + JIO_DELAY_MS - 1)).unwrap());
+        assert!(receive_answer(&mut conn, reply(now * 1000 + JIO_DELAY_MS)).unwrap());
+        let later = reserve_clash(&mut conn, HERE, CHALLENGER, target(Stone::Space), now + 6)
+            .unwrap()
+            .unwrap();
+        assert!(!later.clash.unwrap().delayed(CHALLENGER));
+    }
+
+    #[test]
+    fn restart_holds_the_stone_and_points_until_one_fresh_rematch_finishes() {
+        let mut conn = super::super::memory();
+        let now = day_start() + 12 * 3600;
+        hold(&conn, Stone::Mind, HOLDER);
+        give(&conn, HOLDER, Joker::LoduchandRestart, now);
+        give(&conn, HOLDER, Joker::LoduchandRestart, now);
+        let round = reserve_clash(&mut conn, HERE, CHALLENGER, target(Stone::Mind), now)
+            .unwrap()
+            .unwrap();
+        post(&conn, &round, now);
+        let reply = |at| Answer {
+            reply: Some(POST),
+            ..guess(CHALLENGER, at)
+        };
+        assert!(receive_answer(&mut conn, reply((now + 1) * 1000)).unwrap());
+        assert!(
+            advance(&mut conn, (now + 1) * 1000 + SETTLE_MS, false)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(current_holder(&conn, Stone::Mind).unwrap(), Some(HOLDER));
+        assert_eq!(score::member_total(&conn, CHALLENGER).unwrap(), 0);
+        let pending = unposted(&conn, true).unwrap();
+        assert_eq!(pending.len(), 1);
+        let rematch = &pending[0];
+        assert_eq!(rematch.restart_of, Some(round.id));
+        assert_ne!(rematch.riddle, ANSWER);
+        assert_eq!(
+            cards::held(&conn, HOLDER).unwrap(),
+            [Joker::LoduchandRestart]
+        );
+
+        post(&conn, rematch, now + 4);
+        assert!(receive_answer(&mut conn, reply((now + 5) * 1000)).unwrap());
+        let outcomes = advance(&mut conn, (now + 5) * 1000 + SETTLE_MS, false).unwrap();
+        assert_eq!(outcomes[0].winner, Some(CHALLENGER));
+        assert_eq!(
+            current_holder(&conn, Stone::Mind).unwrap(),
+            Some(CHALLENGER)
+        );
+        assert_eq!(score::member_total(&conn, CHALLENGER).unwrap(), 75);
+        assert_eq!(
+            cards::held(&conn, HOLDER).unwrap(),
+            [Joker::LoduchandRestart]
+        );
+    }
+
+    #[test]
+    fn snap_releases_captured_channels_closes_clashes_and_scatters_all_six_in_order() {
+        let mut conn = super::super::memory();
+        let now = day_start() + 12 * 3600;
+        for stone in Stone::ALL.into_iter().filter(|stone| *stone != Stone::Soul) {
+            hold(&conn, stone, HOLDER);
+        }
+        conn.execute(
+            "INSERT INTO dd_raid_takeovers (raid_id,guild_id,channel_id,old_name,locked_name,taken_at,state)
+             VALUES (1,2,3,'chat','doom-chat',?1,'held')",
+            [now],
+        )
+        .unwrap();
+        score::add(
+            &conn,
+            HOLDER,
+            None,
+            score::Kind::Damage,
+            600,
+            now,
+            "already-capped",
+        )
+        .unwrap();
+        assert!(!cards::has_snapped(&conn, HOLDER).unwrap());
+        let clash = reserve_clash(&mut conn, HERE, CHALLENGER, target(Stone::Mind), now)
+            .unwrap()
+            .unwrap();
+        post(&conn, &clash, now);
+        set_next(&conn, now).unwrap();
+        let drop = reserve_drop(&mut conn, HERE, now).unwrap().unwrap();
+        assert_eq!(drop.stone, Some(Stone::Soul));
+        post(&conn, &drop, now);
+        assert!(receive_answer(&mut conn, guess(HOLDER, (now + 1) * 1000)).unwrap());
+        let settled = now + 1 + SETTLE_SECONDS;
+        let outcomes = advance(&mut conn, settled * 1000, true).unwrap();
+        assert!(outcomes.iter().any(|outcome| outcome.snapped));
+        assert!(
+            outcomes
+                .iter()
+                .any(|outcome| outcome.scattered && outcome.round.id == clash.id)
+        );
+        assert!(active_rounds(&conn, None).unwrap().is_empty());
+        assert_eq!(score::member_total(&conn, HOLDER).unwrap(), 900);
+        assert!(cards::has_snapped(&conn, HOLDER).unwrap());
+        assert!(
+            holders(&conn)
+                .unwrap()
+                .into_iter()
+                .all(|(_, holder)| holder.is_none())
+        );
+        assert_eq!(
+            conn.query_row("SELECT raid_id FROM dd_raid_snap_release", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM dd_snap_post", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert!(
+            advance(&mut conn, (settled + 1) * 1000, true)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(score::member_total(&conn, HOLDER).unwrap(), 900);
+
+        let mut dropped = HashSet::new();
+        for index in 0..Stone::ALL.len() {
+            let (scattered, at) = next_scattered(&conn).unwrap().unwrap();
+            assert_eq!(
+                at,
+                scatter_after(
+                    settled,
+                    SCATTER_FIRST_DELAY + index as i64 * SCATTER_SPACING
+                )
+            );
+            assert!(at < settled + 24 * 3600 && awake(at));
+            assert_eq!(
+                reserve_drop(&mut conn, HERE, at - 1)
+                    .unwrap()
+                    .map(|r| r.stone),
+                None
+            );
+            let drop = reserve_drop(&mut conn, HERE, at).unwrap().unwrap();
+            assert_eq!(drop.stone, Some(scattered));
+            assert!(dropped.insert(scattered));
+            post(&conn, &drop, at);
+            // The same winner can earn the eventual sixth Stone and snap again.
+            assert!(receive_answer(&mut conn, guess(HOLDER, (at + 1) * 1000)).unwrap());
+            advance(&mut conn, (at + 1 + SETTLE_SECONDS) * 1000, true).unwrap();
+        }
+        assert_eq!(dropped.len(), Stone::ALL.len());
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM dd_snaps WHERE user_id=?1",
+                [HOLDER as i64],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            2
+        );
+        assert!(
+            holders(&conn)
+                .unwrap()
+                .into_iter()
+                .all(|(_, holder)| holder.is_none())
+        );
     }
 }
