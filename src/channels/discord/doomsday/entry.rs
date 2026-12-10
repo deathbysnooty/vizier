@@ -564,7 +564,10 @@ fn due_notices(now: i64, start: i64, squads_at: Option<i64>, release: i64, end: 
     if squads_at.is_some_and(|opens_at| now >= opens_at) {
         due.push(Notice::SquadsOpen);
     }
-    if local.rem_euclid(86_400) >= 21 * 3600 {
+    // The first standings wait for a day with play in it: an event switched on
+    // after 21:00 would otherwise open with an empty table.
+    let started_before_standings = start + offset < day * 86_400 + 21 * 3600;
+    if local.rem_euclid(86_400) >= 21 * 3600 && started_before_standings {
         due.push(Notice::Daily(day));
     }
     due
