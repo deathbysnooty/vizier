@@ -49,6 +49,7 @@
 }
 
 .dd-rule-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.dd-rule-tiles-solo > :last-child { grid-column: 1 / -1; }
 
 .dd-rule-tile,
 .dd-rule-panel {
@@ -312,6 +313,8 @@
 
 @media (min-width: 52rem) {
   .dd-rule-tiles { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .dd-rule-tiles-solo { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .dd-rule-tiles-solo > :last-child { grid-column: auto; }
   .dd-rule-art { min-height: 4.8rem; }
   .dd-rule-body, .dd-rule-panel { padding: .85rem; }
   .dd-rule-card { padding: .65rem; }

@@ -74,10 +74,9 @@ const points = [
   ['Get Huanged', '−25'],
   ['Snap with all six', '+300'],
   ['Final Battle damage', '×2, up to +500'],
-  ['Winning squad bonus', '+300 to squad'],
 ];
 
-function pointsTable() {
+function pointsTable(squadsEnabled) {
   const panel = element('section', 'dd-rule-panel dd-rule-points');
   const title = element('h3', '', 'Points table');
   title.id = 'dd-rule-points-title';
@@ -90,7 +89,8 @@ function pointsTable() {
     head.append(cell);
   }
   const body = table.createTBody();
-  for (const [label, value] of points) {
+  const rows = squadsEnabled ? [...points, ['Winning squad bonus', '+300 to squad']] : points;
+  for (const [label, value] of rows) {
     const row = body.insertRow();
     const action = element('th', '', label);
     action.scope = 'row';
@@ -129,12 +129,13 @@ const timelineNotes = {
   release: 'Use a spoiler room or wrap plot talk in spoiler tags.',
 };
 
-function timelinePanel(timeline) {
+function timelinePanel(timeline, squadsEnabled) {
   const panel = element('section', 'dd-rule-panel dd-rule-timeline');
   const head = element('div', 'dd-rule-timeline-heading');
   head.append(element('h3', '', 'Event timeline'), element('span', 'dd-rule-note', 'IST'));
   const milestones = element('ol');
   for (const {key, start, end, label} of timeline) {
+    if (key === 'squads' && !squadsEnabled) continue;
     const from = new Date(start * 1000);
     const time = element('time');
     time.dateTime = from.toISOString();
@@ -157,9 +158,9 @@ function timelinePanel(timeline) {
   return panel;
 }
 
-export function renderDoomsdayRules(target, rules) {
+export function renderDoomsdayRules(target, rules, squadsEnabled = false) {
   if (!rules) return;
-  const snapshot = JSON.stringify(rules);
+  const snapshot = JSON.stringify([rules, squadsEnabled]);
   if (snapshot === renderedRules.get(target)) return;
   const section = element('section', 'dd-rules');
   section.setAttribute('aria-labelledby', 'dd-rules-title');
@@ -172,7 +173,7 @@ export function renderDoomsdayRules(target, rules) {
 
   const raidCount = rules.raids_per_day;
   const raidWindows = raidCount > 0 ? `Up to ${raidCount} ${raidCount === 1 ? 'raid' : 'raids'} a day. ` : '';
-  const tiles = element('div', 'dd-rule-tiles');
+  const tiles = element('div', squadsEnabled ? 'dd-rule-tiles' : 'dd-rule-tiles dd-rule-tiles-solo');
   tiles.append(
     illustratedTile('stones', 'Hunt the Stones',
       'Solve chat riddles to claim Stones. Clash to steal one, up to 3 times a day.',
@@ -180,19 +181,23 @@ export function renderDoomsdayRules(target, rules) {
       stoneChips(rules.stones)),
     illustratedTile('raids', 'Raid Doom',
       'Tap Hit or Power Move. Voice or recent chat boosts your Power Move.',
-      `${raidWindows}Lose and Doom takes a channel. Win to free one.`, '⚡'),
-    illustratedTile('squads', 'Form a squad',
-      `Start solo. When squads open, use /doomsday to invite friends. Up to ${rules.squad_size} per squad.`,
-      'Hit together for combos. Your solo score keeps counting.', '✦'),
-    illustratedTile('final', 'Final Battle',
-      'Fight together in the last raid. Final damage scores double.',
-      'The winning squad gets a 300-point bonus. Titles drop at midnight.', '✹')
+      `${raidWindows}Lose and Doom takes a channel. Win to free one.`, '⚡')
   );
+  if (squadsEnabled) {
+    tiles.append(illustratedTile('squads', 'Form a squad',
+      `Start solo. When squads open, use /doomsday to invite friends. Up to ${rules.squad_size} per squad.`,
+      'Hit together for combos. Your solo score keeps counting.', '✦'));
+  }
+  const finalNote = squadsEnabled
+    ? 'The winning squad gets a 300-point bonus. Titles drop at midnight.'
+    : 'Titles drop at midnight.';
+  tiles.append(illustratedTile('final', 'Final Battle',
+    'Fight Doom in the last raid. Final damage scores double.', finalNote, '✹'));
 
   const reference = element('div', 'dd-rule-reference');
   const aside = element('div', 'dd-rule-reference-side');
-  aside.append(capsPanel(), timelinePanel(rules.timeline));
-  reference.append(pointsTable(), aside);
+  aside.append(capsPanel(), timelinePanel(rules.timeline, squadsEnabled));
+  reference.append(pointsTable(squadsEnabled), aside);
   section.append(head, tiles, jokerDeck(rules.jokers), reference);
   target.replaceChildren(section);
   renderedRules.set(target, snapshot);

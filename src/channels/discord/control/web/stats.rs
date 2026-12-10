@@ -109,6 +109,7 @@ struct Audience {
     hidden: HashSet<u64>,
     channels: Vec<(u64, String)>,
     doomsday: Option<Range<i64>>,
+    squads_enabled: bool,
 }
 
 impl Audience {
@@ -116,11 +117,14 @@ impl Audience {
         let ctx = super::context()?;
         let guild = ctx.cache.guild(super::guild_id(ctx)?)?;
         let (deps, _) = super::bot_agent()?;
+        let doomsday = doomsday::available(&deps.config.workspace);
         Some(Self {
             guild: guild.id,
             hidden: hidden(),
             channels: public_channels(&guild),
-            doomsday: doomsday::available(&deps.config.workspace),
+            squads_enabled: doomsday.is_some()
+                && crate::channels::discord::doomsday::squads_enabled(),
+            doomsday,
         })
     }
 }
@@ -359,6 +363,7 @@ impl Cache {
                     range,
                     chrono::Utc::now().timestamp(),
                     &filter.hidden,
+                    filter.squads_enabled,
                 )
             })
             .await;
@@ -424,9 +429,18 @@ impl DoomsdaySnapshot {
         range: Range<i64>,
         now: i64,
         hidden: &HashSet<u64>,
+        squads_enabled: bool,
     ) -> anyhow::Result<Option<Self>> {
         let (people, _) = snapshot::people(guild.people, &data::Data::default(), hidden);
-        let Some(event) = doomsday::read(workspace, range, now, hidden, &people, &guild.channels)?
+        let Some(event) = doomsday::read(
+            workspace,
+            range,
+            now,
+            hidden,
+            &people,
+            &guild.channels,
+            squads_enabled,
+        )?
         else {
             return Ok(None);
         };
@@ -438,12 +452,21 @@ impl DoomsdaySnapshot {
         body("application/json", self.json.clone())
     }
 
+    fn player(&self, handle: &str) -> serde_json::Result<Option<Bytes>> {
+        self.event
+            .member(handle)
+            .map(|member| serde_json::to_vec(member).map(Bytes::from))
+            .transpose()
+    }
+
     fn person(&self, handle: &str, original: &Bytes) -> serde_json::Result<Option<Bytes>> {
         let Some(member) = self.event.member(handle) else {
             return Ok(None);
         };
         let mut person: serde_json::Value = serde_json::from_slice(original)?;
         person["doomsday"] = serde_json::to_value(member)?;
+        person["doomsday"]["cards"] =
+            serde_json::to_value(member.held_cards().collect::<Vec<_>>())?;
         Ok(Some(serde_json::to_vec(&person)?.into()))
     }
 }
@@ -490,20 +513,42 @@ async fn server_json(State(panel): State<Panel>) -> Response {
     }
 }
 
+async fn doomsday_snapshot(panel: &Panel) -> Result<Arc<DoomsdaySnapshot>, StatusCode> {
+    let audience = current_audience()?;
+    if audience.doomsday.is_none() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let result = panel.stats.get_doomsday(audience.clone()).await;
+    confirm_audience(&audience)?;
+    result.ok_or(StatusCode::SERVICE_UNAVAILABLE)
+}
+
 async fn doomsday_json(State(panel): State<Panel>) -> Response {
-    let audience = match current_audience() {
-        Ok(audience) if audience.doomsday.is_some() => audience,
-        Ok(_) => return not_found(),
+    match doomsday_snapshot(&panel).await {
+        Ok(snapshot) => snapshot.response(),
+        Err(status) => response_error(status),
+    }
+}
+
+async fn doomsday_player_json(State(panel): State<Panel>, Path(key): Path<String>) -> Response {
+    let Some(handle) = key
+        .strip_suffix(".json")
+        .filter(|handle| handle_shaped(handle))
+    else {
+        return not_found();
+    };
+    let snapshot = match doomsday_snapshot(&panel).await {
+        Ok(snapshot) => snapshot,
         Err(status) => return response_error(status),
     };
-    let result = panel.stats.get_doomsday(audience.clone()).await;
-    if let Err(status) = confirm_audience(&audience) {
-        return response_error(status);
+    match snapshot.player(handle) {
+        Ok(Some(bytes)) => body("application/json", bytes),
+        Ok(None) => not_found(),
+        Err(err) => {
+            tracing::warn!(%err, "stats: could not serialize a Doomsday player");
+            response_error(StatusCode::SERVICE_UNAVAILABLE)
+        }
     }
-    result.map_or_else(
-        || response_error(StatusCode::SERVICE_UNAVAILABLE),
-        |snapshot| snapshot.response(),
-    )
 }
 
 fn accepts_gzip(headers: &HeaderMap) -> bool {
@@ -638,6 +683,10 @@ pub(super) fn routes() -> Router<Panel> {
         .route("/stats/u/{handle}", get(person_page))
         .route("/stats/api/server.json", get(server_json))
         .route("/stats/api/doomsday.json", get(doomsday_json))
+        .route(
+            "/stats/api/doomsday/player/{key}",
+            get(doomsday_player_json),
+        )
         .route("/stats/api/explore.json", get(explore_json))
         .route("/stats/api/u/{key}", get(person_json))
         .route("/stats/avatar/{handle}", get(avatar))

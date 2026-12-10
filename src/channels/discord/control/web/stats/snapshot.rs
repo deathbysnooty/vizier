@@ -806,8 +806,9 @@ mod tests {
             .unwrap();
         event_db
             .execute(
-                "INSERT INTO dd_cards (user_id, card, got_ts, drop_id)
-             VALUES (?1, 'chai_break', ?3, ?4), (?2, 'mummy_ka_phone', ?3, ?5)",
+                "INSERT INTO dd_cards (user_id, card, got_ts, drop_id, used_ts)
+             VALUES (?1, 'chai_break', ?3, ?4, NULL), (?2, 'mummy_ka_phone', ?3, ?5, NULL),
+                    (?1, 'jio_network_down', ?3-5, ?4-1, ?3-2)",
                 params![
                     ADA as i64,
                     HIDDEN as i64,
@@ -815,6 +816,14 @@ mod tests {
                     BEA as i64,
                     HIDDEN as i64
                 ],
+            )
+            .unwrap();
+        event_db
+            .execute(
+                "INSERT INTO dd_stone_round
+                 (channel_id, stone, riddle, started_at, closed_at, challenger, holder, winner)
+                 VALUES (?1, 'space', 'staff-room secret', ?2-40, ?2-4, ?3, ?4, ?3)",
+                params![private as i64, now, ADA as i64, HIDDEN as i64],
             )
             .unwrap();
         event_db
@@ -880,7 +889,7 @@ mod tests {
         let workspace = dir.path().to_str().unwrap();
         let window = (now - 300)..(now + 300);
         let snapshot = build(guild(), workspace, Leaves::Sqlite, now, &hidden, true).unwrap();
-        let live = DoomsdaySnapshot::build(guild(), workspace, window, now, &hidden)
+        let live = DoomsdaySnapshot::build(guild(), workspace, window, now, &hidden, true)
             .unwrap()
             .unwrap();
         let response = live.response();
@@ -939,8 +948,27 @@ mod tests {
         let details: Value = serde_json::from_slice(&details).unwrap();
         walk(&details, "");
         assert_eq!(details["doomsday"]["cards"][0]["name"], "Chai Break");
+        assert_eq!(details["doomsday"]["cards"].as_array().unwrap().len(), 1);
         assert_eq!(details["doomsday"]["snapper"], true);
         assert_eq!(details["doomsday"]["stones"][0]["name"], "Space Stone");
+        let player = live.player(leader).unwrap().unwrap();
+        let player: Value = serde_json::from_slice(&player).unwrap();
+        walk(&player, "");
+        assert_eq!(player["rank"], 1);
+        assert_eq!(player["snaps"], 1);
+        assert_eq!(player["cards"][0]["used"], false);
+        assert_eq!(player["cards"][1]["used"], true);
+        assert_eq!(player["recent"][0]["kind"], "raid_hit");
+        assert_eq!(player["recent"][1]["kind"], "stone_steal");
+        assert!(!player.to_string().contains("staff-room"));
+        assert!(!player.to_string().contains("Hidden Resident"));
+        let hidden_handle = super::super::housecup::handle(HIDDEN);
+        assert!(!player.to_string().contains(&hidden_handle));
+        assert!(live.player(&hidden_handle).unwrap().is_none());
+        assert!(live.player(&ADA.to_string()).unwrap().is_none());
+        for handle in event["people"].as_object().unwrap().keys() {
+            assert!(handle_shaped(handle) && handle.parse::<u64>().is_err());
+        }
         assert!(
             overview["people"][leader][0]
                 .as_str()
@@ -966,11 +994,14 @@ mod tests {
         assert_eq!(event["squads"][0]["name"], "Nova …");
         assert_eq!(event["squads"][0]["score"], 35);
         assert_eq!(event["live_raid"]["hp"], 80);
+        let other = event["leaders"][1]["handle"].as_str().unwrap();
         assert_eq!(
             event["raids"],
             json!([
-                {"time":now-1,"won":false,"damage":20,"hitters":1,"final":false},
-                {"time":now-1,"won":true,"damage":35,"hitters":1,"final":true},
+                {"time":now-1,"won":false,"damage":20,"hitters":1,"final":false,
+                    "top_hitters":[{"handle":other,"damage":20}]},
+                {"time":now-1,"won":true,"damage":35,"hitters":1,"final":true,
+                    "top_hitters":[{"handle":leader,"damage":35}]},
             ])
         );
         assert!(!event.to_string().contains("Hidden Resident"));

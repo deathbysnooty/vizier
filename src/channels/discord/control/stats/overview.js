@@ -574,8 +574,6 @@ function squadHistory({squads, days}) {
   return {element, pause};
 }
 
-const doomsdayView = createDoomsday(doomsday, {personLink, squadHistory});
-
 function showServer(data) {
   const hero = node('div', 'hero');
   hero.append(node('h1', 'server-title', 'Server stats'));
@@ -659,96 +657,126 @@ function showPerson(data) {
   document.title = name + ' · Server stats';
 }
 
-const memberSearch = byId('member-search');
-const memberQuery = byId('member-query');
-const memberResults = byId('member-results');
-const memberOptions = byId('member-options');
-const searchStatus = byId('search-status');
-const searchPageSize = 15;
-let searchableMembers = [];
-let searchPage = 0;
-let searchIndex = -1;
+function createMemberSearch(wrapper, linkFor, subject, includeHandles = false) {
+  const input = wrapper.querySelector('input');
+  const results = wrapper.querySelector('.member-results');
+  const options = wrapper.querySelector('[role="listbox"]');
+  const status = wrapper.querySelector('[role="status"]');
+  const pageSize = 15;
+  const normalize = value => value.trim().normalize('NFKC').toLocaleLowerCase();
+  let people = [];
+  let page = 0;
+  let selectedIndex = -1;
 
-function hideSearch() {
-  memberResults.hidden = true;
-  memberQuery.setAttribute('aria-expanded', 'false');
-  memberQuery.removeAttribute('aria-activedescendant');
-  searchIndex = -1;
-}
-
-function search(normalizeReset = false) {
-  if (normalizeReset) searchPage = 0;
-  const query = memberQuery.value.trim().normalize('NFKC').toLocaleLowerCase();
-  if (!query) {
-    searchStatus.textContent = '';
-    hideSearch();
-    return;
+  function hide() {
+    results.hidden = true;
+    input.setAttribute('aria-expanded', 'false');
+    input.removeAttribute('aria-activedescendant');
+    selectedIndex = -1;
   }
-  const matches = searchableMembers.filter(([, , , normalized]) => normalized.includes(query));
-  searchStatus.textContent = matches.length === 1 ? '1 matching member.' : integer.format(matches.length) + ' matching members.';
-  memberOptions.replaceChildren();
-  for (const button of memberResults.querySelectorAll('button')) button.remove();
-  memberResults.hidden = false;
-  memberQuery.setAttribute('aria-expanded', 'true');
-  memberQuery.removeAttribute('aria-activedescendant');
-  searchIndex = -1;
-  const start = searchPage * searchPageSize;
-  if (!matches.length) memberOptions.append(node('p', 'empty search-empty', 'No matching members.'));
-  matches.slice(start, start + searchPageSize).forEach(([key, name, avatar], index) => {
-    const link = personLink(key, name, avatar || '');
-    link.id = 'member-match-' + index;
-    link.setAttribute('role', 'option');
-    link.setAttribute('aria-selected', 'false');
-    link.tabIndex = -1;
-    memberOptions.append(link);
-  });
-  const movePage = (offset, label) => {
-    const button = node('button', 'plain-button', label);
-    button.type = 'button';
-    button.addEventListener('click', () => {
-      searchPage += offset;
-      search();
-      memberResults.scrollTop = 0;
-      memberQuery.focus();
+
+  function search() {
+    const query = normalize(input.value);
+    if (!query) {
+      status.textContent = '';
+      hide();
+      return;
+    }
+    const matches = people.filter(([, , , name, handle]) => name.includes(query) || handle.includes(query));
+    const count = matches.length;
+    status.textContent = integer.format(count) + ' matching ' + subject + (count === 1 ? '.' : 's.');
+    if (page * pageSize >= count) page = 0;
+    options.replaceChildren();
+    for (const button of results.querySelectorAll('button')) button.remove();
+    results.hidden = false;
+    input.setAttribute('aria-expanded', 'true');
+    input.removeAttribute('aria-activedescendant');
+    selectedIndex = -1;
+    const start = page * pageSize;
+    if (!count) options.append(node('p', 'empty search-empty', 'No matching ' + subject + 's.'));
+    matches.slice(start, start + pageSize).forEach(([key, name, avatar], index) => {
+      const link = linkFor(key, name, avatar || '');
+      link.id = options.id + '-' + index;
+      link.setAttribute('role', 'option');
+      link.setAttribute('aria-selected', 'false');
+      link.tabIndex = -1;
+      options.append(link);
     });
-    memberResults.append(button);
+    const movePage = (offset, label) => {
+      const button = node('button', 'plain-button', label);
+      button.type = 'button';
+      button.addEventListener('click', () => {
+        page += offset;
+        search();
+        results.scrollTop = 0;
+        input.focus();
+      });
+      results.append(button);
+    };
+    if (start + pageSize < count) movePage(1, 'Show more matches');
+    if (page > 0) movePage(-1, 'Previous matches');
+  }
+
+  input.addEventListener('input', () => {
+    page = 0;
+    search();
+  });
+  input.addEventListener('focus', () => {
+    if (results.hidden) search();
+  });
+  input.addEventListener('keydown', event => {
+    if (event.key === 'Escape') {
+      hide();
+      return;
+    }
+    const links = Array.from(options.querySelectorAll('[role="option"]'));
+    if (!links.length || results.hidden) return;
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      links[Math.max(0, selectedIndex)].click();
+    }
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      links[selectedIndex]?.setAttribute('aria-selected', 'false');
+      const direction = event.key === 'ArrowDown' ? 1 : -1;
+      selectedIndex = selectedIndex < 0 && direction < 0 ? links.length - 1 :
+        (selectedIndex + direction + links.length) % links.length;
+      const selected = links[selectedIndex];
+      selected.setAttribute('aria-selected', 'true');
+      input.setAttribute('aria-activedescendant', selected.id);
+      selected.scrollIntoView({block: 'nearest'});
+    }
+  });
+  document.addEventListener('pointerdown', event => {
+    if (!wrapper.contains(event.target)) hide();
+  });
+  wrapper.addEventListener('focusout', event => {
+    if (!wrapper.contains(event.relatedTarget)) hide();
+  });
+
+  return {
+    hide,
+    clear() {
+      input.value = '';
+      page = 0;
+      search();
+    },
+    update(directory) {
+      people = Object.entries(directory)
+        .map(([key, [name, avatar]]) => [key, name, avatar, normalize(name), includeHandles ? normalize(key) : ''])
+        .sort((a, b) => a[1].localeCompare(b[1]));
+      if (!results.hidden) search();
+    },
   };
-  if (start + searchPageSize < matches.length) movePage(1, 'Show more matches');
-  if (searchPage > 0) movePage(-1, 'Previous matches');
 }
 
-memberQuery.addEventListener('input', () => search(true));
-memberQuery.addEventListener('focus', () => {
-  if (memberResults.hidden) search();
-});
-memberQuery.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape') {
-    hideSearch();
-    return;
-  }
-  const options = Array.from(memberOptions.querySelectorAll('[role="option"]'));
-  if (!options.length || memberResults.hidden) return;
-  if (event.key === 'Enter') {
-    event.preventDefault();
-    options[Math.max(0, searchIndex)].click();
-  }
-  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-    event.preventDefault();
-    options[searchIndex]?.setAttribute('aria-selected', 'false');
-    const direction = event.key === 'ArrowDown' ? 1 : -1;
-    searchIndex = searchIndex < 0 && direction < 0 ? options.length - 1 :
-      (searchIndex + direction + options.length) % options.length;
-    const selected = options[searchIndex];
-    selected.setAttribute('aria-selected', 'true');
-    memberQuery.setAttribute('aria-activedescendant', selected.id);
-    selected.scrollIntoView({block: 'nearest'});
-  }
-});
-document.addEventListener('pointerdown', (event) => {
-  if (!memberSearch.contains(event.target)) hideSearch();
-});
-memberSearch.addEventListener('focusout', (event) => {
-  if (!memberSearch.contains(event.relatedTarget)) hideSearch();
+const memberSearch = byId('member-search');
+const overviewSearch = createMemberSearch(memberSearch, personLink, 'member');
+let hasSearchableMembers = false;
+const doomsdayView = createDoomsday(doomsday, {
+  personLink, squadHistory, badge,
+  searchIcon: memberSearch.querySelector('svg'),
+  createSearch: (wrapper, linkFor) => createMemberSearch(wrapper, linkFor, 'player', true),
 });
 
 let snapshotAt;
@@ -772,10 +800,9 @@ function serverHeader(data) {
     image.addEventListener('load', () => mark.replaceChildren(image), {once: true});
     if (image.complete && image.naturalWidth) mark.replaceChildren(image);
   }
-  searchableMembers = Object.entries(data.people)
-    .map(([key, [name, avatar]]) => [key, name, avatar, name.normalize('NFKC').toLocaleLowerCase()])
-    .sort((a, b) => a[1].localeCompare(b[1]));
-  memberSearch.hidden = !searchableMembers.length;
+  overviewSearch.update(data.people);
+  hasSearchableMembers = Boolean(Object.keys(data.people).length);
+  memberSearch.hidden = activeView === 'doomsday' || !hasSearchableMembers;
 }
 
 async function jsonAt(path) {
@@ -849,7 +876,10 @@ function selectView(view, push = false) {
     if (view === 'overview') url.searchParams.delete('view');
     else url.searchParams.set('view', view);
     if (view !== 'explore') for (const key of exploreKeys) url.searchParams.delete(key);
-    if (view !== 'doomsday' && ['#dd-rules', '#dd-standings'].includes(url.hash)) url.hash = '';
+    if (view !== 'doomsday') {
+      url.searchParams.delete('player');
+      if (['#dd-rules', '#dd-standings'].includes(url.hash)) url.hash = '';
+    }
     history.pushState(null, '', url);
   }
   for (const [key, [panel, button]] of Object.entries(views)) {
@@ -857,6 +887,8 @@ function selectView(view, push = false) {
     if (key === view) button.setAttribute('aria-current', 'page');
     else button.removeAttribute('aria-current');
   }
+  memberSearch.hidden = view === 'doomsday' || !hasSearchableMembers;
+  if (memberSearch.hidden) overviewSearch.hide();
   if (view === 'doomsday') doomsdayView.open();
   else doomsdayView.close();
   exploreCleanup?.();
