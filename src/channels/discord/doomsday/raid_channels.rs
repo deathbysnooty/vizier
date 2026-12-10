@@ -112,6 +112,7 @@ impl ChannelFilter {
         let allowed = if takeover {
             permissions |= Permissions::MANAGE_CHANNELS;
             excluded.extend(control::ids("VIZIER_ANNOUNCE_CHANNELS"));
+            excluded.extend(protected_channels());
             control::var("VIZIER_DOOMSDAY_TAKE_CHANNELS").map(|value| value.split(',').filter_map(|id| id.trim().parse().ok()).collect())
         } else {
             permissions |= Permissions::SEND_MESSAGES | Permissions::ATTACH_FILES;
@@ -164,6 +165,18 @@ impl ChannelFilter {
                     .get(&bot)
                     .is_some_and(|member| guild.user_permissions_in(channel, member).contains(self.permissions)))
     }
+}
+
+/// Channels Doom may never take, whatever else is set. Owner, 10 Dec: the main
+/// chat (🥳chatting-hori) is never locked.
+const MAIN_CHAT: u64 = 1516492867642593443;
+
+fn protected_channels() -> Vec<u64> {
+    let mut ids = control::var("VIZIER_DOOMSDAY_PROTECT_CHANNELS")
+        .map(|value| value.split(',').filter_map(|id| id.trim().parse().ok()).collect::<Vec<u64>>())
+        .unwrap_or_default();
+    ids.push(MAIN_CHAT);
+    ids
 }
 
 fn protected_name(name: &str) -> bool {
