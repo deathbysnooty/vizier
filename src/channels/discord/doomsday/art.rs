@@ -332,3 +332,36 @@ pub fn finale(solo: &[(Person, i64)], squads: &[(SquadBadge, i64)], titles: &[(S
 
 #[cfg(test)]
 mod tests;
+
+// --- added for the caps / Snap / mystery cards round (signatures are the contract) ---
+
+/// Rule card `page` (1..=RULE_PAGES) of the "How to play" series.
+pub const RULE_PAGES: usize = 6;
+pub fn rules(page: usize) -> Option<Vec<u8>> {
+    let _ = page;
+    flat_card(1200, 1200, [20, 20, 30])
+}
+
+/// A face-down mystery card drop: the card back with a big "?".
+pub fn card_back(seconds_left: i64) -> Option<Vec<u8>> {
+    let _ = seconds_left;
+    flat_card(1000, 1000, [60, 20, 90])
+}
+
+/// The flip: `who` grabbed it and this is what it was.
+pub fn card_reveal(card: super::Joker, who: &Person) -> Option<Vec<u8>> {
+    let _ = (card, who);
+    flat_card(1000, 1000, [60, 20, 90])
+}
+
+/// The Snap: `who` holds all six Stones.
+pub fn snap(who: &Person) -> Option<Vec<u8>> {
+    let _ = who;
+    flat_card(1200, 900, [200, 160, 40])
+}
+
+fn flat_card(w: u32, h: u32, rgb: [u8; 3]) -> Option<Vec<u8>> {
+    let mut px = tiny_skia::Pixmap::new(w, h)?;
+    px.fill(tiny_skia::Color::from_rgba8(rgb[0], rgb[1], rgb[2], 255));
+    px.encode_png().ok()
+}

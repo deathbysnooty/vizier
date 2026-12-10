@@ -6,6 +6,7 @@
 //! from the House Cup. Each part initializes its tables in [`SCHEMAS`].
 
 pub mod art;
+pub mod cards;
 pub mod entry;
 pub mod finale;
 pub mod raid;
@@ -24,7 +25,7 @@ use serenity::all::{ChannelId, Context, GuildId};
 use super::control;
 
 /// Each part's own `CREATE TABLE IF NOT EXISTS` batch.
-const SCHEMAS: &[&str] = &[
+const SCHEMAS: &[&str] = &[cards::SCHEMA, 
     squad::SCHEMA,
     score::SCHEMA,
     stones::SCHEMA,
@@ -256,6 +257,65 @@ impl Stone {
             Stone::Power => [0x9b, 0x3c, 0xff],
             Stone::Time => [0x22, 0xc5, 0x5e],
             Stone::Soul => [0xff, 0x8a, 0x1f],
+        }
+    }
+}
+
+/// The mystery (Joker) cards. Dropped face-down; the grab flips one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Joker {
+    /// "YOU JUST GOT HUANGED": the trap, -25. Never held.
+    Huang,
+    /// Your Stones can't be Clashed for 6 hours.
+    ChaiBreak,
+    /// Cancels one Clash started against you.
+    MummyKaPhone,
+    /// In your next Clash the opponent's answers count only after 5 s.
+    JioNetworkDown,
+    /// Re-roll one lost Clash.
+    LoduchandRestart,
+}
+
+impl Joker {
+    pub const ALL: [Joker; 5] = [Joker::Huang, Joker::ChaiBreak, Joker::MummyKaPhone, Joker::JioNetworkDown, Joker::LoduchandRestart];
+    pub fn key(self) -> &'static str {
+        match self {
+            Joker::Huang => "huang",
+            Joker::ChaiBreak => "chai_break",
+            Joker::MummyKaPhone => "mummy_ka_phone",
+            Joker::JioNetworkDown => "jio_network_down",
+            Joker::LoduchandRestart => "loduchand_restart",
+        }
+    }
+    pub fn from_key(key: &str) -> Option<Joker> {
+        Joker::ALL.into_iter().find(|j| j.key() == key)
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Joker::Huang => "YOU JUST GOT HUANGED",
+            Joker::ChaiBreak => "Chai Break",
+            Joker::MummyKaPhone => "Mummy Ka Phone",
+            Joker::JioNetworkDown => "Jio Network Down",
+            Joker::LoduchandRestart => "Loduchand Restart",
+        }
+    }
+    pub fn emoji(self) -> &'static str {
+        match self {
+            Joker::Huang => "🧥",
+            Joker::ChaiBreak => "☕",
+            Joker::MummyKaPhone => "📱",
+            Joker::JioNetworkDown => "📶",
+            Joker::LoduchandRestart => "🔁",
+        }
+    }
+    /// One line for rules, cards and the stats page.
+    pub fn effect(self) -> &'static str {
+        match self {
+            Joker::Huang => "Trap! -25 points, shown to everyone.",
+            Joker::ChaiBreak => "Your Stones can't be Clashed for 6 hours.",
+            Joker::MummyKaPhone => "Cancels one Clash started against you.",
+            Joker::JioNetworkDown => "Your next Clash opponent's answers lag 5 seconds.",
+            Joker::LoduchandRestart => "Re-roll one lost Clash.",
         }
     }
 }

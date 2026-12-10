@@ -55,6 +55,16 @@ pub enum Kind {
     Liberation,
     /// The Final Battle (counts double).
     Final,
+    /// A raid's outcome: 60 won / 20 lost, for each person who hit.
+    RaidOutcome,
+    /// The Snap: all six Stones held at once (outside the daily cap).
+    Snap,
+    /// Grabbing a good mystery card.
+    Card,
+    /// YOU JUST GOT HUANGED: the trap card (negative).
+    Huang,
+    /// The winning squad's Final Battle bonus.
+    SquadBonus,
 }
 
 impl Kind {
@@ -66,6 +76,11 @@ impl Kind {
             Kind::StoneHeld => "stone_held",
             Kind::Liberation => "liberation",
             Kind::Final => "final",
+            Kind::RaidOutcome => "raid_outcome",
+            Kind::Snap => "snap",
+            Kind::Card => "card",
+            Kind::Huang => "huang",
+            Kind::SquadBonus => "squad_bonus",
         }
     }
 }
