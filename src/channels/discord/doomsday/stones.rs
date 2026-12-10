@@ -1,10 +1,12 @@
 //! Doomsday's Stone drops, chat trivia, Clashes and daily holding points.
 
+use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
 use std::time::Duration;
 
 use chrono::Utc;
-use rand::seq::{IndexedRandom, SliceRandom};
+use rand::seq::{IndexedRandom, IteratorRandom, SliceRandom};
+use rand::{Rng, RngExt};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serenity::all::{
     ChannelId, ChannelType, ComponentInteraction, Context, CreateActionRow, CreateAllowedMentions,
@@ -236,11 +238,17 @@ struct Outcome {
     scattered: bool,
 }
 
-static BANK: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
-    include_str!("stones_bank.txt")
-        .lines()
-        .filter(|line| !line.is_empty())
-        .collect()
+static BANK: LazyLock<BTreeMap<&'static str, Vec<&'static str>>> = LazyLock::new(|| {
+    let mut categories = BTreeMap::<_, Vec<_>>::new();
+    let mut category = "marvel";
+    for line in include_str!("stones_bank.txt").lines().map(str::trim) {
+        if let Some(tag) = line.strip_prefix("# category:") {
+            category = tag.trim();
+        } else if !line.is_empty() && !line.starts_with('#') {
+            categories.entry(category).or_default().push(line);
+        }
+    }
+    categories
 });
 
 fn question(riddle: &str) -> &str {
@@ -255,22 +263,67 @@ fn correct(riddle: &str, guess: &str) -> bool {
             .any(|answer| frog_answer::matches_one(guess, answer))
 }
 
+#[derive(Default)]
+struct RiddleUse {
+    draws: usize,
+    active: bool,
+}
+
+fn pick_riddle(
+    history: &HashMap<String, RiddleUse>,
+    stone: Option<Stone>,
+    rng: &mut impl Rng,
+) -> Option<&'static str> {
+    let mut choices = BTreeMap::<_, Vec<_>>::new();
+    let mut best = (usize::MAX, true);
+    for (&category, riddles) in BANK.iter() {
+        for &riddle in riddles {
+            let usage = history.get(question(riddle));
+            let draws = usage.map_or(0, |usage| usage.draws);
+            if draws > best.0 || usage.is_some_and(|usage| usage.active) {
+                continue;
+            }
+            // Use unseen questions first. Within a rotation, prefer answers the
+            // Stone's name does not give away.
+            let matches_stone = stone
+                .is_some_and(|stone| correct(riddle, stone.name()) || correct(riddle, stone.key()));
+            let rank = (draws, matches_stone);
+            if rank < best {
+                choices.clear();
+                best = rank;
+            }
+            if rank == best {
+                choices.entry(category).or_default().push(riddle);
+            }
+        }
+    }
+
+    // Give Marvel 30% while both sides have questions. Give the remaining
+    // categories equal odds, independent of how many questions each has left.
+    if let Some(marvel) = choices.remove("marvel")
+        && (choices.is_empty() || rng.random_bool(0.30))
+    {
+        return marvel.choose(rng).copied();
+    }
+    choices.values().choose(rng)?.choose(rng).copied()
+}
+
 fn next_riddle(conn: &Connection, stone: Option<Stone>) -> rusqlite::Result<&'static str> {
-    let mut stmt = conn.prepare("SELECT riddle FROM dd_stone_round WHERE message_id IS NOT NULL OR closed_at IS NULL ORDER BY id DESC LIMIT 60")?;
-    let recent = stmt
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    BANK.iter()
-        .copied()
-        .filter(|line| {
-            !recent.iter().any(|past| past == line)
-                && stone
-                    .is_none_or(|stone| !correct(line, stone.name()) && !correct(line, stone.key()))
-        })
-        .collect::<Vec<_>>()
-        .choose(&mut rand::rng())
-        .copied()
-        .ok_or(rusqlite::Error::InvalidQuery)
+    // Posted questions and pending reservations share one history. A round
+    // abandoned before posting does not spend a question.
+    let mut stmt = conn.prepare(
+        "SELECT riddle, closed_at IS NULL FROM dd_stone_round
+         WHERE riddle <> '' AND (message_id IS NOT NULL OR closed_at IS NULL)",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut history = HashMap::<_, RiddleUse>::new();
+    while let Some(row) = rows.next()? {
+        let riddle: String = row.get(0)?;
+        let usage = history.entry(question(&riddle).to_owned()).or_default();
+        usage.draws += 1;
+        usage.active |= row.get::<_, bool>(1)?;
+    }
+    pick_riddle(&history, stone, &mut rand::rng()).ok_or(rusqlite::Error::InvalidQuery)
 }
 
 fn with_db<T>(work: impl FnOnce(&mut Connection) -> rusqlite::Result<T>) -> Option<T> {
@@ -1675,6 +1728,8 @@ async fn tick_stones(ctx: &Context, now: i64) {
 mod tests {
     use std::collections::HashSet;
 
+    use rand::{SeedableRng, rngs::StdRng};
+
     use super::*;
 
     const HERE: u64 = 50;
@@ -1728,18 +1783,38 @@ mod tests {
     #[test]
     fn bank_is_well_formed_and_answers_accept_typos_and_aliases() {
         let mut questions = HashSet::new();
-        assert!(BANK.len() >= 150);
-        for line in BANK.iter() {
-            let mut fields = line.split('|');
-            let prompt = fields.next().unwrap();
-            assert!(questions.insert(prompt), "duplicate question {prompt}");
-            let answers: Vec<_> = fields.collect();
-            assert!(!answers.is_empty(), "no answer for {prompt}");
-            assert!(answers.iter().all(|answer| !answer.is_empty()
-                && answer.trim() == *answer
-                && correct(line, answer)));
-            assert!(prompt.len() < 130 && !prompt.contains('—'));
+        assert_eq!(BANK.len(), 7);
+        assert_eq!(BANK["marvel"].len(), 195);
+        for category in ["classic", "bollywood", "sport", "india", "world", "internet"] {
+            assert!(!BANK[category].is_empty(), "empty category {category}");
         }
+        for (&category, riddles) in BANK.iter() {
+            for &line in riddles {
+                let prompt = question(line);
+                assert!(!prompt.is_empty() && prompt.len() < 130 && !prompt.contains('—'));
+                assert!(
+                    questions.insert(frog_answer::normalise(prompt)),
+                    "duplicate question {prompt}"
+                );
+                let mut answers = line.split('|').skip(1).peekable();
+                let answer = answers
+                    .peek()
+                    .unwrap_or_else(|| panic!("no answer for {prompt}"));
+                if category != "marvel" {
+                    assert!(
+                        (1..=3).contains(&answer.split_whitespace().count()),
+                        "long answer for {prompt}"
+                    );
+                }
+                assert!(
+                    answers.all(|answer| !answer.is_empty()
+                        && answer.trim() == answer
+                        && correct(line, answer)),
+                    "invalid answer for {prompt}"
+                );
+            }
+        }
+        assert!(questions.len() >= 495);
         for alias in ["mjölnir", " Mjolnr! ", "Thor’s-hammer", "the mjolnir"] {
             assert!(correct(ANSWER, alias), "{alias} should count");
         }
@@ -1750,6 +1825,56 @@ mod tests {
             "Which sequel?|Iron Man 3|Iron Man Three",
             "Iron Man 2"
         ));
+    }
+
+    #[test]
+    fn picker_gives_marvel_about_thirty_percent_and_spreads_the_rest_evenly() {
+        let categories: HashMap<_, _> = BANK
+            .iter()
+            .flat_map(|(&category, lines)| lines.iter().map(move |&line| (line, category)))
+            .collect();
+        let mut rng = StdRng::seed_from_u64(20261210);
+        let mut totals = HashMap::<_, usize>::new();
+        for _ in 0..50 {
+            let mut history = HashMap::<_, RiddleUse>::new();
+            for _ in 0..100 {
+                let line = pick_riddle(&history, None, &mut rng).unwrap();
+                *totals.entry(categories[line]).or_default() += 1;
+                history.entry(question(line).to_owned()).or_default().draws += 1;
+            }
+        }
+        for &category in BANK.keys() {
+            let expected = if category == "marvel" { 0.30 } else { 0.70 / 6.0 };
+            let share = totals.get(category).copied().unwrap_or_default() as f64 / 5000.0;
+            assert!(
+                (share - expected).abs() < 0.025,
+                "{category} share: {:.1}%",
+                share * 100.0
+            );
+        }
+    }
+
+    #[test]
+    fn saved_questions_do_not_repeat_until_a_full_rotation() {
+        let conn = super::super::memory();
+        let mut insert = conn
+            .prepare(
+                "INSERT INTO dd_stone_round (channel_id, riddle, started_at, message_id, closed_at)
+                 VALUES (1, ?1, 0, 1, 1)",
+            )
+            .unwrap();
+        let bank_size = BANK.values().map(Vec::len).sum::<usize>();
+        for _ in 0..2 {
+            let mut drawn = HashSet::new();
+            for _ in 0..bank_size {
+                let line = next_riddle(&conn, None).unwrap();
+                let prompt = question(line);
+                assert!(drawn.insert(prompt), "repeated question {prompt}");
+                insert
+                    .execute([format!("{prompt}|Previously saved answer")])
+                    .unwrap();
+            }
+        }
     }
 
     #[test]

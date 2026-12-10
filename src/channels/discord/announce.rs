@@ -698,7 +698,7 @@ pub const NEWS: &[News] = &[News {
 }, News {
     id: DOOMSDAY_NEWS_ID,
     title: "🛡️ Doomsday is coming",
-    body: "Doom is coming for MLCI. Hunt Stones in chat and hit back in raids. Start solo, then squad up. Tap **Doomsday** for dates, your card and the rules.",
+    body: "Doom is coming for MLCI. Hunt Stones in chat and hit back in raids. Stone drops and Clashes mix Marvel with classic riddles, Bollywood, Indian shows, sports, India and world trivia, and internet culture. Start solo, then squad up. Tap **Doomsday** for dates, your card and the rules.",
 }];
 
 const SANTA_NEWS_ID: &str = "secret-santa-2026";
