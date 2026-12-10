@@ -1498,7 +1498,7 @@ pub fn sections() -> Vec<Section> {
                     "Games role",
                     "The role a melee calls to the lists: the people who opted into the month. Empty uses the server games role. A melee that cannot find the role posts its lobby with no tag at all rather than tagging anyone else.",
                     Kind::Role,
-                    "1554720685514035241",
+                    "1548175748714725477",
                 ),
                 setting(
                     "VIZIER_BATTLE_DAILY_PING",

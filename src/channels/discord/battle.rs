@@ -53,7 +53,7 @@ const CHANNEL_NAME: &str = "fight-fight-fight";
 /// month, and the only role the arena ever mentions.
 /// `VIZIER_ARENA_GAMES_ROLE`, or this role if it is not set; "0" or "none"
 /// turns the tag off and the lobby simply goes up untagged.
-const GAMES_ROLE: u64 = 1_554_720_685_514_035_241;
+const GAMES_ROLE: u64 = 1_548_175_748_714_725_477;
 /// Worn by the last battle's winner.
 const CHAMPION_ROLE: &str = "Battle Champion";
 /// Health both fighters start a fight with.
@@ -142,7 +142,7 @@ fn span(secs: u64) -> String {
 }
 
 /// The role the melee calls to the lists, or `None` for no tag at all.
-fn games_role_id() -> Option<u64> {
+pub(super) fn games_role_id() -> Option<u64> {
     games_role_from(super::control::var("VIZIER_ARENA_GAMES_ROLE").as_deref())
 }
 
@@ -1900,7 +1900,7 @@ fn free_arena(arena: ChannelId) {
 
 /// The arena a panel start would use: the same channel `/battle` picks, but with
 /// no command channel to fall back on, so "nowhere to fight" is an answer.
-async fn arena_or_none(ctx: &Context, guild: GuildId) -> Option<ChannelId> {
+pub(super) async fn arena_or_none(ctx: &Context, guild: GuildId) -> Option<ChannelId> {
     let nowhere = ChannelId::new(u64::MAX);
     let found = arena(ctx, guild, nowhere).await;
     (found != nowhere).then_some(found)
@@ -2891,7 +2891,7 @@ mod tests {
         }
         assert_eq!(Ping::from_key("warriors"), Ping::Games, "an old setting value falls to the games role");
         assert!(Ping::parse("warriors").is_err(), "the Warrior role is not something to tag any more");
-        assert_eq!(GAMES_ROLE, 1_554_720_685_514_035_241);
+        assert_eq!(GAMES_ROLE, 1_548_175_748_714_725_477);
     }
 
     /// A whole fight, rolled with no types anywhere in it, still resolves - and

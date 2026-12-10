@@ -29,6 +29,7 @@ use crate::utils::remove_think_tags;
 
 mod actionlog;
 mod afk;
+mod warrior;
 mod announce;
 mod automod;
 mod automod_store;
@@ -2027,6 +2028,13 @@ impl EventHandler for Handler {
         // The agent's storage and id let the panel's Bot behaviour page edit its AI settings.
         control::web::start(&ctx, &self.1, &self.0);
 
+        // The pinned Warrior sign-up post in the arena (once per process).
+        {
+            let ctx = ctx.clone();
+            let guilds = ready.guilds.iter().map(|g| g.id).collect();
+            tokio::spawn(async move { warrior::ensure_post(&ctx, guilds).await });
+        }
+
         // History import, downtime catch-up and the voice log each start once
         // per process. Ready fires again on every reconnect, and two copies of
         // one import would count every message twice.
@@ -2193,6 +2201,9 @@ impl EventHandler for Handler {
             }
             if id.starts_with(tempvc_panel::PREFIX) {
                 return tempvc_panel::on_component(&ctx, component).await;
+            }
+            if id.starts_with(warrior::PREFIX) {
+                return warrior::on_component(&ctx, component).await;
             }
             if dragme::owns_component(&id) {
                 dragme::on_component(&ctx, component).await;
