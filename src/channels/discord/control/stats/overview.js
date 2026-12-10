@@ -1,8 +1,11 @@
 const byId = (name) => document.getElementById(name);
 const overview = byId('overview');
 const explore = byId('explore');
+const doomsday = byId('doomsday');
 const overviewButton = byId('overview-button');
 const exploreButton = byId('explore-button');
+const doomsdayButton = byId('doomsday-button');
+const views = {overview: [overview, overviewButton], explore: [explore, exploreButton], doomsday: [doomsday, doomsdayButton]};
 const handle = location.pathname.match(/^\/stats\/u\/(m[\da-f]{8}(?:-\d+)?)\/?$/i)?.[1];
 const exploreKeys = ['stat', 'period', 'from', 'to', 'channel', 'hours', 'chart', 'compare', 'pair', 'pairStat'];
 const periods = [['today', 'Today'], ['7d', '7 days'], ['30d', '30 days'], ['all', 'All time']];
@@ -12,6 +15,9 @@ const decimal = new Intl.NumberFormat(undefined, {maximumFractionDigits: 1});
 const short = new Intl.NumberFormat(undefined, {notation: 'compact', maximumFractionDigits: 1});
 const monthDay = new Intl.DateTimeFormat(undefined, {month: 'short', day: 'numeric', timeZone: 'UTC'});
 const fullDate = new Intl.DateTimeFormat(undefined, {year: 'numeric', month: 'short', day: 'numeric', timeZone: 'UTC'});
+const raidTime = new Intl.DateTimeFormat('en-IN', {
+  day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'Asia/Kolkata'
+});
 
 function node(tag, classes = '', content = '') {
   const value = document.createElement(tag);
@@ -461,6 +467,182 @@ function games(houses, sources) {
   return element;
 }
 
+function colorLabel(name, color) {
+  const label = node('span', 'color-label');
+  const chip = node('i');
+  chip.setAttribute('aria-hidden', 'true');
+  chip.style.backgroundColor = color;
+  label.append(chip, node('span', '', name));
+  return label;
+}
+
+function teamRace(teams, days) {
+  const container = card('Team standings');
+  const standings = node('ol', 'rows');
+  standings.setAttribute('aria-label', 'Team rankings');
+  const bars = teams.map((team) => {
+    const row = node('li', 'stat-row');
+    const value = node('span', 'row-value');
+    const track = node('span', 'race-track');
+    const bar = node('i');
+    bar.style.backgroundColor = team.color;
+    track.setAttribute('aria-hidden', 'true');
+    track.append(bar);
+    row.append(colorLabel(team.name, team.color), value, track);
+    return {team, row, value, bar};
+  });
+  container.append(standings);
+
+  const latest = days.length - 1;
+  let index = latest;
+  let timer;
+  const date = node('time', 'section-note');
+  const scrubber = node('input');
+  scrubber.type = 'range';
+  scrubber.min = '0';
+  scrubber.max = String(Math.max(0, latest));
+  scrubber.setAttribute('aria-label', 'Standings date');
+  const play = node('button', 'plain-button', 'Play race');
+  play.type = 'button';
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+
+  function show(point, animate = false) {
+    index = point;
+    if (days[point]) {
+      date.dateTime = days[point].day;
+      date.textContent = dateLabel(date.dateTime);
+      scrubber.value = String(point);
+      scrubber.setAttribute('aria-valuetext', date.textContent);
+    }
+    const scores = bars.map(({team}) => point === latest ? team.score : days[point].scores[team.key]);
+    const maximum = Math.max(1, ...scores);
+    const ranked = bars.map((bar, i) => ({...bar, score: scores[i]})).sort((a, b) => b.score - a.score);
+    const animateRows = animate && !reducedMotion.matches;
+    const previous = animateRows ? bars.map(({row}) => row.getBoundingClientRect().top) : [];
+    for (const {row, value, bar, score} of ranked) {
+      value.textContent = integer.format(score);
+      bar.style.width = 100 * Math.max(0, score / maximum) + '%';
+      standings.append(row);
+    }
+    if (animateRows) {
+      bars.forEach(({row}, i) => {
+        const travel = previous[i] - row.getBoundingClientRect().top;
+        if (travel) row.animate?.([{transform: `translateY(${travel}px)`}, {transform: 'none'}], {duration: 280});
+      });
+    }
+  }
+
+  function pause() {
+    window.clearInterval(timer);
+    timer = undefined;
+    play.textContent = 'Play race';
+  }
+
+  show(latest);
+  if (latest >= 1) {
+    const controls = node('div', 'race-controls');
+    controls.append(play, scrubber, date);
+    container.append(controls);
+    scrubber.addEventListener('input', () => {
+      pause();
+      show(Number(scrubber.value));
+    });
+    play.addEventListener('click', () => {
+      if (timer !== undefined) {
+        pause();
+        return;
+      }
+      if (index === latest) show(0);
+      play.textContent = 'Pause race';
+      timer = window.setInterval(() => {
+        show(index + 1, true);
+        if (index === latest) pause();
+      }, 800);
+    });
+  }
+  return [container, pause];
+}
+
+function doomRaidHistory(raids) {
+  if (!raids.length) return empty('Raid results will appear here.');
+  const list = node('ul', 'rows');
+  for (const raid of raids) {
+    const row = node('li', 'stat-row raid-row');
+    const when = new Date(raid.time * 1000);
+    const time = node('time', '', raidTime.format(when));
+    time.dateTime = when.toISOString();
+    const outcome = node('span', raid.won ? 'raid-won' : 'raid-lost', raid.won ? 'Won' : 'Lost');
+    const result = node('div');
+    result.append(time);
+    if (raid.final) result.append(node('span', 'raid-kind', 'Final Battle'));
+    const stats = integer.format(raid.damage) + ' damage · ' + integer.format(raid.hitters) +
+      (raid.hitters === 1 ? ' hitter' : ' hitters');
+    row.append(result, outcome, node('div', 'section-note raid-stats', stats));
+    list.append(row);
+  }
+  return list;
+}
+
+let pauseDoomsdayRace;
+
+function showDoomsday(data, people) {
+  pauseDoomsdayRace?.();
+  const hero = node('div', 'hero');
+  hero.append(node('h1', '', 'Doomsday'));
+
+  const [teams] = section('Team race', 'Public scores');
+  const [standings, pauseRace] = teamRace(data.teams, data.days);
+  pauseDoomsdayRace = pauseRace;
+  const timeline = card('Score by day');
+  timeline.append(lineChart(data.days.map(({day}) => day), data.teams.map(({key, name, color}) => ({
+    name, color, values: data.days.map(({scores}) => scores[key])
+  })), 'Total event score by team and date'));
+  const teamCards = node('div', 'card-grid');
+  teamCards.append(standings, timeline);
+  teams.append(teamCards);
+
+  const person = peopleLabel(people);
+  const [stones] = section('Stone holders');
+  const stoneCard = card();
+  const stoneList = node('ul', 'rows');
+  for (const {name, color, holder} of data.stones) {
+    const row = node('li', 'stat-row stone-row');
+    row.append(colorLabel(name, color), holder ? person([holder]) : node('span', 'section-note', 'No public holder'));
+    stoneList.append(row);
+  }
+  stoneCard.append(data.stones.length ? stoneList : empty('Stone holders will appear here.'));
+  stones.append(stoneCard);
+
+  const [channels] = section('Channels Doom holds');
+  const channelCard = card();
+  const channelList = node('ul', 'rows');
+  for (const channel of data.channels) channelList.append(node('li', 'stat-row held-channel', '#' + channel));
+  channelCard.append(data.channels.length ? channelList : empty('Doom holds no public channels.'));
+  channels.append(channelCard);
+  const holdings = node('div', 'card-grid');
+  holdings.append(stones, channels);
+
+  const [raids] = section('Raid history');
+  const raidCard = card();
+  raidCard.append(doomRaidHistory(data.raids));
+  raids.append(raidCard);
+
+  const [leaders] = section('Top scorers');
+  const leaderCard = card();
+  const lookup = new Map(data.teams.map((team) => [team.key, team]));
+  const leaderboard = data.leaders.map(({handle, team, score}) => [handle, lookup.get(team), score]);
+  leaderCard.append(rows(leaderboard, ([key, team]) => {
+    const member = node('div', 'doom-member');
+    member.append(person([key]));
+    if (team) member.append(colorLabel(team.name, team.color));
+    return member;
+  }, messageCount, 'Event scores will appear here.'));
+  leaders.append(leaderCard);
+  const boards = node('div', 'card-grid');
+  boards.append(raids, leaders);
+  doomsday.replaceChildren(hero, teams, holdings, boards);
+}
+
 function showServer(data) {
   const hero = node('div', 'hero');
   hero.append(node('h1', 'server-title', 'Server stats'));
@@ -499,7 +681,7 @@ function showPerson(data) {
   const compare = node('button', 'plain-button', 'Compare with server');
   compare.type = 'button';
   compare.addEventListener('click', () => {
-    selectView(true, true);
+    selectView('explore', true);
     exploreButton.focus();
   });
   hero.append(back, title, compare);
@@ -688,15 +870,27 @@ function showProblem(container, label, retry) {
 
 function requestOverview() {
   overview.replaceChildren(node('p', 'notice', 'Loading stats…'));
-  const server = jsonAt('/stats/api/server.json');
+  if (activeView === 'doomsday') {
+    const loading = node('p', 'notice', 'Loading Doomsday…');
+    loading.setAttribute('role', 'status');
+    doomsday.replaceChildren(loading);
+  }
+  const server = jsonAt('/stats/api/server.json').then((data) => {
+    serverHeader(data);
+    doomsdayAvailable = Boolean(data.doomsday);
+    doomsdayButton.hidden = !doomsdayAvailable;
+    if (doomsdayAvailable) showDoomsday(data.doomsday, data.people);
+    else if (activeView === 'doomsday') selectView('overview');
+    return data;
+  }).catch((error) => {
+    if (activeView === 'doomsday') showProblem(doomsday, 'Doomsday stats are temporarily unavailable.', requestOverview);
+    throw error;
+  });
   if (!handle) {
-    server.then((data) => {
-      serverHeader(data);
-      showServer(data);
-    }).catch(() => showProblem(overview, 'Server stats are temporarily unavailable.', requestOverview));
+    server.then(showServer).catch(() => showProblem(overview, 'Server stats are temporarily unavailable.', requestOverview));
     return;
   }
-  server.then(serverHeader).catch(() => {});
+  server.catch(() => {});
   jsonAt('/stats/api/u/' + encodeURIComponent(handle) + '.json').then((data) => {
     snapshotAt = data.updated;
     updateAge();
@@ -709,44 +903,44 @@ function requestOverview() {
 }
 
 let activeView;
+let doomsdayAvailable;
 let exploreCleanup;
 let generation = 0;
 
-function explorationInURL() {
+function viewInURL() {
   const params = new URLSearchParams(location.search);
-  return params.get('view') === 'explore' || exploreKeys.some((key) => params.has(key));
+  if (params.get('view') === 'doomsday') return 'doomsday';
+  return params.get('view') === 'explore' || exploreKeys.some((key) => params.has(key)) ? 'explore' : 'overview';
 }
 
-function selectView(shouldExplore, push = false) {
-  if (activeView === shouldExplore) return;
+function selectView(view, push = false) {
+  if (view === 'doomsday' && doomsdayAvailable === false) view = 'overview';
+  if (activeView === view) return;
   const current = ++generation;
-  activeView = shouldExplore;
+  activeView = view;
   if (push) {
     const url = new URL(location.href);
-    if (shouldExplore) {
-      url.searchParams.set('view', 'explore');
-    } else {
-      url.searchParams.delete('view');
-      for (const key of exploreKeys) url.searchParams.delete(key);
-    }
+    if (view === 'overview') url.searchParams.delete('view');
+    else url.searchParams.set('view', view);
+    if (view !== 'explore') for (const key of exploreKeys) url.searchParams.delete(key);
     history.pushState(null, '', url);
   }
-  overview.hidden = shouldExplore;
-  explore.hidden = !shouldExplore;
-  (shouldExplore ? overviewButton : exploreButton).removeAttribute('aria-current');
-  (shouldExplore ? exploreButton : overviewButton).setAttribute('aria-current', 'page');
-  if (!shouldExplore) {
-    exploreCleanup?.();
-    exploreCleanup = undefined;
-    return;
+  for (const [key, [panel, button]] of Object.entries(views)) {
+    panel.hidden = key !== view;
+    if (key === view) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
   }
+  pauseDoomsdayRace?.();
+  exploreCleanup?.();
+  exploreCleanup = undefined;
+  if (view !== 'explore') return;
   function load() {
     const loading = node('p', 'notice', 'Loading Explore…');
     loading.setAttribute('role', 'status');
     explore.replaceChildren(loading);
     import('./explore.js').then(({mountExplore}) => {
       if (generation === current) {
-        exploreCleanup = mountExplore(explore, {personHandle: handle, onBack: () => selectView(false, true)});
+        exploreCleanup = mountExplore(explore, {personHandle: handle});
       }
     }).catch(() => {
       if (generation === current) showProblem(explore, 'Explore is temporarily unavailable.', load);
@@ -755,9 +949,10 @@ function selectView(shouldExplore, push = false) {
   load();
 }
 
-overviewButton.addEventListener('click', () => selectView(false, true));
-exploreButton.addEventListener('click', () => selectView(true, true));
-window.addEventListener('popstate', () => selectView(explorationInURL()));
+for (const [view, [, button]] of Object.entries(views)) {
+  button.addEventListener('click', () => selectView(view, true));
+}
+window.addEventListener('popstate', () => selectView(viewInURL()));
 window.setInterval(updateAge, 30_000);
-selectView(explorationInURL());
+selectView(viewInURL());
 requestOverview();

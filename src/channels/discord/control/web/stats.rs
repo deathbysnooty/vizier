@@ -1,12 +1,14 @@
 //! Public, count-only server stats. A single snapshot is shared by every route.
 
 mod data;
+mod doomsday;
 mod explore;
 mod snapshot;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
+use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -105,16 +107,19 @@ struct Audience {
     guild: GuildId,
     hidden: HashSet<u64>,
     channels: Vec<(u64, String)>,
+    doomsday: Option<Range<i64>>,
 }
 
 impl Audience {
     fn current() -> Option<Self> {
         let ctx = super::context()?;
         let guild = ctx.cache.guild(super::guild_id(ctx)?)?;
+        let (deps, _) = super::bot_agent()?;
         Some(Self {
             guild: guild.id,
             hidden: hidden(),
             channels: public_channels(&guild),
+            doomsday: doomsday::available(&deps.config.workspace),
         })
     }
 }
@@ -294,6 +299,7 @@ impl Cache {
                         leaves,
                         now,
                         &filter.hidden,
+                        filter.doomsday.clone(),
                     )?))
                 })
                 .await;
