@@ -430,6 +430,7 @@ const VOTE_TIME: u64 = 60;
 /// After a vote that arrives once the window has lapsed, how long the others get.
 const VOTE_GRACE: Duration = Duration::from_secs(20);
 const MIX: &str = "mix";
+const MARVEL_THEMES: &[&str] = &["mcu_movies"];
 
 /// A group of themes players can vote for. Member questions are only in the mix.
 struct Genre {
@@ -520,7 +521,7 @@ const GENRES: &[Genre] = &[
         key: "mcu",
         label: "🦸 Marvel movies",
         about: "from the Marvel Cinematic Universe films",
-        themes: &["mcu_movies"],
+        themes: MARVEL_THEMES,
     },
     Genre {
         key: "pokemon",
@@ -948,20 +949,21 @@ const NEWS_SHELF_LIFE: i64 = 90 * 24 * 3600;
 /// out a turn, and a third typed or third multiple-choice question in a row
 /// is avoided whenever the pool allows it.
 fn pick(recent: &Recent, genre: Option<&[&str]>) -> Option<Question> {
-    pick_from(&DB.get()?.lock(), recent, genre)
+    let marvel = genre.is_none() && super::doomsday::spoiler::prefer_marvel();
+    pick_from(&DB.get()?.lock(), recent, genre, marvel)
 }
 
-fn pick_from(conn: &Connection, recent: &Recent, genre: Option<&[&str]>) -> Option<Question> {
-    if let Some(themes) = genre {
-        // A voted genre: only its themes, from either side, with the same variety rules.
-        let streak_kind = Recent::streak(&recent.kinds).unwrap_or("");
+fn pick_from(conn: &Connection, recent: &Recent, genre: Option<&[&str]>, prefer_marvel: bool) -> Option<Question> {
+    let streak_kind = Recent::streak(&recent.kinds).unwrap_or("");
+    if let Some(themes) = genre.or(prefer_marvel.then_some(MARVEL_THEMES)) {
+        // A voted genre or a Marvel week roll in the mix: only its themes, from either side.
         let themes = serde_json::to_string(themes).ok()?;
         for (avoid_kind, fresh_topic) in [(streak_kind, true), (streak_kind, false), ("", true), ("", false)] {
             if let Some(q) = pick_one(conn, "", &themes, avoid_kind, fresh_topic.then_some(&recent.themes[..])) {
                 return Some(q);
             }
         }
-        // A genre with nothing left to ask falls back to the mix.
+        // Fall back to the mix when there are no eligible questions.
     }
     let world_streak = Recent::streak(&recent.sides) == Some("world");
     let preferred: &[&str] = if world_streak {
@@ -971,7 +973,6 @@ fn pick_from(conn: &Connection, recent: &Recent, genre: Option<&[&str]>) -> Opti
     } else {
         &["world", "india"]
     };
-    let streak_kind = Recent::streak(&recent.kinds).unwrap_or("");
     // Loosen one rule at a time: kind and topic both fresh, then only the
     // kind, then only the topic, then anything. Only when all of that fails
     // in the preferred regions may a third world question in a row through.
@@ -3482,7 +3483,7 @@ mod tests {
         let mut recent = Recent::default();
         let picked: Vec<Question> = (0..120)
             .map(|_| {
-                let q = pick_from(&conn, &recent, None).expect("a question");
+                let q = pick_from(&conn, &recent, None, false).expect("a question");
                 recent.push(&q);
                 q
             })
@@ -3499,7 +3500,7 @@ mod tests {
         // The 18+ genre, once voted, serves only its themes.
         let mut recent_adult = Recent::default();
         for _ in 0..10 {
-            let q = pick_from(&conn, &recent_adult, Some(ADULT_THEMES)).expect("an 18+ question");
+            let q = pick_from(&conn, &recent_adult, Some(ADULT_THEMES), false).expect("an 18+ question");
             assert!(ADULT_THEMES.contains(&q.theme.as_str()));
             recent_adult.push(&q);
         }
@@ -3507,11 +3508,40 @@ mod tests {
         let genre: &[&str] = &["films", "science"];
         let mut recent = Recent::default();
         for _ in 0..30 {
-            let q = pick_from(&conn, &recent, Some(genre)).expect("a genre question");
+            let q = pick_from(&conn, &recent, Some(genre), false).expect("a genre question");
             assert!(genre.contains(&q.theme.as_str()), "{} is not in the genre", q.theme);
             recent.push(&q);
         }
         let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn doomsday_marvel_week_prefers_marvel_in_the_mix() {
+        let conn = super::super::doomsday::memory();
+        conn.execute_batch(
+            "CREATE TABLE questions (
+                 id TEXT PRIMARY KEY, body TEXT NOT NULL, theme TEXT NOT NULL, theme_region TEXT NOT NULL,
+                 active INTEGER NOT NULL DEFAULT 1, retired INTEGER NOT NULL DEFAULT 0,
+                 added_by INTEGER, added_ts INTEGER, kind TEXT NOT NULL DEFAULT 'text',
+                 src TEXT NOT NULL DEFAULT 'ai', asked INTEGER NOT NULL DEFAULT 0);",
+        )
+        .unwrap();
+        for (id, theme, side) in [("marvel", "mcu_movies", "world"), ("india", "cricket", "india")] {
+            let body = format!(r#"{{"id":"{id}","kind":"text","q":"Question?","a":"Answer"}}"#);
+            conn.execute(
+                "INSERT INTO questions (id, body, theme, theme_region) VALUES (?1, ?2, ?3, ?4)",
+                params![id, body, theme, side],
+            )
+            .unwrap();
+        }
+        let recent = Recent { sides: vec!["world".into(), "world".into()], ..Default::default() };
+        assert_eq!(pick_from(&conn, &recent, None, false).unwrap().id, "india");
+        assert_eq!(pick_from(&conn, &recent, None, true).unwrap().id, "marvel");
+        assert_eq!(pick_from(&conn, &recent, Some(&["cricket"]), true).unwrap().id, "india");
+        assert_eq!(pick_from(&conn, &recent, Some(MARVEL_THEMES), false).unwrap().id, "marvel");
+
+        conn.execute("UPDATE questions SET retired = 1 WHERE id = 'marvel'", []).unwrap();
+        assert_eq!(pick_from(&conn, &recent, None, true).unwrap().id, "india");
     }
 
     #[test]

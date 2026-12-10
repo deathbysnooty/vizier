@@ -35,6 +35,23 @@ const SHUFFLES: usize = 60;
 
 static BANK: OnceLock<Bank> = OnceLock::new();
 
+/// One-token Marvel names and terms that fit the regular anagram rules.
+const MARVEL_PUZZLES: &[&str] = &[
+    "abomination", "apocalypse", "asgard", "avengers", "banshee", "bishop", "blade",
+    "bullseye", "cable", "carnage", "cerebro", "chitauri", "clea", "colossus",
+    "cyclops", "daredevil", "deadpool", "domino", "dormammu", "drax", "elektra",
+    "falcon", "galactus", "gambit", "gamora", "groot", "havok", "hela", "hulk",
+    "iceman", "ironheart", "jubilee", "juggernaut", "kang", "killmonger",
+    "kingpin", "klaw", "korg", "kraven", "lockjaw", "loki", "magik", "magneto",
+    "malekith", "mandarin", "mantis", "mordo", "morbius", "mysterio", "mystique",
+    "namor", "nebula", "nightcrawler", "odin", "okoye", "phoenix", "polaris",
+    "psylocke", "punisher", "quicksilver", "quinjet", "rogue", "ronan", "ronin",
+    "sabretooth", "sandman", "sentry", "shocker", "shuri", "skrull", "storm",
+    "sunspot", "surtur", "symbiote", "taskmaster", "tesseract", "thanos",
+    "thor", "thunderbolts", "ultron", "valkyrie", "venom", "vibranium", "vision",
+    "wakanda", "wasp", "wiccan", "wolverine", "wong", "yondu",
+];
+
 /// A word's letters in order, which is what an anagram really is: `beast`,
 /// `bates` and `tabes` all come to "abest".
 pub fn key(word: &str) -> String {
@@ -71,6 +88,8 @@ pub fn tidy(text: &str) -> Option<String> {
 pub struct Bank {
     /// The words that may be set, in the order the file listed them.
     puzzles: Vec<String>,
+    /// Themed puzzles kept out of the ordinary picker and answer dictionary.
+    marvel_puzzles: Vec<&'static str>,
     /// Every accepted word, under its sorted letters.
     answers: HashMap<String, Vec<String>>,
 }
@@ -107,7 +126,8 @@ impl Bank {
             add(word.clone());
             words.push(word);
         }
-        Bank { puzzles: words, answers }
+        let marvel_puzzles = MARVEL_PUZZLES.iter().copied().filter(|word| !seen.contains(*word)).collect();
+        Bank { puzzles: words, marvel_puzzles, answers }
     }
 
     /// How many words can be set, and how many words are accepted in all.
@@ -135,24 +155,31 @@ impl Bank {
         key(&guess) == letters && self.answers_for(letters).iter().any(|w| *w == guess)
     }
 
+    pub fn is_marvel_puzzle(&self, word: &str) -> bool {
+        self.marvel_puzzles.contains(&word)
+    }
+
+    /// A Marvel name is accepted on the round that set it, alongside any
+    /// dictionary anagrams that would normally count.
+    pub fn accepts_for_puzzle(&self, puzzle: &str, letters: &str, guess: &str) -> bool {
+        (puzzle == guess && self.is_marvel_puzzle(puzzle) && key(guess) == letters) || self.accepts(letters, guess)
+    }
+
     /// A word to set: one whose letters haven't been used lately. When every
     /// word has been used it starts over rather than leaving the channel empty.
-    pub fn pick(&self, used: &HashSet<String>, rng: &mut Rng) -> Option<&str> {
-        if self.puzzles.is_empty() {
-            return None;
+    pub fn pick(&self, used: &HashSet<String>, rng: &mut Rng, prefer_marvel: bool) -> Option<&str> {
+        if prefer_marvel && !self.marvel_puzzles.is_empty() {
+            pick(&self.marvel_puzzles, used, rng)
+        } else {
+            pick(&self.puzzles, used, rng)
         }
-        let start = rng.below(self.puzzles.len());
-        let fresh = (0..self.puzzles.len())
-            .map(|step| &self.puzzles[(start + step) % self.puzzles.len()])
-            .find(|word| !used.contains(&key(word)));
-        Some(fresh.unwrap_or(&self.puzzles[start]).as_str())
     }
 
     /// A word to set with an arrangement to show, trying other words when one
     /// can't be scrambled into anything that isn't a give-away.
-    pub fn pick_scrambled(&self, used: &HashSet<String>, rng: &mut Rng) -> Option<(String, String)> {
+    pub fn pick_scrambled(&self, used: &HashSet<String>, rng: &mut Rng, prefer_marvel: bool) -> Option<(String, String)> {
         for _ in 0..20 {
-            let word = self.pick(used, rng)?.to_string();
+            let word = self.pick(used, rng, prefer_marvel)?.to_string();
             if let Some(scramble) = self.scramble(&word, rng) {
                 return Some((word, scramble));
             }
@@ -175,6 +202,17 @@ impl Bank {
         }
         None
     }
+}
+
+fn pick<'a>(puzzles: &'a [impl AsRef<str>], used: &HashSet<String>, rng: &mut Rng) -> Option<&'a str> {
+    if puzzles.is_empty() {
+        return None;
+    }
+    let start = rng.below(puzzles.len());
+    let fresh = (0..puzzles.len())
+        .map(|step| puzzles[(start + step) % puzzles.len()].as_ref())
+        .find(|word| !used.contains(&key(word)));
+    Some(fresh.unwrap_or_else(|| puzzles[start].as_ref()))
 }
 
 /// Whether an arrangement gives the game away: the word itself, the word
@@ -326,24 +364,44 @@ pub mod tests {
             used.insert(key(word));
         }
         for _ in 0..10 {
-            assert_eq!(bank.pick(&used, &mut rng), Some("teaching"));
+            assert_eq!(bank.pick(&used, &mut rng, false), Some("teaching"));
         }
         // Once everything has come up, the month starts over rather than the
         // channel sitting empty.
         used.insert(key("teaching"));
-        assert!(bank.pick(&used, &mut rng).is_some());
+        assert!(bank.pick(&used, &mut rng, false).is_some());
         // The letters, not the word: another word with the same letters is also
         // held back.
         let only = HashSet::from([key("silent")]);
         let bank = Bank::from_text("listen\n", DICTIONARY);
-        assert_eq!(bank.pick(&only, &mut rng), Some("listen"), "nothing else to set");
-        assert_eq!(bank.pick(&HashSet::new(), &mut rng), Some("listen"));
+        assert_eq!(bank.pick(&only, &mut rng, false), Some("listen"), "nothing else to set");
+        assert_eq!(bank.pick(&HashSet::new(), &mut rng, false), Some("listen"));
         // And a word that can't be scrambled is passed over for one that can.
         let awkward = Bank::from_text("aaaa\nbeast\n", DICTIONARY);
-        let (word, scramble) = awkward.pick_scrambled(&HashSet::new(), &mut rng).expect("a round");
+        let (word, scramble) = awkward.pick_scrambled(&HashSet::new(), &mut rng, false).expect("a round");
         assert_eq!((word.as_str(), key(&scramble).as_str()), ("beast", "abest"));
         // Nothing to set at all.
-        assert_eq!(Bank::default().pick_scrambled(&HashSet::new(), &mut rng), None);
+        assert_eq!(Bank::default().pick_scrambled(&HashSet::new(), &mut rng, false), None);
+    }
+
+    #[test]
+    fn doomsday_marvel_pick_preserves_normal_rounds_and_accepts_themed_names() {
+        let bank = fixture();
+        assert!(bank.marvel_puzzles.len() >= 60);
+        let mut rng = Rng::seeded(15);
+        let mut used = HashSet::new();
+        for _ in &bank.marvel_puzzles {
+            let (word, scramble) = bank.pick_scrambled(&used, &mut rng, true).expect("Marvel round");
+            let letters = key(&word);
+            assert!(bank.is_marvel_puzzle(&word));
+            assert!((MIN_LETTERS..=MAX_LETTERS).contains(&word.len()), "{word}");
+            assert!(bank.accepts_for_puzzle(&word, &letters, &word));
+            assert!(!bank.accepts_for_puzzle("beast", &letters, &word));
+            assert!(!bank.accepts_for_puzzle(&word, &letters, &scramble));
+            assert_eq!(key(&scramble), letters);
+            assert!(used.insert(letters), "{word} repeats the same letters");
+        }
+        assert!(!bank.is_marvel_puzzle(bank.pick(&used, &mut rng, false).expect("ordinary round")));
     }
 
     /// The shipped bank when it is there — it is data, kept beside the code
@@ -356,7 +414,7 @@ pub mod tests {
         let mut rng = Rng::seeded(2026);
         let mut set = HashSet::new();
         for _ in 0..300 {
-            let (word, scramble) = bank.pick_scrambled(&set, &mut rng).expect("a round");
+            let (word, scramble) = bank.pick_scrambled(&set, &mut rng, false).expect("a round");
             assert!((MIN_LETTERS..=MAX_LETTERS).contains(&word.chars().count()), "{} is an odd length", word);
             assert!(bank.accepts(&key(&word), &word), "{} doesn't answer its own letters", word);
             assert!(!bank.accepts(&key(&word), &scramble), "{} shows an answer on the card", scramble);
