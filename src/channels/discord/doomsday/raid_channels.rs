@@ -18,25 +18,6 @@ use super::discord;
 
 const PREFIX: &str = "🔒doom-";
 const MAX_HELD: u8 = 3;
-const TAKE_CHANNELS: &str = "VIZIER_DOOMSDAY_TAKE_CHANNELS";
-
-pub(super) fn event_guild(ctx: &Context) -> Option<GuildId> {
-    let guilds = ctx.cache.guilds();
-    let configured = [announcement_channel(), control::id("VIZIER_HOUSE_CHANNEL")];
-    for channel in configured.into_iter().flatten().filter(|&id| id != 0) {
-        let channel = ChannelId::new(channel);
-        for &guild in &guilds {
-            if ctx
-                .cache
-                .guild(guild)
-                .is_some_and(|entry| entry.channels.contains_key(&channel))
-            {
-                return Some(guild);
-            }
-        }
-    }
-    guilds.first().copied()
-}
 
 pub(super) fn raid_channel(ctx: &Context, guild: GuildId, now: i64, except: Option<ChannelId>) -> Option<ChannelId> {
     let preferred = announcement_channel().map(ChannelId::new);
@@ -131,7 +112,7 @@ impl ChannelFilter {
         let allowed = if takeover {
             permissions |= Permissions::MANAGE_CHANNELS;
             excluded.extend(control::ids("VIZIER_ANNOUNCE_CHANNELS"));
-            control::var(TAKE_CHANNELS).map(|value| value.split(',').filter_map(|id| id.trim().parse().ok()).collect())
+            control::var("VIZIER_DOOMSDAY_TAKE_CHANNELS").map(|value| value.split(',').filter_map(|id| id.trim().parse().ok()).collect())
         } else {
             permissions |= Permissions::SEND_MESSAGES | Permissions::ATTACH_FILES;
             None

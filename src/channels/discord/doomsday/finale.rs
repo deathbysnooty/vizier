@@ -1,15 +1,21 @@
 //! 31 Dec: the countdown, the results and the titles at midnight IST.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+};
 
 use rusqlite::{Connection, OptionalExtension, Params, params};
 use serenity::all::{
-    ChannelId, Context, CreateAllowedMentions, CreateAttachment, CreateMessage, Nonce, UserId,
+    ChannelId, Context, CreateActionRow, CreateAllowedMentions, CreateAttachment, CreateMessage,
+    Nonce,
 };
+use serenity::http::HttpError;
 
 use super::score::Kind;
-use super::{Team, art, score, team};
-use crate::channels::discord::{house, roast};
+use super::{art, entry, score, squad};
+
+const BOARD_SIZE: usize = 5;
 
 pub const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS dd_finale_post (
@@ -63,9 +69,17 @@ fn pending(conn: &Connection, notice: Notice, channels: Vec<u64>) -> rusqlite::R
     Ok(remaining)
 }
 
-fn mark_sent(conn: &Connection, notice: Notice, channel: u64) -> rusqlite::Result<()> {
+fn reserve(conn: &Connection, notice: Notice, channel: u64) -> rusqlite::Result<bool> {
     conn.execute(
         "INSERT OR IGNORE INTO dd_finale_post (notice, channel_id) VALUES (?1, ?2)",
+        params![notice.key(), channel as i64],
+    )
+    .map(|rows| rows == 1)
+}
+
+fn unreserve(conn: &Connection, notice: Notice, channel: u64) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM dd_finale_post WHERE notice = ?1 AND channel_id = ?2",
         params![notice.key(), channel as i64],
     )?;
     Ok(())
@@ -95,8 +109,7 @@ async fn publish(
     db: &parking_lot::Mutex<Connection>,
     notice: Notice,
 ) -> anyhow::Result<()> {
-    let targets = super::channel().map_or_else(|| house::common_room_ids(ctx), |id| vec![id]);
-    let channels = pending(&db.lock(), notice, targets)?;
+    let channels = pending(&db.lock(), notice, entry::channels(ctx))?;
     if channels.is_empty() {
         return Ok(());
     }
@@ -112,17 +125,23 @@ async fn publish(
             results.message(ctx).await
         }
     }
-    .allowed_mentions(CreateAllowedMentions::new());
+    .allowed_mentions(CreateAllowedMentions::new())
+    .components(vec![CreateActionRow::Buttons(vec![entry::event_button()])]);
 
     for id in channels {
+        // Reserve before sending so a restart cannot duplicate an ambiguous delivery.
+        if !reserve(&db.lock(), notice, id)? {
+            continue;
+        }
         let message = message
             .clone()
             .nonce(Nonce::String(format!("dd{}{id:x}", notice.key())))
             .enforce_nonce(true);
-        match ChannelId::new(id).send_message(&ctx.http, message).await {
-            Ok(_) => mark_sent(&db.lock(), notice, id)?,
-            Err(err) => {
-                tracing::warn!(channel = id, ?notice, %err, "doomsday finale: announcement could not be posted")
+        if let Err(err) = ChannelId::new(id).send_message(&ctx.http, message).await {
+            tracing::warn!(channel = id, ?notice, %err, "doomsday finale: announcement could not be posted");
+            if matches!(&err, serenity::Error::Http(HttpError::UnsuccessfulRequest(r)) if r.status_code.is_client_error())
+            {
+                unreserve(&db.lock(), notice, id)?;
             }
         }
     }
@@ -130,41 +149,60 @@ async fn publish(
 }
 
 struct Results {
-    winner: Team,
-    totals: Vec<(Team, i64)>,
-    titles: Vec<(String, u64, Option<Team>)>,
+    solo: Vec<(u64, i64)>,
+    squads: Vec<(art::SquadBadge, i64)>,
+    titles: Vec<(String, u64)>,
+    badges: BTreeMap<u64, Option<art::SquadBadge>>,
 }
 
 impl Results {
-    fn read(conn: &Connection) -> anyhow::Result<Self> {
-        let totals = score::team_totals(conn)?;
-        let &(winner, _) = totals
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("no Doomsday teams"))?;
-        let titles = titles(conn)?
+    fn read(conn: &Connection) -> rusqlite::Result<Self> {
+        let solo = score::top_members(conn, None, BOARD_SIZE)?;
+        let squads = score::squad_totals(conn)?
             .into_iter()
-            .map(|(title, id)| Ok((title, id, team::of(conn, id)?)))
+            .filter(|(_, total)| *total > 0)
+            .take(BOARD_SIZE)
+            .map(|(squad, total)| (entry::badge(squad), total))
+            .collect();
+        let titles = titles(conn)?;
+        let badges = solo
+            .iter()
+            .map(|&(id, _)| id)
+            .chain(titles.iter().map(|&(_, id)| id))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|id| Ok((id, squad::of(conn, id)?.map(entry::badge))))
             .collect::<rusqlite::Result<_>>()?;
         Ok(Self {
-            winner,
-            totals,
+            solo,
+            squads,
             titles,
+            badges,
         })
     }
 
     fn copy(&self) -> String {
-        let totals = self
-            .totals
-            .iter()
-            .map(|(team, score)| format!("{} {score}", team.name()))
-            .collect::<Vec<_>>()
-            .join(" · ");
-        let mut text = format!(
-            "**Doomsday results**\n🏆 **Top Team** · {}\n{totals}",
-            self.winner.name()
-        );
-        for (title, id, _) in &self.titles {
-            text.push_str(&format!("\n**{title}** · <@{id}>"));
+        let mut text = String::from("**Doomsday results**");
+        if !self.solo.is_empty() {
+            text.push_str("\n\n**Solo leaderboard**");
+            for (i, (id, score)) in self.solo.iter().enumerate() {
+                let _ = write!(text, "\n{}. <@{id}> · {score} pts", i + 1);
+            }
+        }
+        if let Some((squad, score)) = self.squads.first() {
+            let _ = write!(text, "\n\n🏆 **Top Squad** · {} · {score} pts", squad.name);
+            for (place, (squad, score)) in self.squads.iter().enumerate().skip(1) {
+                let _ = write!(text, "\n{}. {} · {score} pts", place + 1, squad.name);
+            }
+        }
+        if !self.titles.is_empty() {
+            text.push_str("\n\n**Solo titles**");
+            for (title, id) in &self.titles {
+                let _ = write!(text, "\n**{title}** · <@{id}>");
+            }
+        }
+        if self.solo.is_empty() && self.squads.is_empty() && self.titles.is_empty() {
+            text.push_str("\nNo scores or titles this time.");
         }
         text
     }
@@ -172,24 +210,28 @@ impl Results {
     async fn message(self, ctx: &Context) -> CreateMessage {
         let message = CreateMessage::new().content(self.copy());
         let Self {
-            winner,
-            totals,
+            solo,
+            squads,
             titles,
+            badges,
         } = self;
-        let holders: BTreeMap<_, _> = titles.iter().map(|(_, id, team)| (*id, *team)).collect();
         let people: BTreeMap<_, _> = futures::future::join_all(
-            holders
+            badges
                 .into_iter()
-                .map(|(id, team)| async move { (id, title_holder(ctx, id, team).await) }),
+                .map(|(id, badge)| async move { (id, entry::profile(ctx, id, badge).await) }),
         )
         .await
         .into_iter()
         .collect();
         let titles: Vec<_> = titles
             .into_iter()
-            .filter_map(|(title, id, _)| Some((title, people.get(&id)?.clone())))
+            .filter_map(|(title, id)| Some((title, people.get(&id)?.clone())))
             .collect();
-        match tokio::task::spawn_blocking(move || art::finale(winner, &totals, &titles)).await {
+        let solo: Vec<_> = solo
+            .into_iter()
+            .filter_map(|(id, score)| Some((people.get(&id)?.clone(), score)))
+            .collect();
+        match tokio::task::spawn_blocking(move || art::finale(&solo, &squads, &titles)).await {
             Ok(Some(png)) => message.add_file(CreateAttachment::bytes(png, "doomsday-results.png")),
             Ok(None) => message,
             Err(err) => {
@@ -197,34 +239,6 @@ impl Results {
                 message
             }
         }
-    }
-}
-
-async fn title_holder(ctx: &Context, id: u64, team: Option<Team>) -> art::Person {
-    let user = UserId::new(id);
-    let mut profile = ctx.cache.guilds().into_iter().find_map(|guild| {
-        let guild = ctx.cache.guild(guild)?;
-        let member = guild.members.get(&user)?;
-        Some((member.display_name().to_owned(), member.face()))
-    });
-    if profile.is_none() {
-        profile = tokio::time::timeout(Duration::from_secs(3), user.to_user(ctx))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .map(|user| (user.display_name().to_owned(), user.face()));
-    }
-    match profile {
-        Some((name, url)) => art::Person {
-            name,
-            avatar: roast::avatar_of(vec![url.replace("size=1024", "size=256")]).await,
-            team,
-        },
-        None => art::Person {
-            name: "Member".to_owned(),
-            avatar: None,
-            team,
-        },
     }
 }
 
@@ -242,8 +256,8 @@ fn top_acts(conn: &Connection, kind: Kind) -> rusqlite::Result<Option<u64>> {
     )
 }
 
-/// The titles as they stand: (title, member). Used by the results and the page.
-pub fn titles(conn: &Connection) -> rusqlite::Result<Vec<(String, u64)>> {
+/// The solo titles as they stand: (title, member).
+fn titles(conn: &Connection) -> rusqlite::Result<Vec<(String, u64)>> {
     let mvp = top(
         conn,
         "SELECT user_id FROM dd_score WHERE user_id > 0
@@ -270,33 +284,14 @@ pub fn titles(conn: &Connection) -> rusqlite::Result<Vec<(String, u64)>> {
     .collect())
 }
 
-fn has_table(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
-        [table],
-        |row| row.get(0),
-    )
-}
-
 fn snap(conn: &Connection) -> rusqlite::Result<Option<u64>> {
-    if !has_table(conn, "dd_stone_holding")? {
-        return Ok(None);
-    }
-    if !has_table(conn, "dd_stone_round")? {
-        return top(
-            conn,
-            "SELECT holder FROM dd_stone_holding WHERE holder > 0
-             GROUP BY holder ORDER BY COUNT(*) DESC, holder LIMIT 1",
-            [],
-        );
-    }
     // A successful claim or steal starts the current uninterrupted hold.
     // Stones records answers in milliseconds and round closure in seconds.
     top(
         conn,
         "WITH tenures AS (
             SELECT h.holder, (
-                SELECT MAX(COALESCE(r.first_correct_at, r.closed_at * 1000))
+                SELECT MAX(COALESCE(r.first_correct_at_ms, r.closed_at * 1000))
                 FROM dd_stone_round r
                 WHERE r.stone = h.stone AND r.winner = h.holder AND r.closed_at IS NOT NULL
                 AND (r.challenger IS NULL OR (r.winner = r.challenger AND r.winner <> r.holder))
@@ -310,9 +305,6 @@ fn snap(conn: &Connection) -> rusqlite::Result<Option<u64>> {
 }
 
 fn most_stones_lost(conn: &Connection) -> rusqlite::Result<Option<u64>> {
-    if !has_table(conn, "dd_stone_round")? {
-        return Ok(None);
-    }
     top(
         conn,
         "SELECT holder FROM dd_stone_round
@@ -323,9 +315,6 @@ fn most_stones_lost(conn: &Connection) -> rusqlite::Result<Option<u64>> {
 }
 
 fn spoiler_criminal(conn: &Connection) -> rusqlite::Result<Option<u64>> {
-    if !has_table(conn, "dd_spoiler_hide")? {
-        return Ok(None);
-    }
     top(
         conn,
         "SELECT user_id FROM dd_spoiler_hide WHERE user_id > 0
@@ -360,8 +349,8 @@ mod tests {
             pending(&conn, Notice::Results, vec![1, 2]).unwrap(),
             vec![1, 2]
         );
-        mark_sent(&conn, Notice::Results, 1).unwrap();
-        mark_sent(&conn, Notice::Results, 1).unwrap();
+        assert!(reserve(&conn, Notice::Results, 1).unwrap());
+        assert!(!reserve(&conn, Notice::Results, 1).unwrap());
         assert_eq!(
             pending(&conn, Notice::Results, vec![1, 2]).unwrap(),
             vec![2]
@@ -370,6 +359,8 @@ mod tests {
             pending(&conn, Notice::Opening, vec![1, 2]).unwrap(),
             vec![1, 2]
         );
+        unreserve(&conn, Notice::Results, 1).unwrap();
+        assert!(reserve(&conn, Notice::Results, 1).unwrap());
     }
 
     #[test]
@@ -389,7 +380,7 @@ mod tests {
             (5, Kind::Liberation, 2),
         ];
         for (i, (user, kind, amount)) in events.into_iter().enumerate() {
-            score::add(&conn, user, Team::Avengers, kind, amount, 0, &i.to_string()).unwrap();
+            score::add(&conn, user, None, kind, amount, 0, &i.to_string()).unwrap();
         }
         assert_eq!(
             titles(&conn).unwrap(),
@@ -404,30 +395,35 @@ mod tests {
     }
 
     #[test]
-    fn doomsday_finale_rankings_use_team_totals() {
-        let conn = memory();
-        score::add(&conn, 1, Team::XMen, Kind::StoneClaim, 25, 0, "claim").unwrap();
-        score::add(&conn, 2, Team::Thunderbolts, Kind::Damage, 15, 0, "hit-1").unwrap();
-        score::add(&conn, 3, Team::Thunderbolts, Kind::Damage, 15, 0, "hit-2").unwrap();
+    fn doomsday_finale_ranks_solo_scores_and_awards_top_squad() {
+        let mut conn = memory();
+        let squad = squad::create(&mut conn, 2, "Metro Guardians", 1).unwrap();
+        let invite = squad::invite(&mut conn, 2, 3, 5, 1).unwrap();
+        squad::respond(&mut conn, 3, invite, true, 5, 1).unwrap();
+        score::add(&conn, 1, None, Kind::StoneClaim, 25, 0, "claim").unwrap();
+        score::add(&conn, 2, Some(squad.id), Kind::Damage, 16, 1, "hit-1").unwrap();
+        score::add(&conn, 3, Some(squad.id), Kind::Damage, 15, 1, "hit-2").unwrap();
+        score::add(&conn, 2, None, Kind::Damage, 2, 0, "solo-hit").unwrap();
         let results = Results::read(&conn).unwrap();
-        assert_eq!(results.winner, Team::Thunderbolts);
-        assert_eq!(results.totals[0], (Team::Thunderbolts, 30));
-        assert_eq!(results.titles[0].0, "MVP");
-        assert!(results.copy().contains("**Top Team** · Thunderbolts"));
+        assert_eq!(results.solo, [(1, 25), (2, 18), (3, 15)]);
+        assert_eq!(results.squads[0].0.name, "Metro Guardians");
+        assert_eq!(results.squads[0].1, 31);
+        assert_eq!(results.titles[0], ("MVP".to_owned(), 1));
+        assert!(
+            results
+                .copy()
+                .contains("**Top Squad** · Metro Guardians · 31 pts")
+        );
     }
 
     #[test]
     fn doomsday_finale_stone_titles_use_current_holds_and_successful_steals() {
         let conn = memory();
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS dd_stone_holding (stone TEXT PRIMARY KEY, holder INTEGER NOT NULL);
-             CREATE TABLE IF NOT EXISTS dd_stone_round (
-                channel_id INTEGER NOT NULL, stone TEXT, riddle TEXT NOT NULL, started_at INTEGER NOT NULL,
-                closed_at INTEGER, first_correct_at INTEGER, challenger INTEGER, holder INTEGER, winner INTEGER);
-             INSERT INTO dd_stone_holding (stone, holder) VALUES
+            "INSERT INTO dd_stone_holding (stone, holder) VALUES
                 ('space', 11), ('mind', 11), ('reality', 12), ('power', 12), ('time', 3);
              INSERT INTO dd_stone_round
-                (channel_id, stone, riddle, started_at, closed_at, first_correct_at, challenger, holder, winner)
+                (channel_id, stone, riddle, started_at, closed_at, first_correct_at_ms, challenger, holder, winner)
              VALUES
                 (1, 'space', '', 0, 5, NULL, NULL, NULL, 11),
                 (1, 'space', '', 0, 15, 14000, 3, 11, 3),
@@ -450,18 +446,15 @@ mod tests {
     }
 
     #[test]
-    fn doomsday_finale_spoiler_title_counts_hides_when_available() {
+    fn doomsday_finale_spoiler_title_counts_hides_and_ignores_notices() {
         let conn = memory();
         conn.execute_batch(
-            "DROP TABLE IF EXISTS dd_spoiler_hide;
-             CREATE TABLE IF NOT EXISTS dd_spoiler_notice (user_id INTEGER NOT NULL, ist_day INTEGER NOT NULL);
-             INSERT INTO dd_spoiler_notice (user_id, ist_day) VALUES (1, 1), (1, 2);",
+            "INSERT INTO dd_spoiler_notice (user_id, ist_day) VALUES (1, 1), (1, 2);",
         )
         .unwrap();
         assert!(titles(&conn).unwrap().is_empty());
         conn.execute_batch(
-            "CREATE TABLE dd_spoiler_hide (message_id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL);
-             INSERT INTO dd_spoiler_hide (message_id, user_id) VALUES (1, 2), (2, 2), (3, 1);",
+            "INSERT INTO dd_spoiler_hide (message_id, user_id) VALUES (1, 2), (2, 2), (3, 1);",
         )
         .unwrap();
         assert_eq!(

@@ -13,19 +13,21 @@ use serenity::all::{
 };
 use serenity::http::HttpError;
 
-use super::super::{admin_ids, control, house, stats};
-use super::{art, db, enabled, marvel_week, release_at, spoiler_days, team};
+use super::super::{admin_ids, allowed_channels, control, house, msglog, stats};
+use super::{art, db, enabled, marvel_week, release_at, spoiler_days, entry, squad};
 
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS dd_spoiler_notice (
     user_id INTEGER NOT NULL,
     ist_day INTEGER NOT NULL,
     PRIMARY KEY (user_id, ist_day)
+);
+CREATE TABLE IF NOT EXISTS dd_spoiler_hide (
+    message_id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL
 );";
 
 const PREFIX: &str = "dd:spoiler:";
-const CHANNEL_KEY: &str = "VIZIER_DOOMSDAY_SPOILER_CHANNEL";
-const WORDS_KEY: &str = "VIZIER_DOOMSDAY_SPOILER_WORDS";
 const DEFAULT_SUBJECTS: &str = concat!(
     "Doomsday, Doctor Doom, Dr Doom, Victor von Doom, Doom, ",
     "Iron Man, Tony Stark, Captain America, Steve Rogers, Sam Wilson, Peggy Carter, Thor, Loki, ",
@@ -182,17 +184,28 @@ async fn guild_channel(ctx: &Context, guild_id: GuildId, id: ChannelId) -> Optio
 
 /// Threads inherit their parent's channel permissions and its spoiler exemption.
 async fn outside_spoiler_rooms(ctx: &Context, guild: GuildId, channel: ChannelId) -> Option<GuildChannel> {
-    let configured = control::id(CHANNEL_KEY);
-    if configured == Some(channel.get()) {
+    let configured = control::id("VIZIER_DOOMSDAY_SPOILER_CHANNEL");
+    let hidden = msglog::never_logged();
+    if configured == Some(channel.get()) || hidden.contains(&channel.get()) {
         return None;
     }
     let room = guild_channel(ctx, guild, channel).await?;
     if allowed_room(room.id.get(), &room.name, configured) {
         return None;
     }
-    if matches!(room.kind, ChannelType::PublicThread | ChannelType::PrivateThread | ChannelType::NewsThread) {
-        let parent = guild_channel(ctx, guild, room.parent_id?).await?;
-        return (!allowed_room(parent.id.get(), &parent.name, configured)).then_some(parent);
+    let room = if matches!(room.kind, ChannelType::PublicThread | ChannelType::PrivateThread | ChannelType::NewsThread) {
+        guild_channel(ctx, guild, room.parent_id?).await?
+    } else {
+        room
+    };
+    let id = room.id.get();
+    let permitted = allowed_channels();
+    if allowed_room(id, &room.name, configured)
+        || hidden.contains(&id)
+        || room.parent_id.is_some_and(|id| hidden.contains(&id.get()))
+        || (!permitted.is_empty() && !permitted.contains(&id) && !permitted.contains(&channel.get()))
+    {
+        return None;
     }
     Some(room)
 }
@@ -244,8 +257,8 @@ async fn notice(msg: &Message, day: i64) -> Option<CreateAttachment> {
         return None;
     }
     let name = msg.member.as_ref().and_then(|m| m.nick.clone()).unwrap_or_else(|| msg.author.display_name().to_string());
-    let team = team::of(&store.lock(), user).ok().flatten();
-    let person = art::Person { name, avatar: None, team };
+    let squad = squad::of(&store.lock(), user).ok().flatten().map(entry::badge);
+    let person = art::Person { name, avatar: None, squad };
     let png = tokio::task::spawn_blocking(move || art::spoiler_notice(&person)).await.ok().flatten();
     if png.is_none() {
         return_notice(user, day);
@@ -353,13 +366,23 @@ async fn hide(ctx: &Context, msg: &Message, day: i64, can_attach: bool) -> anyho
         .content(body)
         .allowed_mentions(CreateAllowedMentions::new())
         .flags(MessageFlags::SUPPRESS_EMBEDS)
-        .components(vec![CreateActionRow::Buttons(vec![button])])
+        .components(vec![CreateActionRow::Buttons(vec![button, entry::event_button()])])
         .add_files(files);
 
     let repost = msg.channel_id.send_message(&ctx.http, with_button).await;
     let error = match repost {
         Ok(repost) => match msg.channel_id.delete_message(&ctx.http, msg.id).await {
-            Ok(()) => return Ok(true),
+            Ok(()) => {
+                if let Some(store) = db()
+                    && let Err(err) = store.lock().execute(
+                        "INSERT OR IGNORE INTO dd_spoiler_hide (message_id,user_id) VALUES (?1,?2)",
+                        (repost.id.get() as i64, author as i64),
+                    )
+                {
+                    tracing::warn!(%err, "doomsday: couldn't record shielded message");
+                }
+                return Ok(true);
+            }
             Err(err) => {
                 if let Err(rollback) = repost.delete(&ctx.http).await {
                     tracing::warn!(%rollback, message_id = %repost.id, "doomsday: couldn't remove incomplete spoiler repost");
@@ -385,7 +408,10 @@ pub async fn on_message(ctx: &Context, msg: &Message) -> bool {
     if msg.author.bot || msg.webhook_id.is_some() || !in_window(enabled(), shield_window(release_at(), spoiler_days()), now) {
         return false;
     }
-    let subjects = control::var(WORDS_KEY);
+    if super::event_guild(ctx) != Some(guild) {
+        return false;
+    }
+    let subjects = control::var("VIZIER_DOOMSDAY_SPOILER_WORDS");
     let has_visible_files = msg.attachments.iter().any(|file| !file.filename.starts_with("SPOILER_"));
     if !looks_like_spoiler(&msg.content, subjects.as_deref().unwrap_or(DEFAULT_SUBJECTS), has_visible_files) {
         return false;
@@ -435,11 +461,16 @@ async fn restore(ctx: &Context, c: &ComponentInteraction, author: u64) -> anyhow
     }
     let edit = EditMessage::new()
         .content(content)
-        .components(vec![])
+        .components(vec![CreateActionRow::Buttons(vec![entry::event_button()])])
         .attachments(attachments)
         .suppress_embeds(false)
         .allowed_mentions(CreateAllowedMentions::new());
     c.channel_id.edit_message(&ctx.http, c.message.id, edit).await?;
+    if let Some(store) = db()
+        && let Err(err) = store.lock().execute("DELETE FROM dd_spoiler_hide WHERE message_id=?1", [c.message.id.get() as i64])
+    {
+        tracing::warn!(%err, "doomsday: couldn't clear restored message from Shield tally");
+    }
     Ok(())
 }
 

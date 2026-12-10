@@ -2,10 +2,31 @@
 
 use rusqlite::{Connection, OptionalExtension, Result, Row, Transaction, TransactionBehavior, params};
 
-use super::super::{Team, score, team};
+use super::super::{art, score, squad};
 
 const HIT_COOLDOWN_MS: i64 = 4_000;
+const COMBO_WINDOW_MS: i64 = 10_000;
 const LIBERATION_POINTS: i64 = 50;
+
+/// Preserve raid history from before squads opened. Those strikes count as solo.
+pub(super) fn migrate(conn: &Connection) -> Result<()> {
+    let legacy: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('dd_raid_hitters') WHERE name = 'team')",
+        [],
+        |row| row.get(0),
+    )?;
+    if legacy {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "INSERT INTO dd_raid_strikes (raid_id, user_id, damage)
+             SELECT raid_id, user_id, damage FROM dd_raid_hitters;
+             ALTER TABLE dd_raid_hitters DROP COLUMN team;
+             ALTER TABLE dd_raid_hitters ADD COLUMN liberation_squad_id INTEGER;",
+        )?;
+        tx.commit()?;
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RaidState {
@@ -165,7 +186,7 @@ pub(super) struct Press<'a> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum HitResult {
-    Applied { damage: i64 },
+    Applied { damage: i64, combo: bool },
     Cooldown { seconds: i64 },
     PowerUsed,
     Closed,
@@ -175,54 +196,27 @@ pub(super) enum HitResult {
 pub(super) struct Hitter {
     pub user_id: u64,
     pub name: String,
-    pub team: Team,
+    pub squad: Option<art::SquadBadge>,
     pub damage: i64,
 }
 
-fn read_team(row: &Row<'_>, index: usize) -> Result<Team> {
-    let key = row.get_ref(index)?.as_str()?;
-    Team::from_key(key).ok_or(rusqlite::Error::InvalidQuery)
-}
-
-fn team_counts(conn: &Connection, query: &str, args: impl rusqlite::Params) -> Result<[(Team, i64); 4]> {
-    let mut counts = Team::ALL.map(|team| (team, 0));
-    let mut stmt = conn.prepare(query)?;
-    for row in stmt.query_map(args, |row| Ok((read_team(row, 0)?, row.get::<_, i64>(1)?)))? {
-        let (team, count) = row?;
-        if let Some((_, total)) = counts.iter_mut().find(|(key, _)| *key == team) {
-            *total = count;
-        }
-    }
-    Ok(counts)
-}
-
-fn team_for_hitter(conn: &Connection, user: u64, now: i64) -> Result<Team> {
-    if let Some(team) = team::of(conn, user)? {
-        return Ok(team);
-    }
-    let counts = team_counts(conn, "SELECT team, COUNT(*) FROM dd_team GROUP BY team", [])?;
-    let team = counts
-        .into_iter()
-        .min_by_key(|&(_, count)| count)
-        .map_or(Team::Avengers, |(team, _)| team);
-    team::set(conn, user, team, now)?;
-    Ok(team)
-}
-
-fn has_team_bonus(conn: &Connection, raid_id: i64, team: Team, new_hitter: bool) -> Result<bool> {
-    let mut counts = team_counts(
-        conn,
-        "SELECT team, COUNT(*) FROM dd_raid_hitters WHERE raid_id = ?1 GROUP BY team",
-        [raid_id],
-    )?;
-    if new_hitter && let Some((_, count)) = counts.iter_mut().find(|(key, _)| *key == team) {
-        *count += 1;
-    }
-    let total = counts
-        .iter()
-        .find(|&&(key, _)| key == team)
-        .map_or(0, |&(_, count)| count);
-    Ok(counts.into_iter().all(|(key, count)| key == team || count < total))
+fn has_combo(conn: &Connection, press: &Press<'_>, squad_id: Option<i64>) -> Result<bool> {
+    let Some(squad_id) = squad_id else { return Ok(false) };
+    conn.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM dd_raid_strikes AS s JOIN dd_squad_member AS m USING (user_id, squad_id)
+             WHERE s.raid_id = ?1 AND s.squad_id = ?2 AND s.user_id <> ?3
+               AND s.at_ms BETWEEN ?4 AND ?5 AND s.at_ms >= m.joined_ts * 1000
+         )",
+        params![
+            press.raid_id,
+            squad_id,
+            press.user_id as i64,
+            press.now_ms.saturating_sub(COMBO_WINDOW_MS),
+            press.now_ms
+        ],
+        |row| row.get(0),
+    )
 }
 
 pub(super) fn hit(conn: &Connection, press: Press<'_>) -> Result<HitResult> {
@@ -242,19 +236,13 @@ pub(super) fn hit(conn: &Connection, press: Press<'_>) -> Result<HitResult> {
 
     let existing = tx
         .query_row(
-            "SELECT team, last_hit_ms, power_used FROM dd_raid_hitters WHERE raid_id = ?1 AND user_id = ?2",
+            "SELECT last_hit_ms, power_used FROM dd_raid_hitters WHERE raid_id = ?1 AND user_id = ?2",
             params![raid.id, press.user_id as i64],
-            |row| {
-                Ok((
-                    read_team(row, 0)?,
-                    row.get::<_, Option<i64>>(1)?,
-                    row.get::<_, bool>(2)?,
-                ))
-            },
+            |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, bool>(1)?)),
         )
         .optional()?;
     match (press.action, existing) {
-        (Action::Hit, Some((_, Some(last_hit_ms), _))) => {
+        (Action::Hit, Some((Some(last_hit_ms), _))) => {
             let remaining = last_hit_ms.saturating_add(HIT_COOLDOWN_MS).saturating_sub(press.now_ms);
             if remaining > 0 {
                 return Ok(HitResult::Cooldown {
@@ -262,29 +250,23 @@ pub(super) fn hit(conn: &Connection, press: Press<'_>) -> Result<HitResult> {
                 });
             }
         }
-        (Action::Power, Some((_, _, true))) => return Ok(HitResult::PowerUsed),
+        (Action::Power, Some((_, true))) => return Ok(HitResult::PowerUsed),
         _ => (),
     }
 
-    let team = match existing {
-        Some((team, _, _)) => team,
-        None => team_for_hitter(&tx, press.user_id, now)?,
-    };
+    let squad_id = squad::id_of(&tx, press.user_id)?;
     let base_damage = match (press.action, press.boosted) {
         (Action::Hit, _) => 20,
         (Action::Power, false) => 100,
         (Action::Power, true) => 140,
     };
-    let bonus = if has_team_bonus(&tx, raid.id, team, existing.is_none())? {
-        base_damage / 10
-    } else {
-        0
-    };
+    let combo = has_combo(&tx, &press, squad_id)?;
+    let bonus = if combo { base_damage / 10 } else { 0 };
     let damage = raid.hp.min(base_damage + bonus);
 
     tx.execute(
-        "INSERT INTO dd_raid_hitters (raid_id, user_id, name, team, damage, last_hit_ms, power_used)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT (raid_id, user_id) DO UPDATE SET
+        "INSERT INTO dd_raid_hitters (raid_id, user_id, name, damage, last_hit_ms, power_used)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (raid_id, user_id) DO UPDATE SET
              name = excluded.name,
              damage = dd_raid_hitters.damage + excluded.damage,
              last_hit_ms = COALESCE(excluded.last_hit_ms, dd_raid_hitters.last_hit_ms),
@@ -293,11 +275,14 @@ pub(super) fn hit(conn: &Connection, press: Press<'_>) -> Result<HitResult> {
             raid.id,
             press.user_id as i64,
             press.name,
-            team.key(),
             damage,
             matches!(press.action, Action::Hit).then_some(press.now_ms),
             matches!(press.action, Action::Power)
         ],
+    )?;
+    tx.execute(
+        "INSERT INTO dd_raid_strikes (raid_id, user_id, squad_id, at_ms, damage) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![raid.id, press.user_id as i64, squad_id, press.now_ms, damage],
     )?;
     tx.execute(
         "UPDATE dd_raids SET hp = hp - ?2, message_id = ?3,
@@ -306,21 +291,28 @@ pub(super) fn hit(conn: &Connection, press: Press<'_>) -> Result<HitResult> {
          WHERE id = ?1",
         params![raid.id, damage, press.message_id as i64, now],
     )?;
+    if damage == raid.hp {
+        capture_liberation_squads(&tx, raid.id)?;
+    }
     tx.commit()?;
-    Ok(HitResult::Applied { damage })
+    Ok(HitResult::Applied { damage, combo })
 }
 
 fn hitters(conn: &Connection, raid_id: i64, limit: i64) -> Result<Vec<Hitter>> {
     let mut stmt = conn.prepare(
-        "SELECT user_id, name, team, damage FROM dd_raid_hitters
+        "SELECT user_id, name, damage FROM dd_raid_hitters
          WHERE raid_id = ?1 ORDER BY damage DESC, user_id LIMIT ?2",
     )?;
     let rows = stmt.query_map(params![raid_id, limit], |row| {
+        let user_id = row.get::<_, i64>(0)? as u64;
         Ok(Hitter {
-            user_id: row.get::<_, i64>(0)? as u64,
+            user_id,
             name: row.get(1)?,
-            team: read_team(row, 2)?,
-            damage: row.get(3)?,
+            squad: squad::of(conn, user_id)?.map(|squad| art::SquadBadge {
+                name: squad.name,
+                colour: squad.colour,
+            }),
+            damage: row.get(2)?,
         })
     })?;
     rows.collect()
@@ -328,6 +320,48 @@ fn hitters(conn: &Connection, raid_id: i64, limit: i64) -> Result<Vec<Hitter>> {
 
 pub(super) fn top(conn: &Connection, raid_id: i64) -> Result<Vec<Hitter>> {
     hitters(conn, raid_id, 5)
+}
+
+fn capture_liberation_squads(conn: &Connection, raid_id: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE dd_raid_hitters AS h SET liberation_squad_id =
+             (SELECT m.squad_id FROM dd_squad_member AS m WHERE m.user_id = h.user_id)
+         WHERE h.raid_id = ?1",
+        [raid_id],
+    )?;
+    Ok(())
+}
+
+fn award_damage(conn: &Connection, raid: &Raid, ts: i64) -> Result<()> {
+    let kind = if raid.final_battle {
+        score::Kind::Final
+    } else {
+        score::Kind::Damage
+    };
+    let mut stmt = conn.prepare(
+        "SELECT user_id, squad_id, SUM(damage) FROM dd_raid_strikes WHERE raid_id = ?1 GROUP BY user_id, squad_id",
+    )?;
+    let damage = stmt.query_map([raid.id], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, Option<i64>>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    })?;
+    for entry in damage {
+        let (user, squad, damage) = entry?;
+        let mut dedupe = format!("raid:{}:{}:{user}", raid.id, kind.key());
+        if let Some(squad_id) = squad {
+            dedupe.push_str(&format!(":{squad_id}"));
+        }
+        let points = if raid.final_battle {
+            damage.saturating_mul(2)
+        } else {
+            damage
+        };
+        score::add(conn, user as u64, squad, kind, points, ts, &dedupe)?;
+    }
+    Ok(())
 }
 
 pub(super) fn settle(conn: &Connection, raid_id: i64, liberated: bool) -> Result<()> {
@@ -338,43 +372,25 @@ pub(super) fn settle(conn: &Connection, raid_id: i64, liberated: bool) -> Result
     let Some(ts) = raid.finished_at else {
         return Ok(());
     };
-    let award_liberation = liberated && raid.state == RaidState::Won;
-    let award_damage = !raid.settled && (raid.state == RaidState::Won || raid.final_battle);
-
-    if award_damage || award_liberation {
-        let kind = if raid.final_battle {
-            score::Kind::Final
-        } else {
-            score::Kind::Damage
-        };
-        for hitter in hitters(&tx, raid.id, -1)? {
-            if award_damage {
-                let amount = if raid.final_battle {
-                    hitter.damage.saturating_mul(2)
-                } else {
-                    hitter.damage
-                };
-                score::add(
-                    &tx,
-                    hitter.user_id,
-                    hitter.team,
-                    kind,
-                    amount,
-                    ts,
-                    &format!("raid:{}:{}:{}", raid.id, kind.key(), hitter.user_id),
-                )?;
-            }
-            if award_liberation {
-                score::add(
-                    &tx,
-                    hitter.user_id,
-                    hitter.team,
-                    score::Kind::Liberation,
-                    LIBERATION_POINTS,
-                    ts,
-                    &format!("raid:{}:liberation:{}", raid.id, hitter.user_id),
-                )?;
-            }
+    if !raid.settled && (raid.state == RaidState::Won || raid.final_battle) {
+        award_damage(&tx, &raid, ts)?;
+    }
+    if liberated && raid.state == RaidState::Won {
+        let mut stmt = tx.prepare("SELECT user_id, liberation_squad_id FROM dd_raid_hitters WHERE raid_id = ?1")?;
+        let hitters = stmt.query_map([raid.id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
+        })?;
+        for hitter in hitters {
+            let (user, squad_id) = hitter?;
+            score::add(
+                &tx,
+                user as u64,
+                squad_id,
+                score::Kind::Liberation,
+                LIBERATION_POINTS,
+                ts,
+                &format!("raid:{raid_id}:liberation:{user}"),
+            )?;
         }
     }
     if !raid.settled {
@@ -394,7 +410,7 @@ mod tests {
     const START: i64 = 1_000;
     const END: i64 = START + 360;
 
-    fn draft(slot: i64, hp: i64, final_battle: bool) -> NewRaid {
+    fn planned_raid(slot: i64, hp: i64, final_battle: bool) -> NewRaid {
         NewRaid {
             slot,
             guild_id: GUILD_ID,
@@ -421,6 +437,15 @@ mod tests {
         }
     }
 
+    fn applied(damage: i64, combo: bool) -> HitResult {
+        HitResult::Applied { damage, combo }
+    }
+
+    fn join_squad(conn: &mut Connection, inviter: u64, user: u64, now: i64) {
+        let invite = squad::invite(conn, inviter, user, 5, now).unwrap();
+        squad::respond(conn, user, invite, true, 5, now).unwrap();
+    }
+
     #[test]
     fn hp_scales_from_quiet_to_busy_and_final_raises_the_stakes() {
         let quiet = max_hp(0, false);
@@ -434,13 +459,11 @@ mod tests {
     #[test]
     fn hit_cooldown_is_per_user_and_power_is_independent_and_single_use() {
         let conn = memory();
-        let raid_id = reserve(&conn, draft(START, 5_000, false)).unwrap().unwrap().id;
-        team::set(&conn, 1, Team::Avengers, START).unwrap();
-        team::set(&conn, 2, Team::Avengers, START).unwrap();
+        let raid_id = reserve(&conn, planned_raid(START, 5_000, false)).unwrap().unwrap().id;
 
         assert_eq!(
             hit(&conn, press(raid_id, 1, 800, Action::Hit)).unwrap(),
-            HitResult::Applied { damage: 22 }
+            applied(20, false)
         );
         assert_eq!(
             hit(&conn, press(raid_id, 1, 1_000, Action::Hit)).unwrap(),
@@ -448,7 +471,7 @@ mod tests {
         );
         assert_eq!(
             hit(&conn, press(raid_id, 2, 1_000, Action::Hit)).unwrap(),
-            HitResult::Applied { damage: 22 }
+            applied(20, false)
         );
         assert_eq!(
             hit(&conn, press(raid_id, 1, 4_799, Action::Hit)).unwrap(),
@@ -458,10 +481,10 @@ mod tests {
             boosted: true,
             ..press(raid_id, 1, 4_799, Action::Power)
         };
-        assert_eq!(hit(&conn, boosted).unwrap(), HitResult::Applied { damage: 154 });
+        assert_eq!(hit(&conn, boosted).unwrap(), applied(140, false));
         assert_eq!(
             hit(&conn, press(raid_id, 1, 4_800, Action::Hit)).unwrap(),
-            HitResult::Applied { damage: 22 }
+            applied(20, false)
         );
         assert_eq!(
             hit(&conn, press(raid_id, 1, 60_000, Action::Power)).unwrap(),
@@ -469,78 +492,98 @@ mod tests {
         );
         assert_eq!(
             hit(&conn, press(raid_id, 2, 60_000, Action::Power)).unwrap(),
-            HitResult::Applied { damage: 110 }
+            applied(100, false)
         );
-        assert_eq!(get(&conn, raid_id).unwrap().unwrap().hp, 4_670);
+        assert_eq!(get(&conn, raid_id).unwrap().unwrap().hp, 4_700);
     }
 
     #[test]
-    fn only_the_unique_leader_by_distinct_hitters_gets_the_team_bonus() {
-        let conn = memory();
-        let raid_id = reserve(&conn, draft(START, 1_000, false)).unwrap().unwrap().id;
-        team::set(&conn, 1, Team::Avengers, START).unwrap();
-        team::set(&conn, 2, Team::XMen, START).unwrap();
-        team::set(&conn, 3, Team::XMen, START).unwrap();
+    fn combo_requires_a_distinct_current_squadmate_with_a_hit_in_the_last_ten_seconds() {
+        let mut conn = memory();
+        let raid = reserve(&conn, planned_raid(START, 1_000, false)).unwrap().unwrap().id;
+        let squad = squad::create(&mut conn, 1, "Chai Crew", START).unwrap();
+        join_squad(&mut conn, 1, 2, START);
 
-        assert_eq!(
-            hit(&conn, press(raid_id, 1, 0, Action::Hit)).unwrap(),
-            HitResult::Applied { damage: 22 }
-        );
-        assert_eq!(
-            hit(&conn, press(raid_id, 1, 4_000, Action::Hit)).unwrap(),
-            HitResult::Applied { damage: 22 }
-        );
-        assert_eq!(
-            hit(&conn, press(raid_id, 2, 4_000, Action::Hit)).unwrap(),
-            HitResult::Applied { damage: 20 }
-        );
-        assert_eq!(
-            hit(&conn, press(raid_id, 1, 8_000, Action::Hit)).unwrap(),
-            HitResult::Applied { damage: 20 }
-        );
-        assert_eq!(
-            hit(&conn, press(raid_id, 3, 8_000, Action::Hit)).unwrap(),
-            HitResult::Applied { damage: 22 }
-        );
-        assert_eq!(
-            hit(&conn, press(raid_id, 2, 8_000, Action::Hit)).unwrap(),
-            HitResult::Applied { damage: 22 }
-        );
-        assert_eq!(
-            hit(&conn, press(raid_id, 1, 12_000, Action::Hit)).unwrap(),
-            HitResult::Applied { damage: 20 }
-        );
-    }
-
-    #[test]
-    fn an_undealt_hitter_joins_the_smallest_team_and_top_is_limited() {
-        let conn = memory();
-        let raid_id = reserve(&conn, draft(START, 1_000, false)).unwrap().unwrap().id;
-        team::set(&conn, 1, Team::Avengers, START).unwrap();
-        team::set(&conn, 2, Team::XMen, START).unwrap();
-        team::set(&conn, 3, Team::FantasticFour, START).unwrap();
-        for user in 1..=6 {
-            hit(&conn, press(raid_id, user, 0, Action::Hit)).unwrap();
+        for (user, time, action, expected) in [
+            (1, 0, Action::Hit, applied(20, false)),
+            (1, 4_000, Action::Hit, applied(20, false)),
+            (3, 4_000, Action::Hit, applied(20, false)),
+            (2, 5_000, Action::Hit, applied(22, true)),
+            (1, 15_000, Action::Power, applied(110, true)),
+            (2, 25_001, Action::Hit, applied(20, false)),
+        ] {
+            assert_eq!(hit(&conn, press(raid, user, time, action)).unwrap(), expected);
         }
-        assert_eq!(team::of(&conn, 4).unwrap(), Some(Team::Thunderbolts));
-        assert_eq!(team::of(&conn, 1).unwrap(), Some(Team::Avengers));
-        assert_eq!(top(&conn, raid_id).unwrap().len(), 5);
+
+        // Rejoining doesn't reuse a strike from an earlier stint in the same squad.
+        squad::leave(&mut conn, 2, squad.id, START + 26).unwrap();
+        join_squad(&mut conn, 1, 2, START + 27);
+        assert_eq!(
+            hit(&conn, press(raid, 1, 28_000, Action::Hit)).unwrap(),
+            applied(20, false)
+        );
+        assert_eq!(
+            hit(&conn, press(raid, 2, 30_000, Action::Hit)).unwrap(),
+            applied(22, true)
+        );
+    }
+
+    #[test]
+    fn raid_scores_split_at_membership_changes_even_if_settled_after_leaving() {
+        let mut conn = memory();
+        let raid = reserve(&conn, planned_raid(START, 170, false)).unwrap().unwrap().id;
+        let squad = squad::create(&mut conn, 2, "Chai Crew", START).unwrap();
+        assert_eq!(hit(&conn, press(raid, 1, 0, Action::Hit)).unwrap(), applied(20, false));
+
+        join_squad(&mut conn, 2, 1, START + 1);
+        assert_eq!(
+            hit(&conn, press(raid, 1, 4_000, Action::Hit)).unwrap(),
+            applied(20, false)
+        );
+        assert_eq!(
+            hit(&conn, press(raid, 2, 5_000, Action::Power)).unwrap(),
+            applied(110, true)
+        );
+        assert_eq!(
+            hit(&conn, press(raid, 2, 6_000, Action::Hit)).unwrap(),
+            applied(20, true)
+        );
+
+        squad::leave(&mut conn, 1, squad.id, START + 7).unwrap();
+        settle(&conn, raid, true).unwrap();
+        settle(&conn, raid, true).unwrap();
+        assert_eq!(score::member_total(&conn, 1).unwrap(), 90);
+        assert_eq!(score::member_total(&conn, 2).unwrap(), 180);
+        let totals = score::squad_totals(&conn).unwrap();
+        assert_eq!((totals[0].0.id, totals[0].1), (squad.id, 250));
+    }
+
+    #[test]
+    fn solo_hitters_remain_solo_and_top_is_limited() {
+        let conn = memory();
+        let raid = reserve(&conn, planned_raid(START, 1_000, false)).unwrap().unwrap().id;
+        for user in 1..=6 {
+            assert_eq!(
+                hit(&conn, press(raid, user, 0, Action::Hit)).unwrap(),
+                applied(20, false)
+            );
+        }
+        let top = top(&conn, raid).unwrap();
+        assert_eq!(top.len(), 5);
+        assert!(top.iter().all(|hitter| hitter.squad.is_none()));
     }
 
     #[test]
     fn restart_resumes_open_raid_and_applies_winning_and_liberation_score_once() {
         let conn = memory();
-        let id = reserve(&conn, draft(START, 50, false)).unwrap().unwrap().id;
-        assert_eq!(
-            hit(&conn, press(id, 1, 0, Action::Hit)).unwrap(),
-            HitResult::Applied { damage: 22 }
-        );
+        let id = reserve(&conn, planned_raid(START, 50, false)).unwrap().unwrap().id;
+        assert_eq!(hit(&conn, press(id, 1, 0, Action::Hit)).unwrap(), applied(20, false));
         init(&conn).unwrap();
 
         let current = current(&conn).unwrap().unwrap();
         assert_eq!(current.id, id);
         assert_eq!(current.launch_by, START + 60);
-        assert_eq!(current.hp, 28);
+        assert_eq!(current.hp, 30);
         assert_eq!(current.message_id, Some(MESSAGE_ID));
         assert_eq!(
             hit(&conn, press(id, 1, 1_000, Action::Hit)).unwrap(),
@@ -548,7 +591,7 @@ mod tests {
         );
         assert_eq!(
             hit(&conn, press(id, 1, 1_000, Action::Power)).unwrap(),
-            HitResult::Applied { damage: 28 }
+            applied(30, false)
         );
         assert_eq!(
             hit(&conn, press(id, 2, 1_000, Action::Power)).unwrap(),
@@ -569,15 +612,42 @@ mod tests {
         );
         mark_reported(&conn, id).unwrap();
         assert!(unreported(&conn).unwrap().is_empty());
-        assert!(reserve(&conn, draft(START, 50, false)).unwrap().is_none());
+        assert!(reserve(&conn, planned_raid(START, 50, false)).unwrap().is_none());
         assert!(scheduled(&conn, START, false).unwrap());
+    }
+
+    #[test]
+    fn legacy_open_raid_migrates_previous_damage_as_solo_once() {
+        let conn = memory();
+        let raid = reserve(&conn, planned_raid(START, 50, false)).unwrap().unwrap().id;
+        conn.execute_batch(
+            "ALTER TABLE dd_raid_hitters DROP COLUMN liberation_squad_id;
+             ALTER TABLE dd_raid_hitters ADD COLUMN team TEXT NOT NULL DEFAULT 'avengers';",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO dd_raid_hitters (raid_id, user_id, name, damage, power_used) VALUES (?1, 1, 'Fighter', 20, 0)",
+            [raid],
+        )
+        .unwrap();
+        conn.execute("UPDATE dd_raids SET hp = 30 WHERE id = ?1", [raid])
+            .unwrap();
+
+        init(&conn).unwrap();
+        init(&conn).unwrap();
+        assert_eq!(
+            hit(&conn, press(raid, 1, 0, Action::Power)).unwrap(),
+            applied(30, false)
+        );
+        settle(&conn, raid, false).unwrap();
+        assert_eq!(score::member_total(&conn, 1).unwrap(), 50);
     }
 
     #[test]
     fn dropped_posts_cancel_and_only_final_damage_scores_on_timeout() {
         let conn = memory();
-        let no_post = reserve(&conn, draft(START, 1_000, false)).unwrap().unwrap().id;
-        assert!(reserve(&conn, draft(START + 1, 1_000, false)).unwrap().is_none());
+        let no_post = reserve(&conn, planned_raid(START, 1_000, false)).unwrap().unwrap().id;
+        assert!(reserve(&conn, planned_raid(START + 1, 1_000, false)).unwrap().is_none());
         let wrong_guild = Press {
             guild_id: GUILD_ID + 1,
             ..press(no_post, 1, 0, Action::Power)
@@ -587,7 +657,7 @@ mod tests {
         assert_eq!(get(&conn, no_post).unwrap().unwrap().state, RaidState::Cancelled);
 
         for final_battle in [false, true] {
-            let id = reserve(&conn, draft(START + 1, 1_000, final_battle))
+            let id = reserve(&conn, planned_raid(START + 1, 1_000, final_battle))
                 .unwrap()
                 .unwrap()
                 .id;
@@ -597,10 +667,7 @@ mod tests {
                 ..press(id, 1, 0, Action::Power)
             };
             assert_eq!(hit(&conn, wrong_message).unwrap(), HitResult::Closed);
-            assert_eq!(
-                hit(&conn, press(id, 1, 0, Action::Hit)).unwrap(),
-                HitResult::Applied { damage: 22 }
-            );
+            assert_eq!(hit(&conn, press(id, 1, 0, Action::Hit)).unwrap(), applied(20, false));
             let at_deadline = press(id, 1, (END - START) * 1_000, Action::Power);
             assert_eq!(hit(&conn, at_deadline).unwrap(), HitResult::Closed);
             init(&conn).unwrap();
@@ -622,23 +689,23 @@ mod tests {
         );
         assert_eq!(
             score::top_members(&conn, Some(score::Kind::Final), 5).unwrap(),
-            vec![(1, 44)]
+            vec![(1, 40)]
         );
     }
 
     #[test]
     fn switching_off_during_the_final_keeps_damage_already_dealt() {
         let conn = memory();
-        let raid = reserve(&conn, draft(0, 8_000, true)).unwrap().unwrap();
+        let raid = reserve(&conn, planned_raid(0, 8_000, true)).unwrap().unwrap();
         assert_eq!(
             hit(&conn, press(raid.id, 1, 0, Action::Hit)).unwrap(),
-            HitResult::Applied { damage: 22 }
+            applied(20, false)
         );
         close_open(&conn, raid.id, START + 120, true).unwrap();
         settle(&conn, raid.id, false).unwrap();
         assert_eq!(
             score::top_members(&conn, Some(score::Kind::Final), 5).unwrap(),
-            vec![(1, 44)]
+            vec![(1, 40)]
         );
     }
 }

@@ -13,7 +13,7 @@ use serenity::all::{
 };
 
 use super::super::{allowed_channels, control, frog_answer, house, msglog, points, stats, weekly};
-use super::{Phase, Stone, Team, art, score, team};
+use super::{Phase, Stone, art, entry, score, squad};
 
 const PREFIX: &str = "dd:stone:";
 const DROP_SECONDS: i64 = 5 * 60;
@@ -49,8 +49,12 @@ pub const SCHEMA: &str = "
         closed_at INTEGER,
         challenger INTEGER,
         holder INTEGER,
+        challenger_squad_id INTEGER,
+        holder_squad_id INTEGER,
         token_id INTEGER UNIQUE,
         first_correct_by INTEGER,
+        first_correct_for INTEGER,
+        first_correct_squad_id INTEGER,
         first_correct_at_ms INTEGER,
         winner INTEGER
     );
@@ -60,10 +64,67 @@ pub const SCHEMA: &str = "
         WHERE closed_at IS NULL AND challenger IS NOT NULL;
 ";
 
+pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    for field in [
+        "challenger_squad_id",
+        "holder_squad_id",
+        "first_correct_for",
+        "first_correct_squad_id",
+    ] {
+        let present: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('dd_stone_round') WHERE name = ?1)",
+            [field],
+            |row| row.get(0),
+        )?;
+        if !present {
+            tx.execute(
+                &format!("ALTER TABLE dd_stone_round ADD COLUMN {field} INTEGER"),
+                [],
+            )?;
+        }
+    }
+    tx.commit()
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Clash {
     challenger: u64,
     holder: u64,
+    challenger_squad_id: Option<i64>,
+    holder_squad_id: Option<i64>,
+}
+
+impl Clash {
+    fn player_for(self, conn: &Connection, user: u64) -> rusqlite::Result<Option<u64>> {
+        if user == self.challenger || user == self.holder {
+            return Ok(Some(user));
+        }
+        let Some(squad_id) = squad::id_of(conn, user)? else {
+            return Ok(None);
+        };
+        for (player, side) in [
+            (self.holder, self.holder_squad_id),
+            (self.challenger, self.challenger_squad_id),
+        ] {
+            if side == Some(squad_id) && squad::id_of(conn, player)? == side {
+                return Ok(Some(player));
+            }
+        }
+        Ok(None)
+    }
+
+    fn has_squads(self) -> bool {
+        self.challenger_squad_id.is_some() || self.holder_squad_id.is_some()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CorrectAnswer {
+    answerer: u64,
+    player: u64,
+    at_ms: i64,
+    squad_id: Option<i64>,
 }
 
 #[derive(Clone, Debug)]
@@ -76,7 +137,7 @@ struct Round {
     opened_at_ms: Option<i64>,
     deadline_ms: Option<i64>,
     clash: Option<Clash>,
-    first_correct: Option<(u64, i64)>,
+    first_correct: Option<CorrectAnswer>,
 }
 
 impl Round {
@@ -105,12 +166,21 @@ impl Round {
                     Ok::<_, rusqlite::Error>(Clash {
                         challenger: challenger as u64,
                         holder: row.get::<_, i64>("holder")? as u64,
+                        challenger_squad_id: row.get("challenger_squad_id")?,
+                        holder_squad_id: row.get("holder_squad_id")?,
                     })
                 })
                 .transpose()?,
             first_correct: first_correct_by
                 .map(|user| {
-                    Ok::<_, rusqlite::Error>((user as u64, row.get("first_correct_at_ms")?))
+                    Ok::<_, rusqlite::Error>(CorrectAnswer {
+                        answerer: user as u64,
+                        player: row
+                            .get::<_, Option<i64>>("first_correct_for")?
+                            .unwrap_or(user) as u64,
+                        at_ms: row.get("first_correct_at_ms")?,
+                        squad_id: row.get("first_correct_squad_id")?,
+                    })
                 })
                 .transpose()?,
         })
@@ -280,31 +350,6 @@ fn reserve_drop(conn: &mut Connection, channel: u64, now: i64) -> rusqlite::Resu
     Ok(Some(round))
 }
 
-fn eligible_team(conn: &Connection, user: u64, now: i64) -> rusqlite::Result<Team> {
-    if let Some(team) = team::of(conn, user)? {
-        return Ok(team);
-    }
-
-    // Text answers can arrive before a member has opened their event card.
-    let mut weakest = None;
-    for (team, score) in score::team_totals(conn)? {
-        let size = conn.query_row(
-            "SELECT COUNT(*) FROM dd_team WHERE team = ?1",
-            [team.key()],
-            |r| r.get::<_, i64>(0),
-        )?;
-        let key = (score, size, team);
-        if weakest.is_none_or(|best| key < best) {
-            weakest = Some(key);
-        }
-    }
-    let team = weakest
-        .map(|(_, _, team)| team)
-        .ok_or(rusqlite::Error::InvalidQuery)?;
-    team::set(conn, user, team, now)?;
-    Ok(team)
-}
-
 fn close_round(conn: &Connection, id: i64, winner: Option<u64>, now: i64) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE dd_stone_round SET closed_at = ?1, winner = ?2 WHERE id = ?3",
@@ -313,20 +358,19 @@ fn close_round(conn: &Connection, id: i64, winner: Option<u64>, now: i64) -> rus
     Ok(())
 }
 
-fn claim(conn: &Connection, round: &Round, user: u64, now: i64) -> rusqlite::Result<()> {
-    let team = eligible_team(conn, user, now)?;
+fn claim(conn: &Connection, round: &Round, answer: CorrectAnswer) -> rusqlite::Result<()> {
     if let Some(stone) = round.stone {
         conn.execute(
             "INSERT INTO dd_stone_holding (stone, holder) VALUES (?1, ?2)",
-            params![stone.key(), user as i64],
+            params![stone.key(), answer.player as i64],
         )?;
         score::add(
             conn,
-            user,
-            team,
+            answer.player,
+            answer.squad_id,
             score::Kind::StoneClaim,
             25,
-            now,
+            answer.at_ms / 1000,
             &format!("stone:claim:{}", round.id),
         )?;
     }
@@ -338,6 +382,7 @@ enum Challenge {
     Holder(u64),
     Gone,
     OwnStone,
+    SquadStone,
     Busy,
     Cooldown,
     DailyLimit,
@@ -350,6 +395,7 @@ impl Challenge {
             Self::Holder(_) => "Clash posted!",
             Self::Gone => "This Stone has changed hands. Try its current holder.",
             Self::OwnStone => "You already hold this Stone.",
+            Self::SquadStone => "Your squadmate already holds this Stone.",
             Self::Busy => "A Clash for this Stone is already live.",
             Self::Cooldown => "Give this holder an hour between Clashes for this Stone.",
             Self::DailyLimit => "You've started all 3 of your Clashes for today.",
@@ -388,6 +434,11 @@ fn challenge_status(
     };
     if holder == user {
         return Ok(Challenge::OwnStone);
+    }
+    if let Some(squad_id) = squad::id_of(conn, user)?
+        && squad::id_of(conn, holder)? == Some(squad_id)
+    {
+        return Ok(Challenge::SquadStone);
     }
     let (busy, cooldown): (bool, bool) = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM dd_stone_round WHERE stone = ?1 AND challenger IS NOT NULL AND closed_at IS NULL),
@@ -435,11 +486,14 @@ fn reserve_clash(
     } else {
         None
     };
-    eligible_team(&tx, user, now)?;
     tx.execute(
-        "INSERT INTO dd_stone_round (channel_id, stone, riddle, started_at, challenger, holder, token_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![channel as i64, target.stone.key(), next_riddle(&tx, Some(target.stone))?, now, user as i64, holder as i64, token],
+        "INSERT INTO dd_stone_round (
+            channel_id, stone, riddle, started_at, challenger, holder, token_id, challenger_squad_id, holder_squad_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            channel as i64, target.stone.key(), next_riddle(&tx, Some(target.stone))?, now, user as i64, holder as i64,
+            token, squad::id_of(&tx, user)?, squad::id_of(&tx, holder)?,
+        ],
     )?;
     let round = find_round(&tx, tx.last_insert_rowid())?;
     tx.commit()?;
@@ -500,35 +554,42 @@ fn receive_answer(conn: &mut Connection, answer: Answer<'_>) -> rusqlite::Result
             continue;
         }
 
-        if let Some(clash) = round.clash {
-            if answer.reply != Some(post)
-                || (answer.user != clash.holder && answer.user != clash.challenger)
-            {
+        let player = if let Some(clash) = round.clash {
+            if answer.reply != Some(post) {
                 continue;
             }
-        } else if clash_reply {
-            continue;
-        }
+            let Some(player) = clash.player_for(&tx, answer.user)? else {
+                continue;
+            };
+            player
+        } else {
+            if clash_reply {
+                continue;
+            }
+            answer.user
+        };
 
         if !correct(&round.riddle, answer.text) {
             return Ok(false);
         }
         // Gateway handlers may run out of order. Compare Discord's timestamps,
         // with a short settling window to give simultaneous answers a chance.
-        if let Some((first_user, first_at)) = round.first_correct {
+        if let Some(first) = round.first_correct {
             let holder_wins_tie = round
                 .clash
-                .is_some_and(|clash| answer.user == clash.holder && first_user != clash.holder);
-            if answer.now_ms >= first_at + SETTLE_MS
-                || answer.sent_at_ms > first_at
-                || (answer.sent_at_ms == first_at && !holder_wins_tie)
+                .is_some_and(|clash| player == clash.holder && first.player != clash.holder);
+            if answer.now_ms >= first.at_ms + SETTLE_MS
+                || answer.sent_at_ms > first.at_ms
+                || (answer.sent_at_ms == first.at_ms && !holder_wins_tie)
             {
                 return Ok(false);
             }
         }
         tx.execute(
-            "UPDATE dd_stone_round SET first_correct_by = ?1, first_correct_at_ms = ?2 WHERE id = ?3",
-            params![answer.user as i64, answer.sent_at_ms, round.id],
+            "UPDATE dd_stone_round
+             SET first_correct_by = ?1, first_correct_for = ?2, first_correct_at_ms = ?3, first_correct_squad_id = ?4
+             WHERE id = ?5",
+            params![answer.user as i64, player as i64, answer.sent_at_ms, squad::id_of(&tx, player)?, round.id],
         )?;
         tx.commit()?;
         return Ok(true);
@@ -539,7 +600,7 @@ fn receive_answer(conn: &mut Connection, answer: Answer<'_>) -> rusqlite::Result
 fn finish_rounds(conn: &Connection, now_ms: i64) -> rusqlite::Result<Vec<Outcome>> {
     let mut outcomes = Vec::new();
     for round in active_rounds(conn, None)? {
-        let Some(decided_at) = round.first_correct.map(|(_, at)| at).or(round.deadline_ms) else {
+        let Some(decided_at) = round.first_correct.map(|a| a.at_ms).or(round.deadline_ms) else {
             continue;
         };
         if now_ms < decided_at + SETTLE_MS {
@@ -548,30 +609,30 @@ fn finish_rounds(conn: &Connection, now_ms: i64) -> rusqlite::Result<Vec<Outcome
         let score_at = decided_at / 1000;
 
         let winner = if let (Some(clash), Some(stone)) = (round.clash, round.stone) {
-            let winner = round.first_correct.map_or(clash.holder, |(user, _)| user);
-            if winner == clash.challenger {
-                let team = eligible_team(conn, winner, score_at)?;
+            if let Some(answer) = round.first_correct.filter(|a| a.player == clash.challenger) {
                 let changed = conn.execute(
                     "UPDATE dd_stone_holding SET holder = ?1 WHERE stone = ?2 AND holder = ?3",
-                    params![winner as i64, stone.key(), clash.holder as i64],
+                    params![answer.player as i64, stone.key(), clash.holder as i64],
                 )?;
                 if changed != 1 {
                     return Err(rusqlite::Error::InvalidQuery);
                 }
                 score::add(
                     conn,
-                    winner,
-                    team,
+                    answer.player,
+                    answer.squad_id,
                     score::Kind::StoneSteal,
                     40,
                     score_at,
                     &format!("stone:steal:{}", round.id),
                 )?;
+                Some(answer.player)
+            } else {
+                Some(clash.holder)
             }
-            Some(winner)
-        } else if let Some((winner, _)) = round.first_correct {
-            claim(conn, &round, winner, score_at)?;
-            Some(winner)
+        } else if let Some(answer) = round.first_correct {
+            claim(conn, &round, answer)?;
+            Some(answer.player)
         } else {
             None
         };
@@ -585,11 +646,10 @@ fn pay_holdings(conn: &Connection, now: i64) -> rusqlite::Result<()> {
     let day = points::ist_day(now);
     for (stone, user) in holders(conn)? {
         if let Some(user) = user {
-            let team = eligible_team(conn, user, now)?;
             score::add(
                 conn,
                 user,
-                team,
+                squad::id_of(conn, user)?,
                 score::Kind::StoneHeld,
                 10,
                 now,
@@ -722,26 +782,22 @@ async fn drop_channel(ctx: &Context, now: i64) -> Option<u64> {
     let bot = ctx.cache.current_user().id;
     let mut fallback = Vec::new();
     let mut active = Vec::new();
-    for guild in ctx.cache.guilds() {
-        let Some(guild) = ctx.cache.guild(guild) else {
-            continue;
-        };
-        for channel in guild.channels.values().filter(|channel| {
-            channel_ok(channel, configured, &allowed, &hidden)
-                && bot_can(&guild, channel, bot, PLAY_PERMISSIONS)
-        }) {
-            let id = channel.id.get();
-            let public_chat = everyone_permissions(&guild, channel).contains(PLAY_PERMISSIONS);
-            // Configured rooms and common rooms may use member roles for access.
-            let named = houses.contains(&id) || Some(id) == configured;
-            if named {
-                fallback.push(id);
-            }
-            if (public_chat || named)
-                && let Some(rank) = activity.iter().position(|active| *active == id)
-            {
-                active.push((rank, id));
-            }
+    let guild = ctx.cache.guild(super::event_guild(ctx)?)?;
+    for channel in guild.channels.values().filter(|channel| {
+        channel_ok(channel, configured, &allowed, &hidden)
+            && bot_can(&guild, channel, bot, PLAY_PERMISSIONS)
+    }) {
+        let id = channel.id.get();
+        let public_chat = everyone_permissions(&guild, channel).contains(PLAY_PERMISSIONS);
+        // Configured rooms and common rooms may use member roles for access.
+        let named = houses.contains(&id) || Some(id) == configured;
+        if named {
+            fallback.push(id);
+        }
+        if (public_chat || named)
+            && let Some(rank) = activity.iter().position(|active| *active == id)
+        {
+            active.push((rank, id));
         }
     }
     active.sort_unstable();
@@ -758,6 +814,7 @@ async fn clash_channel(
     here: ChannelId,
     challenger: u64,
     holder: u64,
+    squad_clash: bool,
 ) -> Option<ChannelId> {
     let (challenger, holder) = tokio::join!(
         guild.member(ctx, UserId::new(challenger)),
@@ -786,16 +843,23 @@ async fn clash_channel(
                 .user_permissions_in(channel, &holder)
                 .contains(PLAY_PERMISSIONS)
     };
+    // A public chat gives squadmates from different houses a place to help.
+    let mut private_fallback = None;
     {
         let guild = ctx.cache.guild(guild)?;
         for id in [Some(here.get()), configured].into_iter().flatten() {
             let id = ChannelId::new(id);
-            if guild
+            if let Some(channel) = guild
                 .channels
                 .get(&id)
-                .is_some_and(|channel| can_play(&guild, channel))
+                .filter(|channel| can_play(&guild, channel))
             {
-                return Some(id);
+                if !squad_clash
+                    || everyone_permissions(&guild, channel).contains(Permissions::VIEW_CHANNEL)
+                {
+                    return Some(id);
+                }
+                private_fallback.get_or_insert(id);
             }
         }
     }
@@ -817,6 +881,7 @@ async fn clash_channel(
                 .map(|channel| channel.id)
                 .min()
         })
+        .or(private_fallback)
 }
 
 async fn send(ctx: &Context, channel: u64, message: CreateMessage) -> Option<Message> {
@@ -867,13 +932,20 @@ fn resolve_after(ctx: &Context, seconds: i64) {
 }
 
 async fn post_round(ctx: &Context, round: &Round) -> Option<Message> {
-    let mut builder = CreateMessage::new().allowed_mentions(CreateAllowedMentions::new());
+    let mut builder = CreateMessage::new()
+        .allowed_mentions(CreateAllowedMentions::new())
+        .components(vec![CreateActionRow::Buttons(vec![entry::event_button()])]);
     let riddle = question(&round.riddle);
     if let (Some(clash), Some(stone)) = (round.clash, round.stone) {
+        let how_to_reply = if clash.has_squads() {
+            "You or a squadmate can reply for your side."
+        } else {
+            "Both of you, reply to this post."
+        };
         builder = builder
             .allowed_mentions(CreateAllowedMentions::new().users([UserId::new(clash.holder)]))
             .content(format!(
-                "⚔️ **Clash for the {}**\n<@{}>, <@{}> is coming for your Stone!\n**{riddle}**\nBoth of you, reply to this post. First right answer in 3 min wins. The holder keeps it on a tie or timeout.",
+                "⚔️ **Clash for the {}**\n<@{}>, <@{}> is coming for your Stone!\n**{riddle}**\n{how_to_reply} First right answer in 3 min wins. The holder keeps it on a tie or timeout.",
                 stone.name(), clash.holder, clash.challenger,
             ));
     } else if let Some(stone) = round.stone {
@@ -927,30 +999,23 @@ async fn post_round(ctx: &Context, round: &Round) -> Option<Message> {
     None
 }
 
-fn person(ctx: &Context, channel: u64, user: u64) -> art::Person {
-    let id = UserId::new(user);
-    let name = ctx
-        .cache
-        .guilds()
-        .into_iter()
-        .find_map(|guild| {
-            let guild = ctx.cache.guild(guild)?;
-            guild.channels.get(&ChannelId::new(channel))?;
-            guild
-                .members
-                .get(&id)
-                .map(|member| member.display_name().to_owned())
+async fn person(ctx: &Context, user: u64, squad_id: Option<i64>) -> art::Person {
+    let squad = squad_id.and_then(|id| {
+        with_db(|conn| {
+            conn.query_row(
+                "SELECT id, name, colour, owner FROM dd_squad WHERE id = ?1",
+                [id],
+                squad::read,
+            )
+            .optional()
         })
-        .or_else(|| {
-            ctx.cache
-                .user(id)
-                .map(|user| user.display_name().to_owned())
-        });
-    art::Person {
-        name: name.unwrap_or_else(|| format!("Player {user}")),
-        team: with_db(|conn| team::of(conn, user)).flatten(),
-        ..Default::default()
-    }
+        .flatten()
+        .map(|squad| art::SquadBadge {
+            name: squad.name,
+            colour: squad.colour,
+        })
+    });
+    entry::profile(ctx, user, squad).await
 }
 
 fn clash_button(stone: Stone, id: String) -> CreateButton {
@@ -999,7 +1064,7 @@ async fn announce_outcome(ctx: &Context, outcome: Outcome) {
         )
         .allowed_mentions(CreateAllowedMentions::new().replied_user(false));
     if let (Some(clash), Some(stone)) = (round.clash, round.stone) {
-        let content = if winner == clash.challenger {
+        let mut content = if winner == clash.challenger {
             format!(
                 "⚔️ <@{winner}> steals the **{}**! **+40** Doomsday points.",
                 stone.name()
@@ -1007,20 +1072,26 @@ async fn announce_outcome(ctx: &Context, outcome: Outcome) {
         } else {
             format!("🛡️ <@{winner}> keeps the **{}**!", stone.name())
         };
-        let challenger = person(ctx, round.channel, clash.challenger);
-        let holder = person(ctx, round.channel, clash.holder);
+        if let Some(answer) = round
+            .first_correct
+            .filter(|answer| answer.answerer != winner)
+        {
+            content.push_str(&format!(" Squad assist by <@{}>.", answer.answerer));
+        }
         builder = builder
             .content(content)
-            .components(vec![CreateActionRow::Buttons(vec![clash_button(
-                stone,
-                format!("{PREFIX}clash:{}:{winner}", stone.key()),
-            )])]);
-        if can_attach(ctx, round.channel)
-            && let Ok(Some(png)) =
+            .components(vec![clash_row(stone, winner)]);
+        if can_attach(ctx, round.channel) {
+            let (challenger, holder) = tokio::join!(
+                person(ctx, clash.challenger, clash.challenger_squad_id),
+                person(ctx, clash.holder, clash.holder_squad_id),
+            );
+            if let Ok(Some(png)) =
                 tokio::task::spawn_blocking(move || art::stone_clash(stone, &challenger, &holder))
                     .await
-        {
-            builder = builder.add_file(CreateAttachment::bytes(png, "stone-clash.png"));
+            {
+                builder = builder.add_file(CreateAttachment::bytes(png, "stone-clash.png"));
+            }
         }
     } else if let Some(stone) = round.stone {
         builder = builder
@@ -1028,19 +1099,22 @@ async fn announce_outcome(ctx: &Context, outcome: Outcome) {
                 "💎 <@{winner}> claims the **{}**! **+25** Doomsday points.",
                 stone.name()
             ))
-            .components(vec![CreateActionRow::Buttons(vec![clash_button(
-                stone,
-                format!("{PREFIX}clash:{}:{winner}", stone.key()),
-            )])]);
-        let winner = person(ctx, round.channel, winner);
-        if can_attach(ctx, round.channel)
-            && let Ok(Some(png)) =
+            .components(vec![clash_row(stone, winner)]);
+        if can_attach(ctx, round.channel) {
+            let winner = person(
+                ctx,
+                winner,
+                round.first_correct.and_then(|answer| answer.squad_id),
+            )
+            .await;
+            if let Ok(Some(png)) =
                 tokio::task::spawn_blocking(move || art::stone_claimed(stone, &winner)).await
-        {
-            builder = builder.add_file(CreateAttachment::bytes(png, "stone-claimed.png"));
+            {
+                builder = builder.add_file(CreateAttachment::bytes(png, "stone-claimed.png"));
+            }
         }
     } else {
-        let rows = Stone::ALL
+        let mut rows: Vec<_> = Stone::ALL
             .chunks(5)
             .map(|stones| {
                 CreateActionRow::Buttons(
@@ -1056,6 +1130,9 @@ async fn announce_outcome(ctx: &Context, outcome: Outcome) {
                 )
             })
             .collect();
+        if let Some(CreateActionRow::Buttons(last)) = rows.last_mut() {
+            last.push(entry::event_button());
+        }
         builder = builder
             .content(format!(
                 "⚔️ <@{winner}> wins a **Clash token**! Pick a Stone to challenge its holder once."
@@ -1063,6 +1140,13 @@ async fn announce_outcome(ctx: &Context, outcome: Outcome) {
             .components(rows);
     }
     send(ctx, round.channel, builder).await;
+}
+
+fn clash_row(stone: Stone, holder: u64) -> CreateActionRow {
+    CreateActionRow::Buttons(vec![
+        clash_button(stone, format!("{PREFIX}clash:{}:{holder}", stone.key())),
+        entry::event_button(),
+    ])
 }
 
 /// Every message in an allowed channel (bots and DMs already dropped).
@@ -1109,13 +1193,22 @@ async fn start_from_button(
         return "Stone Clashes are played in the server.".into();
     };
     let user = c.user.id.get();
-    let Some(status) = with_db(|conn| challenge_status(conn, user, target, now)) else {
+    let Some((status, squad_clash)) = with_db(|conn| {
+        let status = challenge_status(conn, user, target, now)?;
+        let squad_clash = if let Challenge::Holder(holder) = status {
+            squad::id_of(conn, user)?.is_some() || squad::id_of(conn, holder)?.is_some()
+        } else {
+            false
+        };
+        Ok((status, squad_clash))
+    }) else {
         return "Couldn't start a Clash. Try again in a bit.".into();
     };
     let Challenge::Holder(holder) = status else {
         return status.message().into();
     };
-    let Some(channel) = clash_channel(ctx, guild, c.channel_id, user, holder).await else {
+    let Some(channel) = clash_channel(ctx, guild, c.channel_id, user, holder, squad_clash).await
+    else {
         return "Couldn't find a chat where both of you can answer.".into();
     };
     target.holder = Some(holder);
@@ -1348,7 +1441,7 @@ mod tests {
         );
         assert_eq!(score::member_total(&conn, CHALLENGER).unwrap(), 25);
         assert_eq!(score::member_total(&conn, HOLDER).unwrap(), 0);
-        assert!(team::of(&conn, CHALLENGER).unwrap().is_some());
+        assert!(squad::id_of(&conn, CHALLENGER).unwrap().is_none());
         assert!(
             advance(&mut conn, sent_at + SETTLE_MS + 1, false)
                 .unwrap()
@@ -1430,6 +1523,92 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn squadmates_can_answer_for_either_side_and_holder_rep_wins_ties() {
+        const CHALLENGER_REP: u64 = 10;
+        const HOLDER_REP: u64 = 11;
+        for holder_delay in [0, 1] {
+            let mut conn = super::super::memory();
+            let start = day_start();
+            hold(&conn, Stone::Mind, HOLDER);
+            let attacking = squad::create(&mut conn, CHALLENGER, "Chai Crew", start).unwrap();
+            squad::create(&mut conn, HOLDER, "Midnight Crew", start).unwrap();
+            for (user, rep) in [(CHALLENGER, CHALLENGER_REP), (HOLDER, HOLDER_REP)] {
+                let invite = squad::invite(&mut conn, user, rep, 5, start).unwrap();
+                squad::respond(&mut conn, rep, invite, true, 5, start).unwrap();
+            }
+            assert_eq!(
+                challenge_status(&conn, HOLDER_REP, target(Stone::Mind), start).unwrap(),
+                Challenge::SquadStone
+            );
+
+            let round = reserve_clash(&mut conn, HERE, CHALLENGER, target(Stone::Mind), start)
+                .unwrap()
+                .unwrap();
+            post(&conn, &round, start);
+            let sent_at = (start + 3) * 1000;
+            let reply = |user, at| Answer {
+                reply: Some(POST),
+                ..guess(user, at)
+            };
+            assert!(receive_answer(&mut conn, reply(CHALLENGER_REP, sent_at)).unwrap());
+            assert_eq!(
+                receive_answer(&mut conn, reply(HOLDER_REP, sent_at + holder_delay)).unwrap(),
+                holder_delay == 0
+            );
+
+            // Score attribution is written when the answer arrives, before settling.
+            squad::leave(&mut conn, CHALLENGER, attacking.id, start + 4).unwrap();
+            let winning_side = if holder_delay == 0 {
+                HOLDER
+            } else {
+                CHALLENGER
+            };
+            let outcomes = advance(&mut conn, sent_at + SETTLE_MS, false).unwrap();
+            assert_eq!(outcomes[0].winner, Some(winning_side));
+            assert_eq!(
+                current_holder(&conn, Stone::Mind).unwrap(),
+                Some(winning_side)
+            );
+            assert_eq!(score::member_total(&conn, CHALLENGER_REP).unwrap(), 0);
+            let score = if holder_delay == 0 { 0 } else { 40 };
+            assert_eq!(score::member_total(&conn, CHALLENGER).unwrap(), score);
+            let totals = score::squad_totals(&conn).unwrap();
+            assert_eq!(
+                totals
+                    .iter()
+                    .find(|(squad, _)| squad.id == attacking.id)
+                    .unwrap()
+                    .1,
+                score
+            );
+        }
+    }
+
+    #[test]
+    fn a_former_squadmate_cannot_answer_on_behalf_of_a_clash_side() {
+        const REP: u64 = 10;
+        let mut conn = super::super::memory();
+        let start = day_start();
+        hold(&conn, Stone::Mind, HOLDER);
+        let attacking = squad::create(&mut conn, CHALLENGER, "Chai Crew", start).unwrap();
+        let invite = squad::invite(&mut conn, CHALLENGER, REP, 5, start).unwrap();
+        squad::respond(&mut conn, REP, invite, true, 5, start).unwrap();
+        let round = reserve_clash(&mut conn, HERE, CHALLENGER, target(Stone::Mind), start)
+            .unwrap()
+            .unwrap();
+        post(&conn, &round, start);
+        squad::leave(&mut conn, REP, attacking.id, start + 1).unwrap();
+
+        let sent_at = (start + 3) * 1000;
+        let reply = |user| Answer {
+            reply: Some(POST),
+            ..guess(user, sent_at)
+        };
+        assert!(!receive_answer(&mut conn, reply(REP)).unwrap());
+        assert!(receive_answer(&mut conn, reply(CHALLENGER)).unwrap());
     }
 
     #[test]

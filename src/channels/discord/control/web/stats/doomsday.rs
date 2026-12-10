@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use super::data::{self, Day};
 use super::snapshot::Person;
-use crate::channels::discord::doomsday::{self, Stone, Team, team};
+use crate::channels::discord::doomsday::{self, Stone, squad};
 
 const DB_NAME: &str = "doomsday.db";
 
@@ -25,7 +25,7 @@ pub(super) fn available(workspace: &str) -> Option<Range<i64>> {
 
 #[derive(Serialize)]
 pub(super) struct Event<'a> {
-    teams: Vec<Standing>,
+    squads: Vec<Standing>,
     days: Vec<Daily>,
     stones: Vec<Holder<'a>>,
     raids: Vec<Raid>,
@@ -35,8 +35,8 @@ pub(super) struct Event<'a> {
 
 #[derive(Serialize)]
 struct Standing {
-    key: &'static str,
-    name: &'static str,
+    key: String,
+    name: String,
     color: String,
     score: i64,
 }
@@ -44,7 +44,7 @@ struct Standing {
 #[derive(Serialize)]
 struct Daily {
     day: String,
-    scores: BTreeMap<&'static str, i64>,
+    scores: BTreeMap<String, i64>,
 }
 
 #[derive(Serialize)]
@@ -67,12 +67,16 @@ struct Raid {
 #[derive(Serialize)]
 struct Leader<'a> {
     handle: &'a str,
-    team: Option<&'static str>,
+    squad: Option<String>,
     score: i64,
 }
 
 fn hex([r, g, b]: [u8; 3]) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+fn squad_key(id: i64) -> String {
+    format!("s{id:x}")
 }
 
 /// Optional tables may not have been initialized yet during the event rollout.
@@ -88,17 +92,25 @@ fn optional_table<T>(result: Result<T>) -> Result<Option<T>> {
 
 #[derive(Default)]
 struct Scores {
-    days: BTreeMap<Day, BTreeMap<Team, i64>>,
+    days: BTreeMap<Day, BTreeMap<i64, i64>>,
     members: HashMap<u64, i64>,
 }
 
 impl Scores {
     fn read(conn: &Connection, now: i64, hidden: &HashSet<u64>) -> Result<Self> {
         let mut out = Self::default();
-        let Some(mut stmt) = optional_table(
-            conn.prepare("SELECT user_id, team, ts, amount FROM dd_score WHERE ts <= ?1"),
-        )?
-        else {
+        let has_squad_col: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('dd_score') WHERE name = 'squad_id')",
+            [],
+            |row| row.get(0),
+        )?;
+        let sql = if has_squad_col {
+            "SELECT user_id, squad_id, ts, amount FROM dd_score WHERE ts <= ?1"
+        } else {
+            // A read-only snapshot can run before startup has migrated the old ledger.
+            "SELECT user_id, NULL, ts, amount FROM dd_score WHERE ts <= ?1"
+        };
+        let Some(mut stmt) = optional_table(conn.prepare(sql))? else {
             return Ok(out);
         };
         let mut rows = stmt.query([now])?;
@@ -107,20 +119,56 @@ impl Scores {
             if user == 0 || hidden.contains(&user) {
                 continue;
             }
-            let Some(team) = Team::from_key(&row.get::<_, String>(1)?) else {
-                continue;
-            };
-            let day = data::today(row.get(2)?);
             let score: i64 = row.get(3)?;
-            *out.days.entry(day).or_default().entry(team).or_default() += score;
             *out.members.entry(user).or_default() += score;
+            if let Some(squad) = row.get::<_, Option<i64>>(1)? {
+                let day = data::today(row.get(2)?);
+                *out.days.entry(day).or_default().entry(squad).or_default() += score;
+            }
         }
         Ok(out)
     }
 
-    fn standings(&self, window: Range<i64>, now: i64) -> (Vec<Standing>, Vec<Daily>) {
-        let mut total: BTreeMap<_, i64> =
-            Team::ALL.into_iter().map(|team| (team.key(), 0)).collect();
+    fn standings(
+        &self,
+        conn: &Connection,
+        window: Range<i64>,
+        now: i64,
+        hidden: &HashSet<u64>,
+    ) -> Result<(Vec<Standing>, Vec<Daily>)> {
+        let scored: HashSet<_> = self
+            .days
+            .values()
+            .flat_map(BTreeMap::keys)
+            .copied()
+            .collect();
+        let Some(mut stmt) = optional_table(conn.prepare(
+            "SELECT s.id, s.name, s.colour, m.user_id FROM dd_squad s
+             JOIN dd_squad_member m ON m.squad_id = s.id WHERE s.dissolved_ts IS NULL",
+        ))?
+        else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        let mut rows = stmt.query([])?;
+        let mut squads = BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let user = row.get::<_, i64>(3)? as u64;
+            if (scored.contains(&id) || !hidden.contains(&user))
+                && let std::collections::btree_map::Entry::Vacant(entry) = squads.entry(id)
+            {
+                let [_alpha, r, g, b] = row.get::<_, u32>(2)?.to_be_bytes();
+                entry.insert(Standing {
+                    key: squad_key(id),
+                    name: super::label(row.get_ref(1)?.as_str()?),
+                    color: hex([r, g, b]),
+                    score: 0,
+                });
+            }
+        }
+        if squads.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
         let mut first = data::today(window.start);
         let mut last = data::today(now.min(window.end.saturating_sub(1)));
         if let Some((&day, _)) = self.days.first_key_value() {
@@ -132,27 +180,21 @@ impl Scores {
         let days = (first..=last)
             .map(|day| {
                 if let Some(scores) = self.days.get(&day) {
-                    for (&team, score) in scores {
-                        *total.entry(team.key()).or_default() += score;
+                    for (id, score) in scores {
+                        if let Some(squad) = squads.get_mut(id) {
+                            squad.score += score;
+                        }
                     }
                 }
                 Daily {
                     day: data::day_label(day),
-                    scores: total.clone(),
+                    scores: squads.values().map(|s| (s.key.clone(), s.score)).collect(),
                 }
             })
             .collect();
-        let mut standings: Vec<_> = Team::ALL
-            .into_iter()
-            .map(|team| Standing {
-                key: team.key(),
-                name: team.name(),
-                color: hex(team.rgb()),
-                score: total[team.key()],
-            })
-            .collect();
-        standings.sort_by_key(|team| Reverse(team.score));
-        (standings, days)
+        let mut standings: Vec<_> = squads.into_values().collect();
+        standings.sort_by_key(|squad| Reverse(squad.score));
+        Ok((standings, days))
     }
 
     fn leaders<'a>(
@@ -165,17 +207,17 @@ impl Scores {
             .iter()
             .filter_map(|(&user, &total)| Some((user, people.get(&user)?.handle.as_str(), total)))
             .collect();
-        board.sort_unstable_by_key(|&(_, handle, score)| (Reverse(score), handle));
+        board.sort_unstable_by_key(|&(user, _, score)| (Reverse(score), user));
         board
             .into_iter()
             .take(25)
             .map(|(user, handle, score)| {
-                let team = optional_table(team::of(conn, user))?
+                let squad = optional_table(squad::of(conn, user))?
                     .flatten()
-                    .map(Team::key);
+                    .map(|squad| squad_key(squad.id));
                 Ok(Leader {
                     handle,
-                    team,
+                    squad,
                     score,
                 })
             })
@@ -282,9 +324,9 @@ pub(super) fn read<'a>(
     };
     let tx = conn.transaction()?;
     let scores = Scores::read(&tx, now, hidden)?;
-    let (teams, days) = scores.standings(window, now);
+    let (squads, days) = scores.standings(&tx, window, now, hidden)?;
     let event = Event {
-        teams,
+        squads,
         days,
         stones: stone_holders(&tx, people)?,
         raids: raids(&tx, now, hidden)?,
@@ -318,21 +360,27 @@ mod tests {
 
     #[test]
     fn doomsday_stats_accumulates_ist_days_and_carries_through_gaps() {
-        let conn = doomsday::memory();
+        let mut conn = doomsday::memory();
         let start = parse_ist("2026-12-12 20:00").unwrap();
         let midnight = parse_ist("2026-12-13 00:00").unwrap();
         let end = parse_ist("2026-12-15 00:00").unwrap();
-        for (user, team, at, score) in [
-            (1, Team::Avengers, midnight - 1, 10),
-            (1, Team::Avengers, midnight, 20),
-            (2, Team::XMen, midnight, 35),
-            (3, Team::FantasticFour, midnight, 1_000),
-            (2, Team::XMen, end + 1, 2_000),
+        let nova = squad::create(&mut conn, 1, "Nova Crew", start).unwrap().id;
+        let metro = squad::create(&mut conn, 2, "Metro Crew", start).unwrap().id;
+        let hidden_squad = squad::create(&mut conn, 3, "Hidden Crew", start)
+            .unwrap()
+            .id;
+        for (user, squad_id, at, score) in [
+            (1, Some(nova), midnight - 1, 10),
+            (1, Some(nova), midnight, 20),
+            (1, None, start, 50),
+            (2, Some(metro), midnight, 35),
+            (3, Some(hidden_squad), midnight, 1_000),
+            (2, Some(metro), end + 1, 2_000),
         ] {
             score::add(
                 &conn,
                 user,
-                team,
+                squad_id,
                 Kind::Damage,
                 score,
                 at,
@@ -340,16 +388,19 @@ mod tests {
             )
             .unwrap();
         }
-        let (teams, days) = Scores::read(&conn, end, &HashSet::from([3]))
-            .unwrap()
-            .standings(start..end, end);
+        let hidden = HashSet::from([3]);
+        let scores = Scores::read(&conn, end, &hidden).unwrap();
+        let (squads, days) = scores.standings(&conn, start..end, end, &hidden).unwrap();
+        let nova = squad_key(nova);
         assert_eq!(days.len(), 3);
         assert_eq!(days[0].day, "2026-12-12");
-        assert_eq!(days[0].scores["avengers"], 10);
-        assert_eq!(days[1].scores["avengers"], 30);
+        assert_eq!(days[0].scores[&nova], 10);
+        assert_eq!(days[1].scores[&nova], 30);
         assert_eq!(days[2].scores, days[1].scores);
-        assert_eq!(days[2].scores["ff"], 0);
-        assert_eq!((teams[0].key, teams[0].score), ("xmen", 35));
+        assert!(!days[2].scores.contains_key(&squad_key(hidden_squad)));
+        assert_eq!(squads.len(), 2);
+        assert_eq!((&squads[0].key, squads[0].score), (&squad_key(metro), 35));
+        assert_eq!(scores.members, HashMap::from([(1, 80), (2, 35)]));
     }
 
     #[test]
@@ -378,8 +429,8 @@ mod tests {
         let event = read(workspace, window, starts, &HashSet::new(), &people, &[])
             .unwrap()
             .unwrap();
-        assert_eq!(event.teams.len(), 4);
-        assert!(event.teams.iter().all(|team| team.score == 0));
+        assert!(event.squads.is_empty());
+        assert!(event.days.is_empty());
         assert_eq!(event.stones.len(), 6);
         assert!(event.stones.iter().all(|stone| stone.holder.is_none()));
         assert!(event.channels.is_empty());

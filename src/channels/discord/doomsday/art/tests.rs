@@ -4,7 +4,7 @@ use tiny_skia::Pixmap;
 
 use super::canvas::{INK, PAPER, circle, line, mix, poly, rect};
 use super::{
-    Person, Stone, Team, banner, draft_reveal, finale, member_card, raid, raid_result, spoiler_notice, standings,
+    Person, SquadBadge, Stone, banner, finale, member_card, raid, raid_result, spoiler_notice, squads_open, standings,
     stone_claimed, stone_clash, stone_drop, takeover,
 };
 
@@ -89,37 +89,55 @@ fn sample_avatar(accent: [u8; 3], skin: [u8; 3], glasses: bool) -> Vec<u8> {
 }
 
 fn samples(mut render: impl FnMut(Preview)) {
+    let chai = SquadBadge {
+        name: "Chai Patrol".into(),
+        colour: [255, 185, 97],
+    };
+    let samosas = SquadBadge {
+        name: "Space Samosas".into(),
+        colour: [83, 221, 200],
+    };
+    let station = SquadBadge {
+        name: "आधी रात · Space Station".into(),
+        colour: [213, 146, 255],
+    };
+    let squads = [
+        (chai.clone(), 27_255),
+        (samosas.clone(), 26_104),
+        (station.clone(), 23_640),
+        (
+            SquadBadge {
+                name: "Pocket Nebula".into(),
+                colour: [255, 141, 172],
+            },
+            21_980,
+        ),
+    ];
     let a = Person {
         name: "Naina.exe 🪩".into(),
         avatar: Some(sample_avatar([211, 90, 155], [220, 144, 101], true)),
-        team: Some(Team::XMen),
+        squad: Some(chai),
     };
     let b = Person {
         name: "KabirOnChai ☕".into(),
         avatar: Some(sample_avatar([55, 168, 183], [176, 109, 73], false)),
-        team: Some(Team::Avengers),
+        squad: None,
     };
     let c = Person {
         name: "तारा | Midnight Samosa Collector 🦸🏽‍♀️ 🌌".into(),
         avatar: None,
-        team: Some(Team::FantasticFour),
+        squad: Some(samosas),
     };
     let long = Person {
         name: "मीरा · 夜空の冒険者 · The Supreme Midnight Samosa Collector 🧑🏽‍🚀🛰️🪐".repeat(3),
         avatar: Some(sample_avatar([153, 106, 247], [236, 175, 124], true)),
-        team: Some(Team::Thunderbolts),
+        squad: Some(station),
     };
-    let draft = [
-        (Team::Avengers, 121),
-        (Team::XMen, 119),
-        (Team::FantasticFour, 120),
-        (Team::Thunderbolts, 120),
-    ];
-    let totals = [
-        (Team::Avengers, 23_640),
-        (Team::XMen, 27_255),
-        (Team::FantasticFour, 26_104),
-        (Team::Thunderbolts, 21_980),
+    let solo = [
+        (b.clone(), 21_856),
+        (c.clone(), 10_806),
+        (a.clone(), 7_440),
+        (long.clone(), 7_440),
     ];
     let hitters = [
         (b.clone(), 3_420),
@@ -155,18 +173,12 @@ fn samples(mut render: impl FnMut(Preview)) {
         });
     };
     capture("01-banner", (1200, 500), &|| {
-        banner(
-            "DOOMSDAY",
-            "Four teams. Six Stones. One server to save.",
-            [144, 111, 255],
-        )
+        banner("DOOMSDAY", "THE HUNT BEGINS", [104, 216, 157])
     });
-    capture("02-draft", (1200, 900), &|| draft_reveal(&draft));
-    capture("03-member-no-stones", (1000, 1000), &|| {
-        member_card(&a, Team::XMen, 640, 19, &[])
-    });
-    capture("04-member-six-stones-long-name", (1000, 1000), &|| {
-        member_card(&long, Team::Thunderbolts, 21_856, 1, &Stone::ALL)
+    capture("02-squads-open", (1200, 690), &|| squads_open(5));
+    capture("03-member-solo", (1000, 1000), &|| member_card(&b, 0, 0, &[]));
+    capture("04-member-squad-long-name", (1000, 1000), &|| {
+        member_card(&long, 21_856, 1, &Stone::ALL)
     });
     capture("05-stone-drop", (1200, 700), &|| {
         stone_drop(
@@ -199,8 +211,16 @@ fn samples(mut render: impl FnMut(Preview)) {
     });
     capture("14-takeover", (1200, 500), &|| takeover("#midnight-chai"));
     capture("15-spoiler", (1000, 400), &|| spoiler_notice(&c));
-    capture("16-standings", (1200, 1200), &|| standings(&totals, &holders));
-    capture("17-finale", (1200, 1500), &|| finale(Team::XMen, &totals, &titles));
+    capture("16-standings", (1200, 1407), &|| standings(&solo, &squads, &holders));
+    capture("17-finale", (1200, 1500), &|| finale(&solo, &squads, &titles));
+    capture("18-standings-solo", (1200, 1055), &|| standings(&solo[..1], &[], &[]));
+    capture("19-finale-empty", (1200, 1500), &|| finale(&[], &[], &[]));
+    capture("20-release-banner", (1200, 500), &|| {
+        banner("RELEASE DAY", "SPOILER SHIELD UP", [228, 170, 86])
+    });
+    capture("21-release-banner-shield-off", (1200, 500), &|| {
+        banner("RELEASE DAY", "KEEP PLOT TALK TAGGED", [228, 170, 86])
+    });
 }
 
 #[test]

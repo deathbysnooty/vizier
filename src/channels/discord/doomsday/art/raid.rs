@@ -3,10 +3,9 @@
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
 use super::canvas::{
-    Canvas, INK, MUTED, PAPER, Rgb, burst, dots, frame, glow, line, mix, panel, poly, rect, score_label,
-    speed_lines,
+    Canvas, INK, MUTED, PAPER, Rgb, burst, dots, frame, glow, line, mix, panel, poly, rect, score_label, speed_lines,
 };
-use super::{Person, Team};
+use super::{Person, Stone};
 
 type Point = (f32, f32);
 
@@ -59,7 +58,7 @@ pub(super) fn raid(
         card.text(ends_label, 66.0, 491.0, 450.0, 40.0, PAPER);
     }
     if final_battle {
-        team_stripes(&mut card.px);
+        stone_stripes(&mut card.px);
     }
 
     panel(&mut card.px, 46.0, 530.0, 1108.0, 130.0, RAIL);
@@ -155,14 +154,13 @@ fn channel_name(name: &str) -> String {
     }
 }
 
-fn team_stripes(px: &mut Pixmap) {
-    for (i, team) in Team::ALL.into_iter().enumerate() {
-        let x = 65.0 + 100.0 * i as f32;
-        let color = team.rgb();
+fn stone_stripes(px: &mut Pixmap) {
+    for (i, stone) in Stone::ALL.into_iter().enumerate() {
+        let x = 65.0 + 66.0 * i as f32;
         poly(
             px,
-            &[(x + 11.0, 499.0), (x + 100.0, 499.0), (x + 88.0, 515.0), (x, 515.0)],
-            color,
+            &[(x + 11.0, 499.0), (x + 66.0, 499.0), (x + 55.0, 515.0), (x, 515.0)],
+            stone.rgb(),
             3.5,
         );
     }
@@ -175,10 +173,10 @@ fn raid_sky(px: &mut Pixmap, sky: Rgb, final_battle: bool) {
     speed_lines(px, (869.0, 227.0), mix(sky, INK, 0.57));
     halo(px, (857.0, 277.0), 244.0, mix(sky, INK, 0.08));
     if final_battle {
-        for (i, team) in Team::ALL.into_iter().enumerate() {
-            let x = 580.0 + i as f32 * 185.0;
+        for (i, stone) in Stone::ALL.into_iter().enumerate() {
+            let x = 590.0 + i as f32 * 112.0;
             let y = if i.is_multiple_of(2) { 62.0 } else { 147.0 };
-            let c = team.rgb();
+            let c = stone.rgb();
             glow(px, x + 20.0, y + 46.0, 104.0, c, 160);
             poly(
                 px,

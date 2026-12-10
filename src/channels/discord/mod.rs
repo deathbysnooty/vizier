@@ -212,6 +212,9 @@ impl VizierChannel for DiscordChannelReader {
         if let Err(err) = stats::open(&self.deps.config.workspace, &allowed_channels()) {
             tracing::error!("stats database unavailable: {}", err);
         }
+        if let Err(err) = doomsday::open(&self.deps.config.workspace) {
+            tracing::warn!("doomsday: store not opened: {err}");
+        }
         if let Err(err) = battle::open(&self.deps.config.workspace) {
             tracing::warn!("battle: store not opened: {}", err);
         }
@@ -1458,6 +1461,7 @@ fn global_command_builders(cup_running: bool, month_running: bool) -> Vec<Create
 
     let help = control::help::builder();
     commands.push(help);
+    commands.push(doomsday::entry::command());
 
     let letter = CreateCommand::new("letter")
         .description("send someone an anonymous letter")
@@ -1768,6 +1772,7 @@ impl EventHandler for Handler {
         member: Option<serenity::all::Member>,
     ) {
         if !user.bot {
+            doomsday::on_member_departure(&ctx, guild, user.id.get(), chrono::Utc::now().timestamp());
             // Recorded quietly - announcing departures invites drama.
             joinlog_bump(&self.1.storage, user.id.get(), &user.name, false).await;
         }
@@ -2082,6 +2087,7 @@ impl EventHandler for Handler {
         // owner), and an egg for everybody on the sign-up sheet.
         raven::migrate();
         egg::spawn(ctx.clone());
+        doomsday::entry::spawn(ctx.clone());
         // The hourly post, and the join/opt-out buttons kept last in their
         // channel. Both adopt the post they already own rather than adding one.
         gate::spawn(ctx.clone());
@@ -2170,6 +2176,18 @@ impl EventHandler for Handler {
                 return;
             }
             let id = component.data.custom_id.clone();
+            if id.starts_with("dd:") {
+                if id.starts_with("dd:stone:") {
+                    doomsday::stones::on_component(&ctx, component).await;
+                } else if id.starts_with("dd:raid:") {
+                    doomsday::raid::on_component(&ctx, component).await;
+                } else if id.starts_with("dd:spoiler:") {
+                    doomsday::spoiler::on_component(&ctx, component).await;
+                } else {
+                    doomsday::entry::on_component(&ctx, component).await;
+                }
+                return;
+            }
             if id == control::help::GAME_GUIDE {
                 return control::help::on_game_guide(&ctx, component).await;
             }
@@ -2463,6 +2481,9 @@ impl EventHandler for Handler {
 
         // Reply modal submitted: send it back the way it came.
         if let Interaction::Modal(ref modal) = interaction {
+            if modal.data.custom_id.starts_with("dd:squad:form:") {
+                return doomsday::entry::on_modal(&ctx, modal).await;
+            }
             if santa::owns(&modal.data.custom_id) {
                 santa::on_modal(&ctx, modal).await;
                 return;
@@ -3398,6 +3419,10 @@ impl EventHandler for Handler {
                 }
             }
 
+            if command.data.name == "doomsday" {
+                return doomsday::entry::on_command(&ctx, &command).await;
+            }
+
             if command.data.name == "help" {
                 control::help::command(&ctx, &command).await;
             }
@@ -3683,6 +3708,13 @@ impl EventHandler for Handler {
     }
 
     async fn message(&self, ctx: Context, msg: Message) {
+        if doomsday::spoiler::on_message(&ctx, &msg).await {
+            return;
+        }
+        if matches!(doomsday::phase(chrono::Utc::now().timestamp()), doomsday::Phase::Running | doomsday::Phase::Final) {
+            doomsday::stones::on_message(&ctx, &msg).await;
+        }
+
         // The panel's deleted and edited message log keeps a short-lived copy of
         // every member message in any server channel (never DMs or #safe-corner),
         // and notes bots' message ids so their deletions aren't logged. First,
@@ -4282,6 +4314,7 @@ mod paused_commands_tests {
                 let [slash, user, message] = counts;
                 eprintln!("Cup running: {cup_running}, month running: {month_running}: {slash} slash, {user} user menus, {message} message menus");
                 assert!(slash <= 100 && user <= 5 && message <= 5);
+                assert!(names.contains(&(1, "doomsday".to_owned())));
                 for name in ["livepoints", "mycards", "craving"] {
                     assert_eq!(names.contains(&(1, name.to_owned())), month_running, "{name}");
                 }

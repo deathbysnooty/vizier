@@ -22,9 +22,19 @@ CREATE TABLE IF NOT EXISTS dd_raid_hitters (
     raid_id INTEGER NOT NULL REFERENCES dd_raids (id),
     user_id INTEGER NOT NULL,
     name TEXT NOT NULL,
-    team TEXT NOT NULL,
     damage INTEGER NOT NULL,
     last_hit_ms INTEGER,
     power_used INTEGER NOT NULL,
+    liberation_squad_id INTEGER,
     PRIMARY KEY (raid_id, user_id)
 );
+
+CREATE TABLE IF NOT EXISTS dd_raid_strikes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    raid_id INTEGER NOT NULL REFERENCES dd_raids (id),
+    user_id INTEGER NOT NULL,
+    squad_id INTEGER,
+    at_ms INTEGER,
+    damage INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS dd_raid_strike_combo ON dd_raid_strikes (raid_id, squad_id, at_ms);

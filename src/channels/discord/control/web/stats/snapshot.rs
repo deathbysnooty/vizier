@@ -690,7 +690,7 @@ mod tests {
 
     use super::*;
     use crate::channels::discord::control::web::stats::{CachedPerson, SNOWFLAKE, handle_shaped};
-    use crate::channels::discord::doomsday::{Team, score, team};
+    use crate::channels::discord::doomsday::{self, score, squad};
 
     const ADA: u64 = 123_456_789_012_345_678;
     const BEA: u64 = 234_567_890_123_456_789;
@@ -782,19 +782,20 @@ mod tests {
             )
             .unwrap();
         }
-        let event_db = Connection::open(runtime.join("doomsday.db")).unwrap();
-        event_db.execute_batch(score::SCHEMA).unwrap();
-        event_db.execute_batch(team::SCHEMA).unwrap();
-        for (user, team, points) in [
-            (ADA, Team::Avengers, 35),
-            (BEA, Team::FantasticFour, 25),
-            (HIDDEN, Team::Avengers, 1_000),
+        let mut event_db = Connection::open(runtime.join("doomsday.db")).unwrap();
+        doomsday::init(&event_db).unwrap();
+        let squad = squad::create(&mut event_db, ADA, &format!("Nova {BEA}"), now - 300).unwrap();
+        let invite = squad::invite(&mut event_db, ADA, HIDDEN, 5, now - 300).unwrap();
+        squad::respond(&mut event_db, HIDDEN, invite, true, 5, now - 299).unwrap();
+        for (user, squad_id, points) in [
+            (ADA, Some(squad.id), 35),
+            (BEA, None, 25),
+            (HIDDEN, Some(squad.id), 1_000),
         ] {
-            team::set(&event_db, user, team, now - 300).unwrap();
             score::add(
                 &event_db,
                 user,
-                team,
+                squad_id,
                 score::Kind::Damage,
                 points,
                 now - 1,
@@ -802,39 +803,40 @@ mod tests {
             )
             .unwrap();
         }
-        event_db.execute_batch(
-            "CREATE TABLE dd_raids(id INTEGER PRIMARY KEY, channel_id, finished_at, state, max_hp, hp, final_battle);
-             CREATE TABLE dd_raid_hitters(raid_id, user_id, name, damage);
-             CREATE TABLE dd_stone_holding(stone TEXT PRIMARY KEY, holder INTEGER NOT NULL);
-             CREATE TABLE dd_raid_takeovers(channel_id INTEGER NOT NULL, state TEXT NOT NULL, old_name TEXT NOT NULL);",
-        ).unwrap();
         event_db
             .execute(
-                "INSERT INTO dd_stone_holding VALUES ('space', ?1), ('mind', ?2)",
+                "INSERT INTO dd_stone_holding (stone, holder) VALUES ('space', ?1), ('mind', ?2)",
                 params![ADA as i64, HIDDEN as i64],
             )
             .unwrap();
         event_db.execute(
-            "INSERT INTO dd_raid_takeovers VALUES (?1, 'held', 'general'), (?2, 'held', 'staff-room'),
-             (?3, 'restored', 'restored-room')",
-            params![public as i64, private as i64, restored as i64],
+            "INSERT INTO dd_raid_takeovers (raid_id, guild_id, channel_id, state, old_name, locked_name, taken_at)
+             VALUES (1, 1, ?1, 'held', 'general', 'doom-general', ?4),
+                    (2, 1, ?2, 'held', 'staff-room', 'doom-staff-room', ?4),
+                    (3, 1, ?3, 'restored', 'restored-room', 'doom-restored-room', ?4)",
+            params![public as i64, private as i64, restored as i64, now - 1],
         ).unwrap();
         event_db.execute(
-            "INSERT INTO dd_raids VALUES (1, ?1, ?2, 'won', 60, 0, 1), (2, ?1, ?2, 'lost', 50, 30, 0),
-             (3, ?1, NULL, 'open', 100, 80, 0)",
+            "INSERT INTO dd_raids (id, slot, guild_id, channel_id, created_at, launch_by, ends_at,
+                                   finished_at, state, max_hp, hp, final_battle)
+             VALUES (1, 1, 1, ?1, ?2-60, ?2-55, ?2, ?2, 'won', 60, 0, 1),
+                    (2, 2, 1, ?1, ?2-60, ?2-55, ?2, ?2, 'lost', 50, 30, 0),
+                    (3, 3, 1, ?1, ?2-60, ?2-55, ?2+60, NULL, 'open', 100, 80, 0)",
             params![private as i64, now - 1],
         ).unwrap();
         for (user, name, damage) in [(ADA, "Ada", 35), (HIDDEN, "Hidden Resident", 25)] {
             event_db
                 .execute(
-                    "INSERT INTO dd_raid_hitters VALUES (1, ?1, ?2, ?3)",
+                    "INSERT INTO dd_raid_hitters (raid_id, user_id, name, damage, power_used)
+                     VALUES (1, ?1, ?2, ?3, 0)",
                     params![user as i64, name, damage],
                 )
                 .unwrap();
         }
         event_db
             .execute(
-                "INSERT INTO dd_raid_hitters VALUES (2, ?1, 'Bea', 20)",
+                "INSERT INTO dd_raid_hitters (raid_id, user_id, name, damage, power_used)
+                 VALUES (2, ?1, 'Bea', 20, 0)",
                 params![BEA as i64],
             )
             .unwrap();
@@ -920,7 +922,9 @@ mod tests {
                 .unwrap()
                 .starts_with("/stats/avatar/")
         );
-        assert_eq!(event["leaders"][0]["team"], "avengers");
+        let squad_key = format!("s{:x}", squad.id);
+        assert_eq!(event["leaders"][0]["squad"], squad_key);
+        assert!(event["leaders"][1]["squad"].is_null());
         assert_eq!(event["leaders"].as_array().unwrap().len(), 2);
         assert_eq!(
             event["stones"][0],
@@ -931,9 +935,12 @@ mod tests {
         assert!(event["stones"][1]["holder"].is_null());
         assert_eq!(event["channels"], json!(["general-…"]));
         assert_eq!(
-            event["teams"][0],
+            event["squads"][0],
             json!({
-                "key": "avengers", "name": "Avengers", "color": "#2b6cff", "score": 35
+                "key": squad_key,
+                "name": "Nova …",
+                "color": format!("#{:02x}{:02x}{:02x}", squad.colour[0], squad.colour[1], squad.colour[2]),
+                "score": 35,
             })
         );
         assert_eq!(

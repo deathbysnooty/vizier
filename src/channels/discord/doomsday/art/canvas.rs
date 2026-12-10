@@ -392,7 +392,7 @@ impl Canvas {
     }
 
     pub(super) fn avatar(&mut self, person: &Person, cx: f32, cy: f32, r: f32, fallback: Rgb) {
-        let accent = person.team.map_or(fallback, super::super::Team::rgb);
+        let accent = person.accent(fallback);
         let ring = (r * 0.12).clamp(3.0, 10.0);
         circle(&mut self.px, cx + 3.0, cy + 5.0, r + 5.0, INK);
         circle(&mut self.px, cx, cy, r + 3.0, INK);

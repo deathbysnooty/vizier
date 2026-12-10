@@ -12,9 +12,10 @@ use std::{collections::HashMap, future::Future, sync::LazyLock, time::Duration};
 use chrono::{FixedOffset, Utc};
 use rusqlite::Connection;
 use serenity::all::{
-    ActionRowComponent, ButtonKind, ButtonStyle, ChannelId, ComponentInteraction, Context, CreateActionRow,
-    CreateAllowedMentions, CreateAttachment, CreateButton, CreateInteractionResponse, CreateInteractionResponseMessage,
-    CreateMessage, EditAttachments, EditMessage, GetMessages, GuildId, HttpError, MessageId, Nonce, ReactionType,
+    ActionRowComponent, ButtonKind, ButtonStyle, ChannelId, ComponentInteraction, Context,
+    CreateActionRow, CreateAllowedMentions, CreateAttachment, CreateButton,
+    CreateInteractionResponse, CreateInteractionResponseMessage, CreateMessage, EditAttachments,
+    EditMessage, GetMessages, GuildId, HttpError, MessageId, Nonce, ReactionType,
 };
 use tokio::{
     sync::Mutex,
@@ -22,7 +23,7 @@ use tokio::{
     time::{Instant, sleep, sleep_until, timeout},
 };
 
-use super::{Phase, art, db, ends_at, final_at, phase, starts_at};
+use super::{Phase, art, db, ends_at, entry, final_at, phase, starts_at};
 use store::{Action, HitResult, Hitter, NewRaid, Press, Raid, RaidState};
 
 pub const SCHEMA: &str = concat!(
@@ -31,10 +32,15 @@ pub const SCHEMA: &str = concat!(
     include_str!("raid_schedule.sql")
 );
 
+pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    store::migrate(conn)
+}
+
 const PREFIX: &str = "dd:raid:";
 const CARD_INTERVAL: Duration = Duration::from_secs(3);
 const DISCORD_WAIT: Duration = Duration::from_secs(12);
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
+const AVATAR_WAIT: Duration = Duration::from_secs(2);
 
 static RUNTIME: LazyLock<Mutex<Runtime>> = LazyLock::new(|| Mutex::new(Runtime::default()));
 
@@ -43,6 +49,7 @@ struct Runtime {
     watcher: Option<(i64, JoinHandle<()>)>,
     cleanup: Option<JoinHandle<()>>,
     cards: HashMap<i64, CardUpdate>,
+    avatars: HashMap<i64, HashMap<u64, Option<Vec<u8>>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -81,7 +88,11 @@ impl Runtime {
     }
 
     fn retry_cleanup(&mut self, ctx: &Context) {
-        if self.cleanup.as_ref().is_some_and(|task| !task.is_finished()) {
+        if self
+            .cleanup
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+        {
             return;
         }
         let ctx = ctx.clone();
@@ -90,11 +101,50 @@ impl Runtime {
                 sleep(CLEANUP_INTERVAL).await;
                 let mut runtime = RUNTIME.lock().await;
                 let now = Utc::now().timestamp();
-                if !matches!(phase(now), Phase::Off | Phase::Over) || !cleanup(&ctx, &mut runtime, now).await {
+                if !matches!(phase(now), Phase::Off | Phase::Over)
+                    || !cleanup(&ctx, &mut runtime, now).await
+                {
                     break;
                 }
             }
         }));
+    }
+
+    async fn people(
+        &mut self,
+        ctx: &Context,
+        raid: i64,
+        top: &[Hitter],
+    ) -> Vec<(art::Person, i64)> {
+        let avatars = self.avatars.entry(raid).or_default();
+        let displayed = &top[..top.len().min(3)];
+        let missing: Vec<_> = displayed
+            .iter()
+            .map(|hitter| hitter.user_id)
+            .filter(|user| !avatars.contains_key(user))
+            .collect();
+        let fetched = futures::future::join_all(missing.into_iter().map(|user| async move {
+            let avatar = timeout(AVATAR_WAIT, entry::profile(ctx, user, None))
+                .await
+                .ok()
+                .and_then(|person| person.avatar);
+            (user, avatar)
+        }))
+        .await;
+        avatars.extend(fetched);
+        displayed
+            .iter()
+            .map(|hitter| {
+                (
+                    art::Person {
+                        name: hitter.name.clone(),
+                        avatar: avatars.get(&hitter.user_id).cloned().flatten(),
+                        squad: hitter.squad.clone(),
+                    },
+                    hitter.damage,
+                )
+            })
+            .collect()
     }
 }
 
@@ -105,7 +155,14 @@ pub async fn on_component(ctx: &Context, c: &ComponentInteraction) -> bool {
     };
 
     let text = match press(ctx, c, button) {
-        Ok(HitResult::Applied { damage }) => format!("💥 **{damage} damage!**"),
+        Ok(HitResult::Applied {
+            damage,
+            combo: true,
+        }) => format!("💥 **{damage} damage!** Squad combo!"),
+        Ok(HitResult::Applied {
+            damage,
+            combo: false,
+        }) => format!("💥 **{damage} damage!**"),
         Ok(HitResult::Cooldown { seconds }) => format!("Wait {seconds}s for your next hit."),
         Ok(HitResult::PowerUsed) => "Power move already used in this raid.".to_owned(),
         Ok(HitResult::Closed) => "This raid has closed.".to_owned(),
@@ -118,7 +175,9 @@ pub async fn on_component(ctx: &Context, c: &ComponentInteraction) -> bool {
         .content(text)
         .ephemeral(true)
         .allowed_mentions(CreateAllowedMentions::new());
-    if let Err(err) = discord(c.create_response(&ctx.http, CreateInteractionResponse::Message(response))).await {
+    if let Err(err) =
+        discord(c.create_response(&ctx.http, CreateInteractionResponse::Message(response))).await
+    {
         tracing::debug!(%err, "doomsday: could not acknowledge raid hit");
     }
     true
@@ -136,7 +195,8 @@ fn parse_button(button: &str) -> Option<(i64, Action)> {
 }
 
 fn press(ctx: &Context, c: &ComponentInteraction, button: &str) -> rusqlite::Result<HitResult> {
-    let (Some(db), Some(guild), Some((raid_id, action))) = (db(), c.guild_id, parse_button(button)) else {
+    let (Some(db), Some(guild), Some((raid_id, action))) = (db(), c.guild_id, parse_button(button))
+    else {
         return Ok(HitResult::Closed);
     };
     if c.user.bot || c.message.author.id != ctx.cache.current_user().id {
@@ -148,7 +208,8 @@ fn press(ctx: &Context, c: &ComponentInteraction, button: &str) -> rusqlite::Res
     if !matches!(current_phase, Phase::Running | Phase::Final) {
         return Ok(HitResult::Closed);
     }
-    let boosted = matches!(action, Action::Power) && schedule::power_boost(ctx, guild, c.user.id, now.timestamp());
+    let boosted = matches!(action, Action::Power)
+        && schedule::power_boost(ctx, guild, c.user.id, now.timestamp());
     let conn = db.lock();
     let Some(raid) = store::get(&conn, raid_id)? else {
         return Ok(HitResult::Closed);
@@ -211,8 +272,9 @@ async fn cleanup(ctx: &Context, runtime: &mut Runtime, now: i64) -> bool {
         false
     };
     let channels_pending = channels::release_all(ctx).await;
-    let reports_pending =
-        inactive && db().is_some_and(|db| !store::unreported(&db.lock()).is_ok_and(|raids| raids.is_empty()));
+    let reports_pending = inactive
+        && db()
+            .is_some_and(|db| !store::unreported(&db.lock()).is_ok_and(|raids| raids.is_empty()));
     close_failed || channels_pending || reports_pending
 }
 
@@ -250,7 +312,9 @@ async fn advance(ctx: &Context, runtime: &mut Runtime, now: i64) -> anyhow::Resu
 }
 
 fn close_if_due(conn: &Connection, raid: &Raid, event: Phase, now: i64) -> rusqlite::Result<bool> {
-    let expired = now >= raid.ends_at || (!raid.final_battle && event == Phase::Final) || event == Phase::Over;
+    let expired = now >= raid.ends_at
+        || (!raid.final_battle && event == Phase::Final)
+        || event == Phase::Over;
     let cancelled = !expired
         && (matches!(event, Phase::Off | Phase::Before)
             || (raid.final_battle && event == Phase::Running)
@@ -266,7 +330,7 @@ fn reserve(ctx: &Context, now: i64, event: Phase) -> rusqlite::Result<Option<Rai
     if !matches!(event, Phase::Running | Phase::Final) {
         return Ok(None);
     }
-    let (Some(db), Some(guild)) = (db(), channels::event_guild(ctx)) else {
+    let (Some(db), Some(guild)) = (db(), super::event_guild(ctx)) else {
         return Ok(None);
     };
 
@@ -316,7 +380,8 @@ async fn post_open(ctx: &Context, runtime: &mut Runtime, raid: &Raid) -> anyhow:
         return Ok(());
     };
     let channel = ChannelId::new(raid.channel_id);
-    let mut message = new_post(raid.id, "open", live_caption(raid)).components(vec![buttons(raid.id)]);
+    let mut message =
+        new_post(raid.id, "open", live_caption(raid)).components(vec![buttons(raid.id)]);
     if let Some(png) = live_art(raid, Vec::new()).await {
         message = message.add_file(CreateAttachment::bytes(png, "doom-raid.png"));
     }
@@ -345,7 +410,9 @@ async fn recover_card(ctx: &Context, raid: &Raid) -> anyhow::Result<()> {
         return Ok(());
     }
     let channel = ChannelId::new(raid.channel_id);
-    let query = GetMessages::new().after(MessageId::new(first_id)).limit(100);
+    let query = GetMessages::new()
+        .after(MessageId::new(first_id))
+        .limit(100);
     let messages = match discord(channel.messages(&ctx.http, query)).await {
         Ok(messages) => messages,
         Err(err) if unavailable(&err) => return Ok(()),
@@ -358,10 +425,14 @@ async fn recover_card(ctx: &Context, raid: &Raid) -> anyhow::Result<()> {
     let button = format!("{PREFIX}{}:hit", raid.id);
     if let Some(message) = messages.iter().find(|message| {
         message.author.id == bot
-            && message.components.iter().flat_map(|row| &row.components).any(|item| {
-                matches!(item, ActionRowComponent::Button(b)
+            && message
+                .components
+                .iter()
+                .flat_map(|row| &row.components)
+                .any(|item| {
+                    matches!(item, ActionRowComponent::Button(b)
                 if matches!(&b.data, ButtonKind::NonLink { custom_id, .. } if custom_id == &button))
-            })
+                })
     }) {
         store::attach_message(&db.lock(), raid.id, message.id.get())?;
     }
@@ -389,7 +460,11 @@ async fn watch_once(ctx: &Context, runtime: &mut Runtime, id: i64) -> anyhow::Re
     let open = {
         let conn = db.lock();
         match store::get(&conn, id)? {
-            Some(raid) if raid.state == RaidState::Open && !close_if_due(&conn, &raid, event, now)? => Some(raid),
+            Some(raid)
+                if raid.state == RaidState::Open && !close_if_due(&conn, &raid, event, now)? =>
+            {
+                Some(raid)
+            }
             _ => None,
         }
     };
@@ -437,14 +512,18 @@ async fn update_live(ctx: &Context, runtime: &mut Runtime, raid: &Raid) -> anyho
     let Some(db) = db() else { return Ok(()) };
     let (raid, top) = {
         let conn = db.lock();
-        let Some(current) = store::get(&conn, raid.id)?.filter(|r| r.state == RaidState::Open) else {
+        let Some(current) = store::get(&conn, raid.id)?.filter(|r| r.state == RaidState::Open)
+        else {
             return Ok(());
         };
         let top = store::top(&conn, raid.id)?;
         (current, top)
     };
-    let Some(message) = raid.message_id else { return Ok(()) };
-    let png = live_art(&raid, top.clone()).await;
+    let Some(message) = raid.message_id else {
+        return Ok(());
+    };
+    let people = runtime.people(ctx, raid.id, &top).await;
+    let png = live_art(&raid, people).await;
     let mut caption = live_caption(&raid);
     if png.is_none() {
         caption.push_str(&top_caption(&top));
@@ -471,7 +550,8 @@ async fn edit_card(
     if let Some(card) = runtime.cards.get(&raid.id) {
         sleep_until(card.next_edit).await;
     }
-    let edit = ChannelId::new(raid.channel_id).edit_message(&ctx.http, MessageId::new(message), edit);
+    let edit =
+        ChannelId::new(raid.channel_id).edit_message(&ctx.http, MessageId::new(message), edit);
     let result = discord(edit).await;
     let view = match &result {
         Ok(_) => Some(displayed),
@@ -485,7 +565,12 @@ async fn edit_card(
     result.map(|_| ())
 }
 
-async fn report(ctx: &Context, runtime: &mut Runtime, raid: &Raid, event: Phase) -> anyhow::Result<()> {
+async fn report(
+    ctx: &Context,
+    runtime: &mut Runtime,
+    raid: &Raid,
+    event: Phase,
+) -> anyhow::Result<()> {
     let Some(db) = db() else {
         return Ok(());
     };
@@ -496,7 +581,13 @@ async fn report(ctx: &Context, runtime: &mut Runtime, raid: &Raid, event: Phase)
             let may_take = matches!(event, Phase::Running | Phase::Final)
                 && matches!(phase(Utc::now().timestamp()), Phase::Running | Phase::Final);
             if raid.state == RaidState::Lost && may_take {
-                taken = channels::take(ctx, guild, raid.id, raid.finished_at.unwrap_or(raid.ends_at)).await?;
+                taken = channels::take(
+                    ctx,
+                    guild,
+                    raid.id,
+                    raid.finished_at.unwrap_or(raid.ends_at),
+                )
+                .await?;
             }
             if raid.state == RaidState::Won {
                 freed = channels::liberate(ctx, guild, raid.id).await?;
@@ -505,28 +596,33 @@ async fn report(ctx: &Context, runtime: &mut Runtime, raid: &Raid, event: Phase)
                 store::settle(&db.lock(), raid.id, true)?;
             }
         }
-        if !runtime
-            .cards
-            .get(&raid.id)
-            .is_some_and(|card| matches!(card.displayed, Some(CardView::Closed | CardView::Missing)))
-        {
+        if !runtime.cards.get(&raid.id).is_some_and(|card| {
+            matches!(card.displayed, Some(CardView::Closed | CardView::Missing))
+        }) {
             let edit = EditMessage::new()
                 .content(closed_caption(raid))
-                .components(Vec::new())
+                .components(vec![CreateActionRow::Buttons(vec![entry::event_button()])])
                 .attachments(EditAttachments::new())
                 .allowed_mentions(CreateAllowedMentions::new());
             edit_card(ctx, runtime, raid, message, edit, CardView::Closed).await?;
         }
         if raid.state != RaidState::Cancelled {
-            post_result(ctx, raid, taken, freed).await?;
+            post_result(ctx, runtime, raid, taken, freed).await?;
         }
     }
     store::mark_reported(&db.lock(), raid.id)?;
     runtime.cards.remove(&raid.id);
+    runtime.avatars.remove(&raid.id);
     Ok(())
 }
 
-async fn post_result(ctx: &Context, raid: &Raid, taken: Option<String>, freed: Option<String>) -> anyhow::Result<()> {
+async fn post_result(
+    ctx: &Context,
+    runtime: &mut Runtime,
+    raid: &Raid,
+    taken: Option<String>,
+    freed: Option<String>,
+) -> anyhow::Result<()> {
     let damage = raid.max_hp - raid.hp;
     let mut caption = format!("{}\n**{damage} damage** dealt.", closed_caption(raid));
     if let Some(name) = &taken {
@@ -540,10 +636,10 @@ async fn post_result(ctx: &Context, raid: &Raid, taken: Option<String>, freed: O
     }
     let won = raid.state == RaidState::Won;
     let top = hitters(raid.id)?;
+    let people = runtime.people(ctx, raid.id, &top).await;
     let (result_art, takeover_art) = tokio::task::spawn_blocking({
-        let top = top.clone();
         move || {
-            let result = art::raid_result(won, damage, &people(top), taken.as_deref());
+            let result = art::raid_result(won, damage, &people, taken.as_deref());
             let takeover = taken.as_deref().and_then(art::takeover);
             (result, takeover)
         }
@@ -553,7 +649,8 @@ async fn post_result(ctx: &Context, raid: &Raid, taken: Option<String>, freed: O
     if result_art.is_none() {
         caption.push_str(&top_caption(&top));
     }
-    let mut post = new_post(raid.id, "end", caption);
+    let mut post = new_post(raid.id, "end", caption)
+        .components(vec![CreateActionRow::Buttons(vec![entry::event_button()])]);
     if let Some(png) = result_art {
         post = post.add_file(CreateAttachment::bytes(png, "doom-result.png"));
     }
@@ -566,7 +663,9 @@ async fn post_result(ctx: &Context, raid: &Raid, taken: Option<String>, freed: O
         Ok(_) => Ok(()),
         Err(err) if unavailable(&err) => {
             let guild = GuildId::new(raid.guild_id);
-            let Some(channel) = channels::raid_channel(ctx, guild, Utc::now().timestamp(), Some(original)) else {
+            let Some(channel) =
+                channels::raid_channel(ctx, guild, Utc::now().timestamp(), Some(original))
+            else {
                 return Err(err);
             };
             discord(channel.send_message(&ctx.http, post)).await?;
@@ -583,22 +682,7 @@ fn hitters(id: i64) -> rusqlite::Result<Vec<Hitter>> {
     }
 }
 
-fn people(top: Vec<Hitter>) -> Vec<(art::Person, i64)> {
-    top.into_iter()
-        .map(|h| {
-            (
-                art::Person {
-                    name: h.name,
-                    avatar: None,
-                    team: Some(h.team),
-                },
-                h.damage,
-            )
-        })
-        .collect()
-}
-
-async fn live_art(raid: &Raid, top: Vec<Hitter>) -> Option<Vec<u8>> {
+async fn live_art(raid: &Raid, top: Vec<(art::Person, i64)>) -> Option<Vec<u8>> {
     let Raid {
         hp,
         max_hp,
@@ -611,7 +695,7 @@ async fn live_art(raid: &Raid, top: Vec<Hitter>) -> Option<Vec<u8>> {
         .map_or_else(String::new, |(ends, ist)| {
             ends.with_timezone(&ist).format("%H:%M IST").to_string()
         });
-    tokio::task::spawn_blocking(move || art::raid(hp, max_hp, &label, &people(top), final_battle))
+    tokio::task::spawn_blocking(move || art::raid(hp, max_hp, &label, &top, final_battle))
         .await
         .ok()
         .flatten()
@@ -627,6 +711,7 @@ fn buttons(id: i64) -> CreateActionRow {
             .label("Power move")
             .emoji(ReactionType::Unicode("⚡".to_owned()))
             .style(ButtonStyle::Primary),
+        entry::event_button(),
     ])
 }
 
@@ -636,8 +721,13 @@ fn live_caption(raid: &Raid) -> String {
     } else {
         "**Doom aa gaya!**"
     };
+    let combo = if super::squads_open(Utc::now().timestamp()) {
+        " Squadmates hit within 10s for +10% damage."
+    } else {
+        ""
+    };
     format!(
-        "{title}\n**{}/{} HP** · Ends <t:{}:R>\nHit every 4s. One Power move each, boosted by voice or chat in the last 10 min.",
+        "{title}\n**{}/{} HP** · Ends <t:{}:R>\nHit every 4s. One Power move each, boosted by voice or chat in the last 10 min.{combo}",
         raid.hp, raid.max_hp, raid.ends_at
     )
 }
@@ -654,7 +744,10 @@ fn top_caption(top: &[Hitter]) -> String {
     if top.is_empty() {
         return String::new();
     }
-    let names: Vec<_> = top.iter().map(|h| format!("<@{}> ({})", h.user_id, h.damage)).collect();
+    let names: Vec<_> = top
+        .iter()
+        .map(|h| format!("<@{}> ({})", h.user_id, h.damage))
+        .collect();
     format!("\nTop hitters · {}", names.join(" · "))
 }
 
@@ -689,7 +782,10 @@ mod tests {
     #[test]
     fn raid_button_ids_are_short_and_only_accept_known_actions() {
         assert!(matches!(parse_button("42:hit"), Some((42, Action::Hit))));
-        assert!(matches!(parse_button("42:power"), Some((42, Action::Power))));
+        assert!(matches!(
+            parse_button("42:power"),
+            Some((42, Action::Power))
+        ));
         assert!(parse_button("0:hit").is_none());
         assert!(parse_button("42:healing").is_none());
         assert!(parse_button("42:hit:extra").is_none());
@@ -716,7 +812,9 @@ mod tests {
             max_hp: 200,
             final_battle,
         };
-        let pending = store::reserve(&conn, new_raid(100, false)).unwrap().unwrap();
+        let pending = store::reserve(&conn, new_raid(100, false))
+            .unwrap()
+            .unwrap();
         assert!(!close_if_due(&conn, &pending, Phase::Running, 129).unwrap());
         assert!(close_if_due(&conn, &pending, Phase::Running, 130).unwrap());
         assert_eq!(

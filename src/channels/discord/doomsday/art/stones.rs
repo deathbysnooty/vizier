@@ -75,7 +75,7 @@ pub(super) fn stone_claimed(stone: Stone, winner: &Person) -> Option<Vec<u8>> {
     let light = mix(accent, PAPER, 0.67);
     let mut card = Canvas::new(W, H, accent)?;
     let px = &mut card.px;
-    let left = winner.team.map_or(accent, |team| team.rgb());
+    let left = winner.accent(accent);
     let slash = [
         (540.0, 581.0),
         (757.0, 188.0),
@@ -103,8 +103,8 @@ pub(super) fn stone_clash(stone: Stone, challenger: &Person, holder: &Person) ->
     let accent = stone.rgb();
     let light = mix(accent, PAPER, 0.65);
     let mut card = Canvas::new(W, H, accent)?;
-    let left = challenger.team.map_or(accent, |team| team.rgb());
-    let right = holder.team.map_or(accent, |team| team.rgb());
+    let left = challenger.accent(accent);
+    let right = holder.accent(accent);
     let px = &mut card.px;
     let left_field = [
         (42.0, 208.0),
@@ -155,10 +155,10 @@ pub(super) fn stone_clash(stone: Stone, challenger: &Person, holder: &Person) ->
 }
 
 fn nameplate(card: &mut Canvas, person: &Person, cx: f32, y: f32, width: f32, label: &str, fallback: [u8; 3]) {
-    let team = person.team.map_or(fallback, |team| team.rgb());
-    let accent = mix(team, PAPER, 0.62);
+    let colour = person.accent(fallback);
+    let accent = mix(colour, PAPER, 0.62);
     let x = cx - width / 2.0;
-    panel(&mut card.px, x, y, width, 112.0, mix(team, INK, 0.60));
+    panel(&mut card.px, x, y, width, 112.0, mix(colour, INK, 0.60));
     let chip = [
         (x + 24.0, y - 17.0),
         (x + 254.0, y - 17.0),
@@ -172,9 +172,11 @@ fn nameplate(card: &mut Canvas, person: &Person, cx: f32, y: f32, width: f32, la
     } else {
         &person.name
     };
-    card.text(name, x + 24.0, y + 69.0, width - 48.0, 43.0, PAPER);
-    if let Some(team) = person.team {
-        card.text(team.name(), x + 26.0, y + 95.0, width - 52.0, 26.0, accent);
+    if let Some(squad) = &person.squad {
+        card.text(name, x + 24.0, y + 66.0, width - 48.0, 43.0, PAPER);
+        card.text(&squad.name, x + 26.0, y + 97.0, width - 52.0, 29.0, accent);
+    } else {
+        card.text(name, x + 24.0, y + 80.0, width - 48.0, 43.0, PAPER);
     }
 }
 

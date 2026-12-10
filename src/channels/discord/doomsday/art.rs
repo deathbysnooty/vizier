@@ -12,7 +12,14 @@ use self::canvas::{
     Canvas, INK, MUTED, PAPER, Rgb, burst, circle, dots, frame, glow, line, mix, panel, poly, rect, score_label,
     speed_lines,
 };
-use super::{Stone, Team};
+use super::Stone;
+
+/// The squad name and accent colour shown on a card.
+#[derive(Clone, Debug)]
+pub struct SquadBadge {
+    pub name: String,
+    pub colour: [u8; 3],
+}
 
 /// A person as a card shows them.
 #[derive(Clone, Debug, Default)]
@@ -20,7 +27,13 @@ pub struct Person {
     pub name: String,
     /// Raw avatar image bytes (PNG/JPEG/WebP), if fetched.
     pub avatar: Option<Vec<u8>>,
-    pub team: Option<Team>,
+    pub squad: Option<SquadBadge>,
+}
+
+impl Person {
+    fn accent(&self, fallback: Rgb) -> Rgb {
+        self.squad.as_ref().map_or(fallback, |squad| squad.colour)
+    }
 }
 
 /// A wide announcement header (event launch, phase changes, release week).
@@ -123,54 +136,38 @@ fn spark(px: &mut Pixmap, x: f32, y: f32, r: f32, accent: Rgb) {
     );
 }
 
-/// The draft reveal: the four teams and how many were dealt to each.
-pub fn draft_reveal(teams: &[(Team, usize)]) -> Option<Vec<u8>> {
-    let accent = [248, 170, 85];
-    let mut c = Canvas::new(1200, 900, accent)?;
-    speed_lines(&mut c.px, (604.0, 466.0), [48, 54, 82]);
-    c.title("THE DRAFT", 54.0, 150.0, 1030.0, 136.0, accent);
-    rect(&mut c.px, 58.0, 181.0, 1084.0, 3.0, [90, 94, 119]);
-    for (i, team) in Team::ALL.into_iter().enumerate() {
-        let count = teams.iter().find(|(t, _)| *t == team).map_or(0, |(_, n)| *n);
-        let x = 54.0 + (i % 2) as f32 * 552.0;
-        let y = 208.0 + (i / 2) as f32 * 324.0;
-        draft_tile(&mut c, x, y, team, count);
+/// The announcement when players can start forming squads.
+pub fn squads_open(max_size: usize) -> Option<Vec<u8>> {
+    let accent = [255, 185, 97];
+    let mut c = Canvas::new(1200, 690, accent)?;
+    speed_lines(&mut c.px, (925.0, 270.0), mix(INK, accent, 0.37));
+    glow(&mut c.px, 932.0, 258.0, 336.0, accent, 168);
+    let card = [(40.0, 58.0), (731.0, 58.0), (656.0, 515.0), (40.0, 515.0)];
+    poly(&mut c.px, &card.map(|(x, y)| (x + 12.0, y + 10.0)), accent, 6.0);
+    poly(&mut c.px, &card, mix(INK, accent, 0.11), 8.0);
+    dots(&mut c.px, 52.0, 70.0, 568.0, 407.0, mix(INK, accent, 0.37));
+    c.text("DOOMSDAY", 75.0, 136.0, 512.0, 32.0, mix(accent, PAPER, 0.55));
+    c.title("SQUADS", 70.0, 262.0, 573.0, 125.0, accent);
+    c.title("ARE OPEN", 69.0, 380.0, 567.0, 111.0, accent);
+    c.text("Make a squad. Invite friends.", 75.0, 455.0, 552.0, 36.0, PAPER);
+
+    let (x, y) = (917.0, 291.0);
+    burst(&mut c.px, x, y, 217.0, 190.0, mix(accent, PAPER, 0.42));
+    c.center("UP TO", x, y - 59.0, 264.0, 37.0, INK);
+    c.title_center(&max_size.to_string(), x, y + 63.0, 226.0, 146.0, accent);
+    c.center("MEMBERS", x, y + 103.0, 286.0, 39.0, INK);
+    for (x, y, r) in [(1056.0, 94.0, 31.0), (1103.0, 459.0, 24.0), (719.0, 470.0, 22.0)] {
+        spark(&mut c.px, x, y, r, mix(accent, PAPER, 0.64));
     }
+    panel(&mut c.px, 40.0, 563.0, 1120.0, 79.0, mix(INK, accent, 0.15));
+    c.center("Hit Doom together for a combo", 600.0, 615.0, 1046.0, 42.0, PAPER);
     frame(&mut c.px, accent);
     c.finish()
 }
 
-fn draft_tile(c: &mut Canvas, x: f32, y: f32, team: Team, count: usize) {
-    let accent = team.rgb();
-    panel(&mut c.px, x, y, 536.0, 307.0, mix(INK, accent, 0.56));
-    let base = [
-        (x + 5.0, y + 5.0),
-        (x + 339.0, y + 5.0),
-        (x + 232.0, y + 302.0),
-        (x + 24.0, y + 302.0),
-        (x + 5.0, y + 283.0),
-    ];
-    poly(&mut c.px, &base, mix(INK, accent, 0.28), 0.0);
-    dots(&mut c.px, x + 17.0, y + 21.0, 225.0, 215.0, mix(accent, PAPER, 0.45));
-    for (offset, thick) in [(0.0, 5.0), (19.0, 3.0), (35.0, 2.0)] {
-        line(
-            &mut c.px,
-            &[(x + 346.0 + offset, y + 8.0), (x + 245.0 + offset, y + 293.0)],
-            mix(INK, accent, 0.84),
-            thick,
-        );
-    }
-    let cx = x + 392.0;
-    let cy = y + 187.0;
-    burst(&mut c.px, cx, cy, 128.0, 94.0, mix(accent, PAPER, 0.31));
-    c.title_center(&count.to_string(), cx, cy + 24.0, 153.0, 90.0, mix(INK, accent, 0.7));
-    c.text("MEMBERS", x + 25.0, y + 269.0, 205.0, 25.0, MUTED);
-    c.title(&team.name().to_uppercase(), x + 22.0, y + 77.0, 486.0, 64.0, accent);
-}
-
-/// One member's card: team, event score, rank, the Stones they hold.
-pub fn member_card(person: &Person, team: Team, score: i64, rank: usize, stones: &[Stone]) -> Option<Vec<u8>> {
-    let accent = team.rgb();
+/// A member's card with their squad, personal rank, and Stones.
+pub fn member_card(person: &Person, score: i64, rank: usize, stones: &[Stone]) -> Option<Vec<u8>> {
+    let accent = person.accent([164, 142, 255]);
     let mut c = Canvas::new(1000, 1000, accent)?;
     speed_lines(&mut c.px, (274.0, 348.0), mix(INK, accent, 0.37));
     glow(&mut c.px, 246.0, 348.0, 304.0, accent, 140);
@@ -190,15 +187,13 @@ pub fn member_card(person: &Person, team: Team, score: i64, rank: usize, stones:
         (365.0, 451.0),
     ];
     poly(&mut c.px, &badge, mix(INK, accent, 0.18), 6.0);
-    c.text(
-        &team.name().to_uppercase(),
-        451.0,
-        226.0,
-        470.0,
-        47.0,
-        mix(accent, PAPER, 0.68),
-    );
-    c.paragraph(&person.name, (427.0, 331.0), 493.0, 46.0, 2, PAPER);
+    let badge_label = person.squad.as_ref().map_or("PLAYING SOLO", |_| "SQUAD");
+    c.text(badge_label, 446.0, 224.0, 482.0, 32.0, mix(accent, PAPER, 0.60));
+    let name_baseline = if person.squad.is_some() { 315.0 } else { 352.0 };
+    c.paragraph(&person.name, (427.0, name_baseline), 493.0, 46.0, 2, PAPER);
+    if let Some(squad) = &person.squad {
+        c.text(&squad.name, 418.0, 426.0, 495.0, 36.0, mix(accent, PAPER, 0.60));
+    }
 
     panel(&mut c.px, 47.0, 520.0, 904.0, 204.0, [22, 27, 44]);
     line(
@@ -209,7 +204,7 @@ pub fn member_card(person: &Person, team: Team, score: i64, rank: usize, stones:
     );
     c.text("EVENT SCORE", 78.0, 569.0, 360.0, 28.0, MUTED);
     c.title(&score_label(score), 79.0, 677.0, 363.0, 100.0, accent);
-    c.text("EVENT RANK", 532.0, 569.0, 370.0, 28.0, MUTED);
+    c.text("SOLO RANK", 532.0, 569.0, 370.0, 28.0, MUTED);
     burst(&mut c.px, 735.0, 646.0, 200.0, 61.0, mix(accent, PAPER, 0.25));
     let place = if rank == 0 {
         "UNRANKED".to_string()
@@ -321,14 +316,18 @@ pub fn spoiler_notice(person: &Person) -> Option<Vec<u8>> {
     c.finish()
 }
 
-/// Standings: team totals and who holds each Stone.
-pub fn standings(teams: &[(Team, i64)], holders: &[(Stone, Option<Person>)]) -> Option<Vec<u8>> {
-    finale::standings(teams, holders)
+/// Live solo and squad standings, in score order, and all six Stone holders.
+pub fn standings(
+    solo: &[(Person, i64)],
+    squads: &[(SquadBadge, i64)],
+    holders: &[(Stone, Option<Person>)],
+) -> Option<Vec<u8>> {
+    finale::standings(solo, squads, holders)
 }
 
-/// The finale: the winning team, the totals and the titles.
-pub fn finale(winner: Team, teams: &[(Team, i64)], titles: &[(String, Person)]) -> Option<Vec<u8>> {
-    finale::finale(winner, teams, titles)
+/// The finale's solo and squad leaders, in score order, and individual titles.
+pub fn finale(solo: &[(Person, i64)], squads: &[(SquadBadge, i64)], titles: &[(String, Person)]) -> Option<Vec<u8>> {
+    finale::finale(solo, squads, titles)
 }
 
 #[cfg(test)]

@@ -476,20 +476,20 @@ function colorLabel(name, color) {
   return label;
 }
 
-function teamRace(teams, days) {
-  const container = card('Team standings');
+function squadRace(squads, days) {
+  const container = card('Squad standings');
   const standings = node('ol', 'rows');
-  standings.setAttribute('aria-label', 'Team rankings');
-  const bars = teams.map((team) => {
+  standings.setAttribute('aria-label', 'Squad rankings');
+  const bars = squads.map((squad) => {
     const row = node('li', 'stat-row');
     const value = node('span', 'row-value');
     const track = node('span', 'race-track');
     const bar = node('i');
-    bar.style.backgroundColor = team.color;
+    bar.style.backgroundColor = squad.color;
     track.setAttribute('aria-hidden', 'true');
     track.append(bar);
-    row.append(colorLabel(team.name, team.color), value, track);
-    return {team, row, value, bar};
+    row.append(colorLabel(squad.name, squad.color), value, track);
+    return {squad, row, value, bar};
   });
   container.append(standings);
 
@@ -514,7 +514,7 @@ function teamRace(teams, days) {
       scrubber.value = String(point);
       scrubber.setAttribute('aria-valuetext', date.textContent);
     }
-    const scores = bars.map(({team}) => point === latest ? team.score : days[point].scores[team.key]);
+    const scores = bars.map(({squad}) => point === latest ? squad.score : days[point].scores[squad.key]);
     const maximum = Math.max(1, ...scores);
     const ranked = bars.map((bar, i) => ({...bar, score: scores[i]})).sort((a, b) => b.score - a.score);
     const animateRows = animate && !reducedMotion.matches;
@@ -587,21 +587,40 @@ let pauseDoomsdayRace;
 
 function showDoomsday(data, people) {
   pauseDoomsdayRace?.();
+  pauseDoomsdayRace = undefined;
   const hero = node('div', 'hero');
   hero.append(node('h1', '', 'Doomsday'));
 
-  const [teams] = section('Team race', 'Public scores');
-  const [standings, pauseRace] = teamRace(data.teams, data.days);
-  pauseDoomsdayRace = pauseRace;
-  const timeline = card('Score by day');
-  timeline.append(lineChart(data.days.map(({day}) => day), data.teams.map(({key, name, color}) => ({
-    name, color, values: data.days.map(({scores}) => scores[key])
-  })), 'Total event score by team and date'));
-  const teamCards = node('div', 'card-grid');
-  teamCards.append(standings, timeline);
-  teams.append(teamCards);
-
   const person = peopleLabel(people);
+  const [leaders] = section('Solo leaderboard', 'Public scores');
+  const leaderCard = card();
+  const lookup = new Map(data.squads.map((squad) => [squad.key, squad]));
+  const leaderboard = data.leaders.map(({handle, squad, score}) => [handle, lookup.get(squad), score]);
+  leaderCard.append(rows(leaderboard, ([key, squad]) => {
+    const member = node('div', 'doom-member');
+    member.append(person([key]));
+    if (squad) member.append(colorLabel(squad.name, squad.color));
+    return member;
+  }, messageCount, 'Event scores will appear here.'));
+  leaders.append(leaderCard);
+
+  const [squads] = section('Squads');
+  if (data.squads.length) {
+    const [standings, pauseRace] = squadRace(data.squads, data.days);
+    pauseDoomsdayRace = pauseRace;
+    const timeline = card('Leading squads by day');
+    timeline.append(lineChart(data.days.map(({day}) => day), data.squads.slice(0, 6).map(({key, name, color}) => ({
+      name, color, values: data.days.map(({scores}) => scores[key])
+    })), 'Cumulative points for the six highest scoring public squads'));
+    const squadCards = node('div', 'card-grid');
+    squadCards.append(standings, timeline);
+    squads.append(squadCards);
+  } else {
+    const waiting = card();
+    waiting.append(empty('No public squads yet.'));
+    squads.append(waiting);
+  }
+
   const [stones] = section('Stone holders');
   const stoneCard = card();
   const stoneList = node('ul', 'rows');
@@ -627,20 +646,7 @@ function showDoomsday(data, people) {
   raidCard.append(doomRaidHistory(data.raids));
   raids.append(raidCard);
 
-  const [leaders] = section('Top scorers');
-  const leaderCard = card();
-  const lookup = new Map(data.teams.map((team) => [team.key, team]));
-  const leaderboard = data.leaders.map(({handle, team, score}) => [handle, lookup.get(team), score]);
-  leaderCard.append(rows(leaderboard, ([key, team]) => {
-    const member = node('div', 'doom-member');
-    member.append(person([key]));
-    if (team) member.append(colorLabel(team.name, team.color));
-    return member;
-  }, messageCount, 'Event scores will appear here.'));
-  leaders.append(leaderCard);
-  const boards = node('div', 'card-grid');
-  boards.append(raids, leaders);
-  doomsday.replaceChildren(hero, teams, holdings, boards);
+  doomsday.replaceChildren(hero, leaders, squads, holdings, raids);
 }
 
 function showServer(data) {
