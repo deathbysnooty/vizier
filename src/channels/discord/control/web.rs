@@ -390,6 +390,7 @@ mod modcases;
 mod scorers;
 mod search;
 mod signups;
+mod stats;
 mod sudoku;
 mod topics;
 mod welcomes;
@@ -507,11 +508,12 @@ impl PanelData for LiveData {
                 .collect(),
             None => Vec::new(),
         };
-        if found.len() < limit && !q.is_empty() {
-            if let Ok(more) = gid.search_members(&ctx.http, query, Some(limit as u64)).await {
-                let seen: HashSet<String> = found.iter().map(|m| m.id.clone()).collect();
-                found.extend(more.iter().map(member_info).filter(|m| !seen.contains(&m.id)));
-            }
+        if found.len() < limit
+            && !q.is_empty()
+            && let Ok(more) = gid.search_members(&ctx.http, query, Some(limit as u64)).await
+        {
+            let seen: HashSet<String> = found.iter().map(|m| m.id.clone()).collect();
+            found.extend(more.iter().map(member_info).filter(|m| !seen.contains(&m.id)));
         }
         found.truncate(limit);
         found
@@ -549,7 +551,7 @@ impl PanelData for LiveData {
             .filter(|e| e.available)
             .map(|e| EmojiInfo { id: e.id.get().to_string(), name: e.name.clone(), animated: e.animated, url: e.url() })
             .collect();
-        list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        list.sort_by_cached_key(|member| member.name.to_lowercase());
         list
     }
 
@@ -867,7 +869,7 @@ impl PanelData for LiveData {
     async fn join_summary(&self, id: u64) -> Option<members::JoinSummary> {
         let (deps, _) = AGENT.get()?;
         let log = super::super::joinlog_get(&deps.storage, id).await;
-        (log.joins > 0 || log.leaves > 0).then(|| members::JoinSummary {
+        (log.joins > 0 || log.leaves > 0).then_some(members::JoinSummary {
             joins: log.joins,
             leaves: log.leaves,
             first_join: log.first_join,
@@ -1056,6 +1058,7 @@ pub struct Panel {
     started: Instant,
     started_ts: i64,
     logins: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
+    stats: stats::Cache,
 }
 
 impl Panel {
@@ -1066,6 +1069,7 @@ impl Panel {
             started: Instant::now(),
             started_ts: chrono::Utc::now().timestamp(),
             logins: Arc::new(Mutex::new(HashMap::new())),
+            stats: stats::Cache::default(),
         }
     }
 
@@ -1269,6 +1273,7 @@ pub fn router(panel: Panel) -> Router {
         .merge(housecup::routes())
         // The month's live page reads one public endpoint: /live.json.
         .merge(live::routes())
+        .merge(stats::routes())
         .merge(lovetree::routes())
         .merge(chess::routes())
         .merge(puzzle::routes())

@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="no-referrer">
+  <title>Server stats</title>
+  <link rel="stylesheet" href="/stats/style.css">
+  <link rel="stylesheet" href="/stats/explore.css">
+  <script type="module" src="/stats/overview.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to stats</a>
+  <header class="site-header">
+    <div class="site-shell header-inner">
+      <a href="/stats" class="site-brand" aria-label="Server stats home">
+        <span class="server-mark" id="server-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" width="24" height="24"><path d="M5 17v-4m7 4V7m7 10v-7" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        </span>
+        <span id="server-name">Server stats</span>
+      </a>
+      <time class="updated" id="updated" hidden></time>
+    </div>
+  </header>
+  <main class="site-shell" id="main">
+    <div class="page-controls">
+      <nav class="view-switch" aria-label="Stats view">
+        <button type="button" id="overview-button" aria-current="page">Overview</button>
+        <button type="button" id="explore-button">Explore</button>
+      </nav>
+      <div class="member-search" id="member-search" hidden>
+        <label class="visually-hidden" for="member-query">Find a member</label>
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M16 16l4 4m-2-9a7 7 0 1 1-14 0 7 7 0 0 1 14 0Z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        <input id="member-query" type="search" placeholder="Find a member" autocomplete="off" maxlength="100" aria-controls="member-options" aria-expanded="false" role="combobox" aria-autocomplete="list">
+        <div id="member-results" class="member-results" hidden>
+          <div id="member-options" role="listbox" aria-label="Matching members"></div>
+        </div>
+        <p id="search-status" class="visually-hidden" role="status"></p>
+      </div>
+    </div>
+    <noscript><p class="notice">Enable JavaScript to view and explore server stats.</p></noscript>
+    <div id="overview" aria-labelledby="overview-button">
+      <p class="notice" id="loading" role="status">Loading stats…</p>
+    </div>
+    <div id="explore" aria-labelledby="explore-button" hidden></div>
+  </main>
+  <footer class="site-shell site-footer">Dates and times in India Standard Time (IST)</footer>
+</body>
+</html>

@@ -559,6 +559,7 @@ pub struct News {
 }
 
 const TEMPVC_NEWS_ID: &str = "tempvc-2026-11";
+const STATS_NEWS_ID: &str = "server-stats-2026-12";
 
 pub const NEWS: &[News] = &[News {
     id: "rumor-2026-12",
@@ -689,6 +690,10 @@ pub const NEWS: &[News] = &[News {
     id: "afk-and-help-2026-12",
     title: "💤 /afk is here, and game rules moved into /help",
     body: "\u{2022} **`/afk`** (add a reason if you like) puts **[AFK]** in front of your name. Anyone who pings or replies to you is told you're away. Send any message and it's switched off and your name goes back.\n\u{2022} Each game's rules are now in **`/help`**: pick the game from the menu. The separate help commands are gone.\n\u{2022} Chess and Letter Duel start from the **buttons on their game cards**.",
+}, News {
+    id: STATS_NEWS_ID,
+    title: "📊 Explore MLCI server stats",
+    body: "Open [MLCI Stats](https://37-27-180-72.sslip.io/stats) to browse chat activity, voice hours, house points and more. In **Explore**, pick a stat and a date range, compare up to four members, or look up a member's voice and reply partners. Copy the page link to share your view. The page is public, uses counts only, and works without signing in.",
 }];
 
 const SANTA_NEWS_ID: &str = "secret-santa-2026";
@@ -743,9 +748,10 @@ pub fn fill_channels(body: &str) -> String {
 }
 
 /// The oldest available note nobody has been told about yet.
-fn next_news(done: &[String], tempvc_configured: bool, santa_open: bool) -> Option<&'static News> {
+fn next_news(done: &[String], tempvc_configured: bool, santa_open: bool, stats_on: bool) -> Option<&'static News> {
     NEWS.iter().find(|n| (n.id != TEMPVC_NEWS_ID || tempvc_configured)
         && (n.id != SANTA_NEWS_ID || santa_open)
+        && (n.id != STATS_NEWS_ID || stats_on)
         && !done.iter().any(|d| d == n.id))
 }
 
@@ -928,10 +934,10 @@ fn channels_for(ctx: &Context) -> Vec<u64> {
         return set;
     }
     let mut out = house::common_room_ids(ctx);
-    if let Some(houses) = control::id("VIZIER_HOUSE_CHANNEL").filter(|id| *id != 0) {
-        if !out.contains(&houses) {
-            out.push(houses);
-        }
+    if let Some(houses) = control::id("VIZIER_HOUSE_CHANNEL").filter(|id| *id != 0)
+        && !out.contains(&houses)
+    {
+        out.push(houses);
     }
     out
 }
@@ -956,7 +962,7 @@ async fn retry(ctx: &Context) -> bool {
 async fn news(ctx: &Context, channels: &[u64]) -> bool {
     let mut done = list(NEWS_DONE);
     let tempvc_configured = control::on("VIZIER_TEMPVC", false) && !control::ids("VIZIER_TEMPVC_HUBS").is_empty();
-    let Some(entry) = next_news(&done, tempvc_configured, super::santa::signups_are_live()) else {
+    let Some(entry) = next_news(&done, tempvc_configured, super::santa::signups_are_live(), control::on("VIZIER_STATS", true)) else {
         return false;
     };
     let post = Post::new(entry.title, &fill_channels(entry.body));
@@ -1235,10 +1241,10 @@ mod tests {
             assert!(!filled.contains('{'), "{} still has a channel mark in it:\n{}", note.id, filled);
             assert!(note.body.chars().count() <= NEWS_LIMIT, "{} is too long", note.id);
         }
-        let first = next_news(&[], true, true).expect("a seeded note");
+        let first = next_news(&[], true, true, true).expect("a seeded note");
         assert_eq!(first.id, NEWS[0].id);
         let done: Vec<String> = NEWS.iter().map(|n| n.id.to_string()).collect();
-        assert!(next_news(&done, true, true).is_none());
+        assert!(next_news(&done, true, true, true).is_none());
         // Ids are stable and unique, or a note would go out twice.
         let mut ids: Vec<&str> = NEWS.iter().map(|n| n.id).collect();
         ids.sort_unstable();
@@ -1249,8 +1255,15 @@ mod tests {
     #[test]
     fn temp_voice_release_note_waits_until_configured() {
         let done = NEWS.iter().filter(|n| n.id != TEMPVC_NEWS_ID).map(|n| n.id.to_string()).collect::<Vec<_>>();
-        assert!(next_news(&done, false, false).is_none());
-        assert_eq!(next_news(&done, true, false).map(|n| n.id), Some(TEMPVC_NEWS_ID));
+        assert!(next_news(&done, false, false, false).is_none());
+        assert_eq!(next_news(&done, true, false, false).map(|n| n.id), Some(TEMPVC_NEWS_ID));
+    }
+
+    #[test]
+    fn stats_release_note_waits_until_enabled() {
+        let done = NEWS.iter().filter(|n| n.id != STATS_NEWS_ID).map(|n| n.id.to_string()).collect::<Vec<_>>();
+        assert!(next_news(&done, true, true, false).is_none());
+        assert_eq!(next_news(&done, true, true, true).map(|n| n.id), Some(STATS_NEWS_ID));
     }
 
     #[test]

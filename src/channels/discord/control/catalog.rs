@@ -409,6 +409,18 @@ pub fn sections() -> Vec<Section> {
             ],
         },
         Section {
+            id: "stats",
+            title: "Server stats",
+            icon: "📊",
+            about: "Public activity totals, rankings and charts at `/stats`. Anyone with the link can browse or share a view.",
+            settings: vec![
+                toggle("VIZIER_STATS", "Stats page: on", "Serve the public stats page and its data without a sign-in."),
+                setting("VIZIER_STATS_HIDE", "Hide members", "Members to exclude from public stats and person pages.", Kind::Users, ""),
+                setting("VIZIER_STATS_CACHE_SECS", "Stats cache", "How long everyone shares one computed stats snapshot.", number(30, 3600, "seconds"), "300"),
+            ],
+            commands: vec![],
+        },
+        Section {
             id: "houses",
             title: "Houses",
             icon: "🏰",
