@@ -206,7 +206,7 @@ fn grab(
     score::add(
         &tx,
         user,
-        squad::id_of(&tx, user)?,
+        squad::playing_id(&tx, user, super::squads_enabled())?,
         if trap {
             score::Kind::Huang
         } else {

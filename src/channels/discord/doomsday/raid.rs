@@ -23,7 +23,7 @@ use tokio::{
     time::{Instant, sleep, sleep_until, timeout},
 };
 
-use super::{Phase, art, db, ends_at, entry, final_at, phase, starts_at};
+use super::{Phase, art, db, ends_at, entry, final_at, phase, squads_enabled, squads_open, starts_at};
 use store::{Action, HitResult, Hitter, NewRaid, Press, Raid, RaidState};
 
 pub const SCHEMA: &str = concat!(
@@ -62,7 +62,7 @@ struct Runtime {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CardView {
-    Live(i64),
+    Live { hp: i64, squads: bool },
     Closed,
     Missing,
 }
@@ -242,6 +242,7 @@ fn press(ctx: &Context, c: &ComponentInteraction, button: &str) -> rusqlite::Res
             channel_id: c.channel_id.get(),
             message_id: c.message.id.get(),
         },
+        squads_enabled(),
     )
 }
 
@@ -402,8 +403,9 @@ async fn post_open(ctx: &Context, runtime: &mut Runtime, raid: &Raid) -> anyhow:
         return Ok(());
     };
     let channel = ChannelId::new(raid.channel_id);
+    let squads = squads_open(Utc::now().timestamp());
     let mut message =
-        new_post(raid.id, "open", live_caption(raid)).components(vec![buttons(raid.id)]);
+        new_post(raid.id, "open", live_caption(raid, squads)).components(vec![buttons(raid.id)]);
     if let Some(png) = live_art(raid, Vec::new()).await {
         message = message.add_file(CreateAttachment::bytes(png, "doom-raid.png"));
     }
@@ -420,7 +422,7 @@ async fn post_open(ctx: &Context, runtime: &mut Runtime, raid: &Raid) -> anyhow:
     }
     let posted = discord(channel.send_message(&ctx.http, message)).await?;
     store::attach_message(&db.lock(), raid.id, posted.id.get())?;
-    runtime.remember_card(raid.id, Some(CardView::Live(raid.hp)));
+    runtime.remember_card(raid.id, Some(CardView::Live { hp: raid.hp, squads }));
     Ok(())
 }
 
@@ -510,7 +512,7 @@ async fn report_pending(ctx: &Context, runtime: &mut Runtime, event: Phase) -> a
         // Score every finished fight before any Discord edits or renames.
         for raid in &pending {
             if !raid.settled {
-                store::settle(&conn, raid.id, false)?;
+                store::settle(&conn, raid.id, false, squads_enabled())?;
             }
         }
         pending
@@ -541,17 +543,18 @@ async fn bump_if_buried(ctx: &Context, runtime: &mut Runtime, raid: &Raid) -> an
         return Ok(false);
     }
     let Some(db) = db() else { return Ok(false) };
+    let squads = squads_open(Utc::now().timestamp());
     let (current, top) = {
         let conn = db.lock();
         let Some(current) = store::get(&conn, raid.id)?.filter(|r| r.state == RaidState::Open) else {
             return Ok(false);
         };
-        let top = store::top(&conn, raid.id)?;
+        let top = store::top(&conn, raid.id, squads)?;
         (current, top)
     };
     let people = runtime.people(ctx, current.id, &top).await;
     let png = live_art(&current, people).await;
-    let mut caption = live_caption(&current);
+    let mut caption = live_caption(&current, squads);
     if png.is_none() {
         caption.push_str(&top_caption(&top));
     }
@@ -570,16 +573,17 @@ async fn bump_if_buried(ctx: &Context, runtime: &mut Runtime, raid: &Raid) -> an
         return Ok(false);
     }
     let _ = discord(channel.delete_message(&ctx.http, MessageId::new(old))).await;
-    runtime.remember_card(current.id, Some(CardView::Live(current.hp)));
+    runtime.remember_card(current.id, Some(CardView::Live { hp: current.hp, squads }));
     Ok(true)
 }
 
 async fn update_live(ctx: &Context, runtime: &mut Runtime, raid: &Raid) -> anyhow::Result<()> {
+    let squads = squads_open(Utc::now().timestamp());
     if raid.message_id.is_none()
         || runtime.cards.get(&raid.id).is_some_and(|card| {
             card.next_edit > Instant::now()
                 || matches!(card.displayed, Some(CardView::Missing))
-                || card.displayed == Some(CardView::Live(raid.hp))
+                || card.displayed == Some(CardView::Live { hp: raid.hp, squads })
         })
     {
         return Ok(());
@@ -592,7 +596,7 @@ async fn update_live(ctx: &Context, runtime: &mut Runtime, raid: &Raid) -> anyho
         else {
             return Ok(());
         };
-        let top = store::top(&conn, raid.id)?;
+        let top = store::top(&conn, raid.id, squads)?;
         (current, top)
     };
     let Some(message) = raid.message_id else {
@@ -600,7 +604,7 @@ async fn update_live(ctx: &Context, runtime: &mut Runtime, raid: &Raid) -> anyho
     };
     let people = runtime.people(ctx, raid.id, &top).await;
     let png = live_art(&raid, people).await;
-    let mut caption = live_caption(&raid);
+    let mut caption = live_caption(&raid, squads);
     if png.is_none() {
         caption.push_str(&top_caption(&top));
     }
@@ -612,7 +616,8 @@ async fn update_live(ctx: &Context, runtime: &mut Runtime, raid: &Raid) -> anyho
         .content(caption)
         .attachments(attachments)
         .allowed_mentions(CreateAllowedMentions::new());
-    edit_card(ctx, runtime, &raid, message, edit, CardView::Live(raid.hp)).await
+    let displayed = CardView::Live { hp: raid.hp, squads };
+    edit_card(ctx, runtime, &raid, message, edit, displayed).await
 }
 
 async fn edit_card(
@@ -669,7 +674,7 @@ async fn report(
                 freed = channels::liberate(ctx, guild, raid.id).await?;
             }
             if freed.is_some() {
-                store::settle(&db.lock(), raid.id, true)?;
+                store::settle(&db.lock(), raid.id, true, squads_enabled())?;
             }
         }
         if !runtime.cards.get(&raid.id).is_some_and(|card| {
@@ -707,7 +712,7 @@ async fn post_result(
     if let Some(name) = &freed {
         caption.push_str(&format!("\n🔓 **#{name}** is free!"));
     }
-    if raid.final_battle
+    if squads_enabled() && raid.final_battle
         && let Some(squad) = db()
             .map(|db| store::final_bonus_squad(&db.lock(), raid.id))
             .transpose()?
@@ -758,7 +763,7 @@ async fn post_result(
 
 fn hitters(id: i64) -> rusqlite::Result<Vec<Hitter>> {
     match db() {
-        Some(db) => store::top(&db.lock(), id),
+        Some(db) => store::top(&db.lock(), id, squads_enabled()),
         None => Ok(Vec::new()),
     }
 }
@@ -796,13 +801,13 @@ fn buttons(id: i64) -> CreateActionRow {
     ])
 }
 
-fn live_caption(raid: &Raid) -> String {
+fn live_caption(raid: &Raid, squads: bool) -> String {
     let title = if raid.final_battle {
         format!("**Final Battle!** Damage scores **2×**, up to **{} points** each.", store::FINAL_CAP)
     } else {
         "**Doom aa gaya!**".to_owned()
     };
-    let combo = if super::squads_open(Utc::now().timestamp()) {
+    let combo = if squads {
         " Squadmates hit within 10s for +10% damage."
     } else {
         ""

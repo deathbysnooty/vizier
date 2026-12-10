@@ -29,7 +29,7 @@ pub(super) const SCHEMA: &str = "
 
 pub fn command() -> CreateCommand {
     CreateCommand::new("doomsday")
-        .description("your Doomsday card, standings, rules and squad")
+        .description("Your Doomsday card, standings and rules")
         .contexts(vec![InteractionContext::Guild])
 }
 
@@ -55,18 +55,26 @@ fn navigation(now: i64) -> CreateActionRow {
     CreateActionRow::Buttons(tabs)
 }
 
-fn rule_caption(page: usize) -> String {
+fn rule_caption(page: usize, squads_enabled: bool) -> String {
     match page {
-        1 => format!(
+        1 if squads_enabled => format!(
             "**Doomsday** · <t:{}:f> to <t:{}:f>\nStart solo. Squads open <t:{}:f>.",
             super::starts_at(), super::ends_at(), super::squads_at(),
+        ),
+        1 => format!(
+            "**Doomsday** · <t:{}:f> to <t:{}:f>\nEvery player for themselves.",
+            super::starts_at(), super::ends_at(),
         ),
         2 => "**Stones** · Solve chat riddles to claim one (+50), Clash to steal (+75), or hold for +15 per Stone per IST day.\nAll six? SNAP for +300 and the Snapper badge. Doom's channels are freed and the Stones scatter.".into(),
         3 => "**Doom Raids** · Hit or tap Power Move. Join voice for more damage.\nUp to 150 damage points per raid, plus 60 on a win or 20 on a loss if you hit. A win frees a channel. A loss puts one in Doom's hands.".into(),
         4 => "**Mystery Cards** · Drops are face-down. First Grab wins. One grab per 30 min, up to three held.\nEarn up to +10 for a good card. Huang is a trap worth −25.".into(),
-        5 => format!(
+        5 if squads_enabled => format!(
             "**Squads & Final Battle** · Squads open <t:{}:f>. Hit together for a combo.\nFinal Battle <t:{}:f> · Titles and results <t:{}:t>.",
             super::squads_at(), super::final_at(), super::ends_at(),
+        ),
+        5 => format!(
+            "**Final Battle & Titles** · <t:{}:f>\nDamage scores 2×, up to 500 each. Results and titles at <t:{}:t>.",
+            super::final_at(), super::ends_at(),
         ),
         _ => format!(
             "**Points & Spoiler Shield** · Earn up to 600 per IST day. Final Battle and Snap have their own points.\nFrom <t:{}:f>, keep plot talk in spoiler rooms or behind spoiler tags. [Live scores]({LIVE_STATS})",
@@ -101,7 +109,7 @@ async fn rules_page(now: i64, page: usize) -> EditInteractionResponse {
         .content(format!(
             "**How to play · {page}/{}**\n{}",
             art::RULE_PAGES,
-            rule_caption(page)
+            rule_caption(page, super::squads_enabled())
         ))
         .clear_attachments();
     match tokio::task::spawn_blocking(move || rule_attachment(page)).await {
@@ -218,6 +226,18 @@ pub(super) fn badge(s: squad::Squad) -> art::SquadBadge {
     }
 }
 
+pub(super) fn member_badge(
+    conn: &Connection,
+    user: u64,
+    squads_enabled: bool,
+) -> rusqlite::Result<Option<art::SquadBadge>> {
+    if squads_enabled {
+        Ok(squad::of(conn, user)?.map(badge))
+    } else {
+        Ok(None)
+    }
+}
+
 async fn avatar(url: String) -> Option<Vec<u8>> {
     image_fetch::get(
         &url.replace("size=1024", "size=256"),
@@ -249,7 +269,7 @@ async fn member_card(
             score::member_total(&conn, id)?,
             score::member_rank(&conn, id)?,
             score::daily_cap_used(&conn, id, now)?,
-            squad::of(&conn, id)?.map(badge),
+            member_badge(&conn, id, super::squads_enabled())?,
             held,
             cards::held(&conn, id)?,
             cards::has_snapped(&conn, id)?,
@@ -337,13 +357,17 @@ struct Standings {
 }
 
 impl Standings {
-    fn read(conn: &Connection) -> rusqlite::Result<Self> {
+    fn read(conn: &Connection, squads_enabled: bool) -> rusqlite::Result<Self> {
         let solo = score::top_members(conn, None, 4)?;
-        let squads = score::squad_totals(conn)?
-            .into_iter()
-            .take(4)
-            .map(|(s, pts)| (badge(s), pts))
-            .collect();
+        let squads = if squads_enabled {
+            score::squad_totals(conn)?
+                .into_iter()
+                .take(4)
+                .map(|(s, pts)| (badge(s), pts))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let holders = stones::holders(conn)?;
         let ids: BTreeSet<_> = solo
             .iter()
@@ -352,7 +376,7 @@ impl Standings {
             .collect();
         let badges = ids
             .into_iter()
-            .map(|id| Ok((id, squad::of(conn, id)?.map(badge))))
+            .map(|id| Ok((id, member_badge(conn, id, squads_enabled)?)))
             .collect::<rusqlite::Result<_>>()?;
         let jokers = solo
             .iter()
@@ -405,7 +429,7 @@ async fn standings(ctx: &Context) -> anyhow::Result<(String, Option<CreateAttach
         holders,
         badges,
         jokers,
-    } = Standings::read(&store.lock())?;
+    } = Standings::read(&store.lock(), super::squads_enabled())?;
     let people: BTreeMap<_, _> = futures::future::join_all(
         badges
             .into_iter()
@@ -515,7 +539,7 @@ impl Notice {
         .await?;
         let mut message = message.content(text);
         for (page, image) in rendered {
-            let mut panel = CreateEmbed::new().description(rule_caption(page));
+            let mut panel = CreateEmbed::new().description(rule_caption(page, super::squads_enabled()));
             if let Some(image) = image {
                 panel = panel.image(format!("attachment://{}", image.filename));
                 message = message.add_file(image);
@@ -526,7 +550,7 @@ impl Notice {
     }
 }
 
-fn due_notices(now: i64, start: i64, squads_at: i64, release: i64, end: i64) -> Vec<Notice> {
+fn due_notices(now: i64, start: i64, squads_at: Option<i64>, release: i64, end: i64) -> Vec<Notice> {
     if !(start..end).contains(&now) {
         return vec![];
     }
@@ -537,7 +561,7 @@ fn due_notices(now: i64, start: i64, squads_at: i64, release: i64, end: i64) -> 
     if now >= release && (release + offset).div_euclid(86_400) == day {
         due.push(Notice::Release);
     }
-    if now >= squads_at {
+    if squads_at.is_some_and(|opens_at| now >= opens_at) {
         due.push(Notice::SquadsOpen);
     }
     if local.rem_euclid(86_400) >= 21 * 3600 {
@@ -570,7 +594,7 @@ async fn announce(ctx: &Context, now: i64) -> anyhow::Result<()> {
     for notice in due_notices(
         now,
         super::starts_at(),
-        super::squads_at(),
+        super::squads_enabled().then(super::squads_at),
         super::release_at(),
         super::ends_at(),
     ) {
@@ -662,7 +686,12 @@ mod tests {
         assert_eq!(guide_page("dd:guide:0"), None);
         assert_eq!(guide_page("dd:guide:7"), None);
         assert_eq!(guide_page(CHAI_BUTTON), None);
-        assert!(rule_caption(6).contains(LIVE_STATS));
+        for page in 1..=art::RULE_PAGES {
+            assert!(!rule_caption(page, false).to_lowercase().contains("squad"));
+        }
+        assert!(rule_caption(5, false).contains("up to 500 each"));
+        assert!(rule_caption(6, false).contains(LIVE_STATS));
+        assert!(rule_caption(5, true).contains("Squads & Final Battle"));
     }
 
     #[test]
@@ -672,12 +701,13 @@ mod tests {
         let squads = time("2026-12-19 20:00");
         let release = time("2026-12-18 00:00");
         let end = time("2027-01-01 00:00");
-        let due = |now| due_notices(now, start, squads, release, end);
+        let due = |now| due_notices(now, start, Some(squads), release, end);
         assert!(due(start - 1).is_empty());
         assert_eq!(due(start), vec![Notice::Launch]);
         assert_eq!(due(release), vec![Notice::Launch, Notice::Release]);
         assert_eq!(due(release + 86_400), vec![Notice::Launch]);
         assert_eq!(due(squads), vec![Notice::Launch, Notice::SquadsOpen]);
+        assert_eq!(due_notices(squads, start, None, release, end), vec![Notice::Launch]);
         let daily = time("2026-12-19 21:00");
         assert_eq!(due(daily - 1).len(), 2);
         assert!(matches!(due(daily).last(), Some(Notice::Daily(_))));

@@ -18,14 +18,16 @@ const WIDTH: u32 = 1200;
 
 pub(super) fn standings(
     solo: &[(Person, i64)],
-    squads: &[(SquadBadge, i64)],
+    squads: Option<&[(SquadBadge, i64)]>,
     holders: &[(Stone, Option<Person>)],
 ) -> Option<Vec<u8>> {
     const SHOW: usize = 4;
     let solo_rows = solo.len().clamp(1, SHOW) as u32;
-    let squad_rows = squads.len().min(SHOW).div_ceil(2).max(1) as u32;
     let squad_header = 336 + solo_rows * 88;
-    let stone_header = squad_header + 73 + squad_rows * 88;
+    let stone_header = squad_header + squads.map_or(0, |squads| {
+        let rows = squads.len().min(SHOW).div_ceil(2).max(1) as u32;
+        73 + rows * 88
+    });
     let mut card = Canvas::new(WIDTH, stone_header + 470, VIOLET)?;
 
     speed_lines(&mut card.px, (894.0, 148.0), mix(INK, VIOLET, 0.42));
@@ -63,30 +65,32 @@ pub(super) fn standings(
         card.right(&score_label(*score), 1090.0, y + 52.0, 195.0, 45.0, LIGHT_GOLD);
     }
 
-    let squad_header = squad_header as f32;
-    section(&mut card, "SQUAD LEADERS", squad_header, GOLD);
-    if squads.is_empty() {
-        empty_row(&mut card, "No squad scores yet", (70.0, squad_header + 25.0), 1060.0);
-    }
-    for (index, (squad, score)) in squads.iter().take(SHOW).enumerate() {
-        let x = 70.0 + (index % 2) as f32 * 536.0;
-        let y = squad_header + 25.0 + (index / 2) as f32 * 88.0;
-        let rank = index + 1;
-        panel(&mut card.px, x, y, 524.0, 76.0, mix(PANEL, squad.colour, 0.18));
-        poly(
-            &mut card.px,
-            &[
-                (x + 4.0, y + 4.0),
-                (x + 84.0, y + 4.0),
-                (x + 68.0, y + 72.0),
-                (x + 4.0, y + 72.0),
-            ],
-            mix(squad.colour, PAPER, 0.43),
-            0.0,
-        );
-        card.center(&format!("#{rank}"), x + 39.0, y + 49.0, 65.0, 31.0, INK);
-        card.text(&squad.name, x + 96.0, y + 35.0, 405.0, 34.0, PAPER);
-        card.text(&score_label(*score), x + 96.0, y + 66.0, 270.0, 29.0, LIGHT_GOLD);
+    if let Some(squads) = squads {
+        let squad_header = squad_header as f32;
+        section(&mut card, "SQUAD LEADERS", squad_header, GOLD);
+        if squads.is_empty() {
+            empty_row(&mut card, "No squad scores yet", (70.0, squad_header + 25.0), 1060.0);
+        }
+        for (index, (squad, score)) in squads.iter().take(SHOW).enumerate() {
+            let x = 70.0 + (index % 2) as f32 * 536.0;
+            let y = squad_header + 25.0 + (index / 2) as f32 * 88.0;
+            let rank = index + 1;
+            panel(&mut card.px, x, y, 524.0, 76.0, mix(PANEL, squad.colour, 0.18));
+            poly(
+                &mut card.px,
+                &[
+                    (x + 4.0, y + 4.0),
+                    (x + 84.0, y + 4.0),
+                    (x + 68.0, y + 72.0),
+                    (x + 4.0, y + 72.0),
+                ],
+                mix(squad.colour, PAPER, 0.43),
+                0.0,
+            );
+            card.center(&format!("#{rank}"), x + 39.0, y + 49.0, 65.0, 31.0, INK);
+            card.text(&squad.name, x + 96.0, y + 35.0, 405.0, 34.0, PAPER);
+            card.text(&score_label(*score), x + 96.0, y + 66.0, 270.0, 29.0, LIGHT_GOLD);
+        }
     }
 
     let stone_header = stone_header as f32;
@@ -111,7 +115,7 @@ fn empty_row(card: &mut Canvas, label: &str, (x, y): (f32, f32), width: f32) {
 
 pub(super) fn finale(
     solo: &[(Person, i64)],
-    squads: &[(SquadBadge, i64)],
+    squads: Option<&[(SquadBadge, i64)]>,
     titles: &[(String, Person)],
 ) -> Option<Vec<u8>> {
     let winner = solo.first().map(|(person, _)| person);
@@ -128,20 +132,36 @@ pub(super) fn finale(
 
     winner_ribbon(&mut card, winner, accent);
     section(&mut card, "FINAL STANDINGS", 627.0, accent);
-    card.text("SOLO", 74.0, 679.0, 484.0, 33.0, mix(accent, PAPER, 0.65));
-    card.text("TOP SQUAD", 610.0, 679.0, 484.0, 33.0, LIGHT_GOLD);
+    let (first_row, width) = if squads.is_some() {
+        card.text("SOLO", 74.0, 679.0, 484.0, 33.0, mix(accent, PAPER, 0.65));
+        (696.0, 524.0)
+    } else {
+        (663.0, 1060.0)
+    };
     if solo.is_empty() {
-        empty_row(&mut card, "No solo scores", (70.0, 696.0), 524.0);
+        empty_row(&mut card, "No solo scores", (70.0, first_row), width);
     }
     for (index, (person, score)) in solo.iter().take(3).enumerate() {
-        let y = 696.0 + index as f32 * 63.0;
+        let y = first_row + index as f32 * 63.0;
         let rank = index + 1;
-        panel(&mut card.px, 70.0, y, 524.0, 57.0, mix(PANEL, accent, 0.16));
+        panel(&mut card.px, 70.0, y, width, 57.0, mix(PANEL, accent, 0.16));
         card.center(&format!("#{rank}"), 107.0, y + 40.0, 55.0, 27.0, LIGHT_GOLD);
         card.avatar(person, 164.0, y + 28.0, 20.0, accent);
-        card.text(&person.name, 198.0, y + 40.0, 237.0, 32.0, PAPER);
-        card.right(&score_label(*score), 575.0, y + 40.0, 126.0, 32.0, LIGHT_GOLD);
+        card.text(&person.name, 198.0, y + 40.0, width - 287.0, 32.0, PAPER);
+        card.right(&score_label(*score), width + 51.0, y + 40.0, 126.0, 32.0, LIGHT_GOLD);
     }
+    if let Some(squads) = squads {
+        top_squads(&mut card, squads);
+    }
+
+    section(&mut card, "TITLES", 919.0, GOLD);
+    title_roll(&mut card, titles, accent);
+    frame(&mut card.px, mix(accent, GOLD, 0.35));
+    card.finish()
+}
+
+fn top_squads(card: &mut Canvas, squads: &[(SquadBadge, i64)]) {
+    card.text("TOP SQUAD", 610.0, 679.0, 484.0, 33.0, LIGHT_GOLD);
     if let Some((squad, score)) = squads.first() {
         let colour = squad.colour;
         panel(&mut card.px, 606.0, 696.0, 524.0, 85.0, mix(PANEL, colour, 0.25));
@@ -156,13 +176,8 @@ pub(super) fn finale(
             card.right(&score_label(*score), 1110.0, y + 27.0, 131.0, 29.0, LIGHT_GOLD);
         }
     } else {
-        empty_row(&mut card, "No squad scores", (606.0, 696.0), 524.0);
+        empty_row(card, "No squad scores", (606.0, 696.0), 524.0);
     }
-
-    section(&mut card, "TITLES", 919.0, GOLD);
-    title_roll(&mut card, titles, accent);
-    frame(&mut card.px, mix(accent, GOLD, 0.35));
-    card.finish()
 }
 
 fn section(card: &mut Canvas, label: &str, baseline: f32, accent: [u8; 3]) {

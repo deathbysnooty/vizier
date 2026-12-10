@@ -412,11 +412,12 @@ pub fn sections() -> Vec<Section> {
             id: "doomsday",
             title: "Doomsday",
             icon: "🛡️",
-            about: "The December event. Answer Stone riddles, fight Doom and climb the solo board. Members can also form squads after squads open.",
+            about: "The December event. Answer Stone riddles, fight Doom and climb the solo board.",
             settings: vec![
                 setting("VIZIER_DOOMSDAY", "Doomsday", "Run the event. Switching it off returns channels held by Doom.", Kind::Toggle, "off"),
                 setting("VIZIER_DOOMSDAY_START", "Event opens", "Solo play starts at this date and time (YYYY-MM-DD HH:MM in IST).", Kind::Text, "2026-12-10 19:30"),
                 setting("VIZIER_DOOMSDAY_RELEASE", "Release day", "When the release banner and Spoiler Shield begin (YYYY-MM-DD HH:MM in IST).", Kind::Text, "2026-12-18 00:00"),
+                setting("VIZIER_DOOMSDAY_SQUADS", "Enable squads", "Allow squads to form from the opening time below and enable squad scoring and bonuses.", Kind::Toggle, "off"),
                 setting("VIZIER_DOOMSDAY_SQUADS_AT", "Squads open", "When members can form squads (YYYY-MM-DD HH:MM in IST).", Kind::Text, "2026-12-19 20:00"),
                 setting("VIZIER_DOOMSDAY_SQUAD_SIZE", "Squad size", "Maximum members in a squad, including its owner.", number(1, 5, "members"), "5"),
                 setting("VIZIER_DOOMSDAY_FINAL", "Final Battle", "When the Final Battle starts (YYYY-MM-DD HH:MM in IST).", Kind::Text, "2026-12-31 23:00"),
@@ -436,7 +437,7 @@ pub fn sections() -> Vec<Section> {
                 setting("VIZIER_DOOMSDAY_MARVEL_WEEK_END", "Marvel week closes", "When the Marvel round mix ends (YYYY-MM-DD HH:MM in IST).", Kind::Text, "2026-12-22 00:00"),
             ],
             commands: vec![
-                command("doomsday", EVERYONE, "/doomsday", "Open your Doomsday card, standings, rules and squad controls."),
+                command("doomsday", EVERYONE, "/doomsday", "Open your Doomsday card, standings and rules."),
             ],
         },
         Section {
