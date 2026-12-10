@@ -162,6 +162,7 @@ mod quote;
 mod quote_card;
 mod biski;
 mod biski_card;
+mod doomsday;
 mod dragme;
 mod stats;
 
