@@ -141,6 +141,16 @@ pub(super) fn attach_message(conn: &Connection, id: i64, message_id: u64) -> Res
     Ok(())
 }
 
+/// Point an open raid at a re-posted card. False if the raid is no longer open
+/// or its card is not `old` any more.
+pub(super) fn move_message(conn: &Connection, id: i64, old: u64, new: u64) -> Result<bool> {
+    let n = conn.execute(
+        "UPDATE dd_raids SET message_id = ?3 WHERE id = ?1 AND message_id = ?2 AND state = 'open'",
+        params![id, old as i64, new as i64],
+    )?;
+    Ok(n == 1)
+}
+
 pub(super) fn close_open(conn: &Connection, id: i64, now: i64, cancel: bool) -> Result<()> {
     conn.execute(
         "UPDATE dd_raids
@@ -165,7 +175,7 @@ pub(super) fn mark_reported(conn: &Connection, id: i64) -> Result<()> {
 
 pub(super) fn max_hp(active: usize, final_battle: bool) -> i64 {
     let active = i64::try_from(active).unwrap_or(i64::MAX);
-    let regular = active.saturating_mul(65).saturating_add(140);
+    let regular = active.saturating_mul(200).saturating_add(300);
     if final_battle {
         regular.saturating_mul(16).max(8_000)
     } else {
@@ -546,9 +556,21 @@ mod tests {
     }
 
     #[test]
+    fn a_bumped_card_moves_only_from_the_current_open_card() {
+        let conn = crate::channels::discord::doomsday::memory();
+        let raid = reserve(&conn, planned_raid(START, 1_000, false)).unwrap().unwrap().id;
+        attach_message(&conn, raid, 10).unwrap();
+        assert!(!move_message(&conn, raid, 99, 11).unwrap());
+        assert!(move_message(&conn, raid, 10, 11).unwrap());
+        assert_eq!(get(&conn, raid).unwrap().unwrap().message_id, Some(11));
+        close_open(&conn, raid, START + 400, false).unwrap();
+        assert!(!move_message(&conn, raid, 11, 12).unwrap());
+    }
+
+    #[test]
     fn hp_scales_from_quiet_to_busy_and_final_raises_the_stakes() {
         let quiet = max_hp(0, false);
-        assert!(quiet > 0 && quiet <= 154);
+        assert_eq!(quiet, 300);
         assert!(max_hp(1, false) > quiet);
         assert!(max_hp(20, false) > max_hp(10, false));
         assert!(max_hp(20, true) >= 10 * max_hp(20, false));

@@ -41,6 +41,14 @@ const CARD_INTERVAL: Duration = Duration::from_secs(3);
 const DISCORD_WAIT: Duration = Duration::from_secs(12);
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 const AVATAR_WAIT: Duration = Duration::from_secs(2);
+/// A busy chat pushes the raid card up out of sight. Once this many messages sit
+/// under it, the card is posted again at the bottom and the old one deleted.
+const BUMP_AFTER: u8 = 8;
+/// How often the channel is checked for that, per raid.
+const BUMP_CHECK: Duration = Duration::from_secs(8);
+/// When each open raid's channel was last checked for a bump.
+static BUMP_CHECKED: LazyLock<parking_lot::Mutex<HashMap<i64, std::time::Instant>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
 
 static RUNTIME: LazyLock<Mutex<Runtime>> = LazyLock::new(|| Mutex::new(Runtime::default()));
 
@@ -483,6 +491,9 @@ async fn watch_once(ctx: &Context, runtime: &mut Runtime, id: i64) -> anyhow::Re
         }
     };
     if let Some(raid) = open {
+        if bump_if_buried(ctx, runtime, &raid).await? {
+            return Ok(true);
+        }
         update_live(ctx, runtime, &raid).await?;
         return Ok(true);
     }
@@ -510,6 +521,57 @@ async fn report_pending(ctx: &Context, runtime: &mut Runtime, event: Phase) -> a
         }
     }
     Ok(())
+}
+
+/// Re-post the raid card at the bottom of the channel when chat has buried it,
+/// so the buttons stay in reach. Returns true when it moved the card.
+async fn bump_if_buried(ctx: &Context, runtime: &mut Runtime, raid: &Raid) -> anyhow::Result<bool> {
+    let Some(old) = raid.message_id else { return Ok(false) };
+    {
+        let mut checked = BUMP_CHECKED.lock();
+        let now = std::time::Instant::now();
+        if checked.get(&raid.id).is_some_and(|at| now.duration_since(*at) < BUMP_CHECK) {
+            return Ok(false);
+        }
+        checked.insert(raid.id, now);
+    }
+    let channel = ChannelId::new(raid.channel_id);
+    let under = discord(channel.messages(&ctx.http, GetMessages::new().after(MessageId::new(old)).limit(BUMP_AFTER))).await?;
+    if under.len() < usize::from(BUMP_AFTER) {
+        return Ok(false);
+    }
+    let Some(db) = db() else { return Ok(false) };
+    let (current, top) = {
+        let conn = db.lock();
+        let Some(current) = store::get(&conn, raid.id)?.filter(|r| r.state == RaidState::Open) else {
+            return Ok(false);
+        };
+        let top = store::top(&conn, raid.id)?;
+        (current, top)
+    };
+    let people = runtime.people(ctx, current.id, &top).await;
+    let png = live_art(&current, people).await;
+    let mut caption = live_caption(&current);
+    if png.is_none() {
+        caption.push_str(&top_caption(&top));
+    }
+    let mut message = CreateMessage::new()
+        .content(caption)
+        .allowed_mentions(CreateAllowedMentions::new())
+        .components(vec![buttons(current.id)]);
+    if let Some(png) = png {
+        message = message.add_file(CreateAttachment::bytes(png, "doom-raid.png"));
+    }
+    let posted = discord(channel.send_message(&ctx.http, message)).await?;
+    let moved = store::move_message(&db.lock(), current.id, old, posted.id.get())?;
+    if !moved {
+        // The raid closed or moved meanwhile: take the new copy down again.
+        let _ = discord(channel.delete_message(&ctx.http, posted.id)).await;
+        return Ok(false);
+    }
+    let _ = discord(channel.delete_message(&ctx.http, MessageId::new(old))).await;
+    runtime.remember_card(current.id, Some(CardView::Live(current.hp)));
+    Ok(true)
 }
 
 async fn update_live(ctx: &Context, runtime: &mut Runtime, raid: &Raid) -> anyhow::Result<()> {

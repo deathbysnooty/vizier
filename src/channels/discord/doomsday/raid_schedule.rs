@@ -32,7 +32,7 @@ pub(super) fn seed(conn: &Connection) -> rusqlite::Result<u64> {
 }
 
 pub(super) fn raid_mins() -> i64 {
-    control::number("VIZIER_DOOMSDAY_RAID_MINS", 6).clamp(1, 60) as i64
+    control::number("VIZIER_DOOMSDAY_RAID_MINS", 4).clamp(1, 60) as i64
 }
 
 pub(super) fn due_slot(now: i64, start: i64, final_at: i64, guild: u64, seed: u64) -> Option<Slot> {
