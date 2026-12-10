@@ -9,8 +9,8 @@
 //! * `doodles.bin` — the drawings themselves, one byte per coordinate, in the
 //!   `QDPACK1` format `drawbank/GUIDE.md` sets out.
 //!
-//! Every drawing is a real one, by a real person, out of Google's Quick, Draw!
-//! dataset — which is why [`ATTRIBUTION`] goes wherever the doodles do.
+//! Every drawing comes from Google's Quick, Draw! dataset. Marvel week rounds
+//! instead use a short text clue and a second clue for the hint.
 //!
 //! A guess is judged on a plain form of itself: lower case with everything that
 //! isn't a letter or a digit thrown away, so "Ice-Cream", "ice cream" and
@@ -42,6 +42,75 @@ const MAX_GUESS: usize = 64;
 pub const ATTRIBUTION: &str = "Doodles from Google's Quick, Draw! dataset (https://quickdraw.withgoogle.com/data), used under CC BY 4.0.";
 
 static BANK: OnceLock<Bank> = OnceLock::new();
+
+#[derive(Debug)]
+pub struct Prompt {
+    answer: &'static str,
+    aliases: &'static [&'static str],
+    pub clue: &'static str,
+    pub hint: &'static str,
+}
+
+const fn prompt(answer: &'static str, aliases: &'static [&'static str], clue: &'static str, hint: &'static str) -> Prompt {
+    Prompt { answer, aliases, clue, hint }
+}
+
+// These clues cover familiar characters, places and objects from earlier
+// Marvel stories. Each round is playable with words alone.
+const MARVEL_PROMPTS: &[Prompt] = &[
+    prompt("Spider-Man", &["Peter Parker", "Spidey"], "Which Queens hero swings through New York on webs?", "A radioactive spider gave him his powers."),
+    prompt("Iron Man", &["Tony Stark"], "Which Avenger builds a high-tech suit powered by an arc reactor?", "He runs Stark Industries."),
+    prompt("Captain America", &["Steve Rogers", "Cap"], "Which hero took the super-soldier serum during World War II?", "His shield has a star at its centre."),
+    prompt("Black Widow", &["Natasha Romanoff", "Natasha Romanov"], "Which Avenger trained as a spy in the Red Room alongside Yelena?", "She uses wrist weapons called Widow's Bite."),
+    prompt("Hawkeye", &["Clint Barton"], "Which founding Avenger in the MCU brings trick arrows to the fight?", "Kate Bishop trains with him."),
+    prompt("Thor", &[], "Which Asgardian can summon thunder and wields Mjolnir?", "Loki is his brother."),
+    prompt("Hulk", &["The Hulk", "Bruce Banner"], "Which Avenger turns green after a gamma radiation experiment?", "Bruce Banner is the scientist behind the big guy."),
+    prompt("Black Panther", &["T'Challa", "Tchalla"], "What is T'Challa's superhero title in Wakanda?", "His suit is made with vibranium and has claws."),
+    prompt("Doctor Strange", &["Dr Strange", "Stephen Strange"], "Which former surgeon casts spells from the Sanctum Sanctorum?", "His cloak can move on its own."),
+    prompt("Scarlet Witch", &["Wanda Maximoff", "Wanda"], "What is Wanda Maximoff's title as a user of chaos magic?", "Two words. One is a shade of red."),
+    prompt("Vision", &[], "Which Avenger has the Mind Stone in his forehead?", "This hero is a synthezoid who can phase through walls."),
+    prompt("Ant-Man", &["Scott Lang"], "Which hero shrinks with Pym Particles and rides ants into action?", "Scott Lang wears the suit after Hank Pym."),
+    prompt("Wasp", &["The Wasp", "Hope van Dyne"], "Which partner of Scott Lang uses a shrinking suit with wings?", "Hank Pym is her father."),
+    prompt("Captain Marvel", &["Carol Danvers"], "Which former Air Force pilot has photon powers and a cat named Goose?", "She once flew alongside Maria Rambeau."),
+    prompt("Ms. Marvel", &["Kamala Khan", "Kamala"], "Which Jersey City teen teams up with her idol Carol Danvers?", "She uses hard light to make platforms and giant fists."),
+    prompt("Shang-Chi", &["Xu Shang-Chi"], "Which hero is the son of Wenwu, leader of the Ten Rings?", "He grew up training in martial arts."),
+    prompt("Moon Knight", &["Marc Spector", "Steven Grant"], "Which caped hero serves the Egyptian moon god Khonshu?", "His white hood and crescent blades match his theme."),
+    prompt("She-Hulk", &["Jennifer Walters", "Jen Walters"], "Which lawyer can turn into a green superhero?", "Bruce Banner is her cousin."),
+    prompt("Daredevil", &["Matt Murdock"], "Which blind lawyer patrols Hell's Kitchen at night?", "His costume has small horns."),
+    prompt("Deadpool", &["Wade Wilson", "Merc with a Mouth"], "Which merc talks to the audience from behind a red mask?", "He fights with katanas and heals fast."),
+    prompt("Wolverine", &["Logan", "James Howlett"], "Which X-Man has retractable adamantium claws?", "He's Canadian and can heal from almost any injury."),
+    prompt("Storm", &["Ororo Munroe", "Ororo"], "Which X-Man can control the weather?", "She can fly by riding the winds she creates."),
+    prompt("Cyclops", &["Scott Summers"], "Which X-Man wears a visor to control his optic blasts?", "He was among the original five X-Men."),
+    prompt("Mystique", &["Raven Darkholme", "Raven"], "Which blue mutant can copy another person's appearance?", "Even her voice can change to match her disguise."),
+    prompt("Magneto", &["Erik Lehnsherr", "Max Eisenhardt"], "Which mutant can bend metal and reshape magnetic fields?", "He wears a helmet to block telepaths."),
+    prompt("Professor X", &["Charles Xavier", "Professor Xavier"], "Which telepath founded a school for gifted youngsters?", "He uses Cerebro to find mutants."),
+    prompt("Jean Grey", &["Phoenix", "Marvel Girl"], "Which original X-Man is closely linked with the Phoenix Force?", "She has both telepathy and telekinesis."),
+    prompt("Gambit", &["Remy LeBeau"], "Which Cajun mutant charges playing cards until they explode?", "He also fights with a long staff."),
+    prompt("Rocket Raccoon", &["Rocket"], "Which genetically altered Guardian builds weapons and hangs out with Groot?", "His name is also a word for a spacecraft."),
+    prompt("Groot", &[], "Which Guardian is a walking tree with a very short vocabulary?", "His closest friend is Rocket."),
+    prompt("Star-Lord", &["Peter Quill"], "Which Guardian brings a mixtape from Earth into space?", "He grew up with Yondu and the Ravagers."),
+    prompt("Gamora", &[], "Which green Guardian was raised by Thanos alongside Nebula?", "Peter Quill has a crush on her."),
+    prompt("Drax", &["Drax the Destroyer", "The Destroyer"], "Which Guardian takes jokes literally and fights with two knives?", "Dave Bautista plays him in the MCU."),
+    prompt("Nebula", &[], "Which blue former assassin has cybernetic parts and calls Gamora her sister?", "Her name is also a cloud of dust and gas in space."),
+    prompt("Loki", &[], "Who is Thor's trickster brother and the God of Mischief?", "He often makes illusions to fool his enemies."),
+    prompt("Thanos", &["Mad Titan", "The Mad Titan"], "Which villain collects the Infinity Stones for his gauntlet?", "The gauntlet he wears is gold."),
+    prompt("Hela", &["Goddess of Death"], "Who is Thor and Loki's older sister in Thor: Ragnarok?", "She's the Asgardian Goddess of Death."),
+    prompt("Ultron", &[], "Which Avengers villain is an artificial intelligence that copies itself across robots?", "His name is in the title of the second Avengers film."),
+    prompt("Killmonger", &["Erik Killmonger", "Erik Stevens", "N'Jadaka"], "Which rival challenges T'Challa for the Wakandan throne in the first Black Panther film?", "He wears a suit with golden details."),
+    prompt("Doctor Doom", &["Dr Doom", "Doom", "Victor von Doom"], "Which masked ruler of Latveria rivals Reed Richards?", "He wears a metal mask and often dresses in green."),
+    prompt("Silver Surfer", &[], "Which herald of Galactus travels through space on a board?", "Their title names a shiny metal."),
+    prompt("Invisible Woman", &["Sue Storm", "Susan Storm", "Sue Richards"], "Which member of the Fantastic Four turns unseen and creates force fields?", "Her brother is Johnny Storm."),
+    prompt("Human Torch", &["The Human Torch", "Johnny Storm"], "Which member of the Fantastic Four can burst into flames and fly?", "Sue Storm is his sister."),
+    prompt("The Thing", &["Thing", "Ben Grimm"], "Which member of the Fantastic Four has rocky orange skin?", "His catchphrase is about clobbering."),
+    prompt("Mister Fantastic", &["Mr Fantastic", "Reed Richards"], "Which member of the Fantastic Four can stretch his body?", "He's the team's elastic scientist."),
+    prompt("Galactus", &["Devourer of Worlds"], "Which cosmic being feeds on planets?", "The Silver Surfer has worked as his herald."),
+    prompt("Winter Soldier", &["The Winter Soldier", "Bucky Barnes", "Bucky"], "What code name does Hydra give Steve Rogers' friend Bucky?", "He returns with a metal arm."),
+    prompt("Wakanda", &[], "Which fictional nation has a vast supply of vibranium?", "T'Challa rules it."),
+    prompt("Asgard", &[], "Which realm is home to Thor and Odin?", "The Bifrost connects it to other realms."),
+    prompt("Tesseract", &["The Tesseract", "Cosmic Cube"], "Which blue cube holds the Space Stone in the MCU?", "Loki steals it in the first Avengers movie."),
+    prompt("Mjolnir", &["Mjölnir", "Thor's hammer"], "What is the name of the hammer only those deemed worthy can lift?", "Before Stormbreaker, this was Thor's signature weapon."),
+    prompt("Vibranium", &[], "What rare metal helps power Wakandan technology?", "Captain America's shield in the MCU is made from it."),
+];
 
 /// One stroke of a drawing: pen down, a line through every point, pen up. A
 /// stroke of one point is a dot somebody meant to make - an eye, a freckle -
@@ -94,6 +163,8 @@ pub struct Word {
     pub word: String,
     /// Every spelling that counts, the canonical one first.
     pub answers: Vec<String>,
+    /// The text clue and hint for a Marvel round.
+    pub prompt: Option<&'static Prompt>,
     /// Those spellings in their plain form, which is what a guess is compared
     /// against.
     keys: Vec<String>,
@@ -163,9 +234,21 @@ impl Bank {
             if keys.is_empty() || starts.is_empty() {
                 continue;
             }
-            words.push(Word { word: entry.word, answers: entry.answers, keys, starts });
+            words.push(Word { word: entry.word, answers: entry.answers, prompt: None, keys, starts });
         }
         Ok(Bank { pack, words })
+    }
+
+    fn add_marvel_prompts(&mut self) {
+        let mut seen: HashSet<String> = self.words.iter().map(Word::key).collect();
+        self.words.extend(MARVEL_PROMPTS.iter().filter_map(|prompt| {
+            if !seen.insert(plain(prompt.answer)) {
+                return None;
+            }
+            let answers: Vec<String> = std::iter::once(prompt.answer).chain(prompt.aliases.iter().copied()).map(str::to_owned).collect();
+            let keys = answers.iter().map(|answer| plain(answer)).collect();
+            Some(Word { word: prompt.answer.to_owned(), answers, prompt: Some(prompt), keys, starts: Vec::new() })
+        }));
     }
 
     pub fn word_count(&self) -> usize {
@@ -202,15 +285,19 @@ impl Bank {
         read_doodle(&self.pack, start).map(|(strokes, _)| strokes)
     }
 
-    /// A word to draw: one that hasn't been up lately. When every word has been
-    /// used the fortnight starts over rather than the channel sitting empty.
-    pub fn pick(&self, used: &HashSet<String>, rng: &mut Rng) -> Option<usize> {
-        if self.words.is_empty() {
+    /// A fresh word from the ordinary doodles or the Marvel prompts. Each pool
+    /// starts over once every word in it has been used.
+    pub fn pick(&self, used: &HashSet<String>, rng: &mut Rng, prefer_marvel: bool) -> Option<usize> {
+        let marvel_start = self.words.partition_point(|word| word.prompt.is_none());
+        let pool = if prefer_marvel && marvel_start < self.words.len() { marvel_start..self.words.len() } else { 0..marvel_start };
+        if pool.is_empty() {
             return None;
         }
-        let start = rng.below(self.words.len());
-        let fresh = (0..self.words.len()).map(|step| (start + step) % self.words.len()).find(|i| !used.contains(&self.words[*i].key()));
-        Some(fresh.unwrap_or(start))
+        let start = rng.below(pool.len());
+        let fresh = (0..pool.len())
+            .map(|step| pool.start + (start + step) % pool.len())
+            .find(|i| !used.contains(&self.words[*i].key()));
+        Some(fresh.unwrap_or(pool.start + start))
     }
 
     /// A drawing of that word nobody has been shown lately. The same picture
@@ -244,7 +331,7 @@ impl Bank {
             .words
             .iter()
             .enumerate()
-            .any(|(i, other)| i != word && other.keys.iter().any(|key| levenshtein(&guess, key) <= near))
+            .any(|(i, other)| i != word && mine.prompt.is_some() == other.prompt.is_some() && other.keys.iter().any(|key| levenshtein(&guess, key) <= near))
     }
 }
 
@@ -308,10 +395,11 @@ fn read_doodle(pack: &[u8], at: usize) -> Option<(Doodle, usize)> {
 pub fn load(dir: &Path) -> anyhow::Result<Bank> {
     let manifest = std::fs::read_to_string(dir.join("words.json")).map_err(|err| anyhow::anyhow!("{}: {}", dir.join("words.json").display(), err))?;
     let pack = std::fs::read(dir.join("doodles.bin")).map_err(|err| anyhow::anyhow!("{}: {}", dir.join("doodles.bin").display(), err))?;
-    let bank = Bank::from_parts(&manifest, pack)?;
+    let mut bank = Bank::from_parts(&manifest, pack)?;
     if bank.is_empty() {
         anyhow::bail!("{} has no words in it", dir.join("words.json").display());
     }
+    bank.add_marvel_prompts();
     Ok(bank)
 }
 
@@ -487,11 +575,11 @@ pub mod tests {
         let mut rng = Rng::seeded(5);
         let used: HashSet<String> = ["guitar", "policecar", "mouse", "house"].iter().map(|w| w.to_string()).collect();
         for _ in 0..10 {
-            assert_eq!(bank.pick(&used, &mut rng), bank.find("icecream"), "the only word not up lately");
+            assert_eq!(bank.pick(&used, &mut rng, false), bank.find("icecream"), "the only word not up lately");
         }
         // Once every word has been drawn the fortnight starts over.
         let all: HashSet<String> = (0..bank.word_count()).map(|i| bank.word(i).expect("a word").key()).collect();
-        assert!(bank.pick(&all, &mut rng).is_some());
+        assert!(bank.pick(&all, &mut rng, false).is_some());
         // The same drawing of a word is never shown twice inside the window.
         let guitar = bank.find("guitar").expect("the guitar");
         let seen: HashSet<i64> = HashSet::from([0, 2]);
@@ -499,7 +587,39 @@ pub mod tests {
             assert_eq!(bank.pick_doodle(guitar, &seen, &mut rng), Some(1));
         }
         assert!(bank.pick_doodle(guitar, &HashSet::from([0, 1, 2]), &mut rng).is_some(), "and then starts over");
-        assert_eq!(Bank::default().pick(&HashSet::new(), &mut rng), None);
+        assert_eq!(Bank::default().pick(&HashSet::new(), &mut rng, false), None);
+    }
+
+    #[test]
+    fn doomsday_marvel_pick_uses_text_prompts_only_when_preferred() {
+        let mut bank = fixture();
+        let doodle_count = bank.doodle_count();
+        let ordinary_count = bank.word_count();
+        bank.add_marvel_prompts();
+        assert!(bank.word_count() - ordinary_count >= 40);
+        assert_eq!(bank.doodle_count(), doodle_count);
+
+        let mut rng = Rng::seeded(42);
+        let mut used = HashSet::new();
+        for _ in MARVEL_PROMPTS {
+            let index = bank.pick(&used, &mut rng, true).expect("Marvel round");
+            let word = bank.word(index).expect("word");
+            let prompt = word.prompt.expect("Marvel prompt");
+            assert!(!prompt.clue.is_empty() && !prompt.hint.is_empty(), "{}", word.word);
+            assert!(used.insert(word.key()), "{} came up again too soon", word.word);
+            assert_eq!(bank.pick_doodle(index, &HashSet::new(), &mut rng), None);
+            for answer in &word.answers {
+                assert!(bank.wins(index, answer), "{answer} should answer {}", word.word);
+            }
+        }
+
+        let index = bank.pick(&used, &mut rng, false).expect("ordinary round");
+        assert!(bank.word(index).is_some_and(|word| word.prompt.is_none() && word.doodles() > 0));
+        let guitar = bank.find("guitar").expect("ordinary word");
+        assert!(bank.wins(guitar, "gitar"), "ordinary typo allowance survives");
+        let spider = bank.find("spiderman").expect("Marvel word");
+        assert!(bank.wins(spider, "Peter Parker!"));
+        assert!(!bank.wins(spider, "Peter"));
     }
 
     #[test]
@@ -530,7 +650,7 @@ pub mod tests {
         let mut rng = Rng::seeded(2026);
         let mut seen = HashSet::new();
         for _ in 0..200 {
-            let word = bank.pick(&seen, &mut rng).expect("a word");
+            let word = bank.pick(&seen, &mut rng, false).expect("a word");
             let entry = bank.word(word).expect("a word");
             assert!(bank.wins(word, &entry.word), "{} doesn't answer its own drawing", entry.word);
             assert!(entry.doodles() > 1, "{} has nothing to show for a hint", entry.word);

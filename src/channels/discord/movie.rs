@@ -1093,12 +1093,13 @@ async fn post_round(ctx: &Context, channel: u64, match_id: i64) -> Option<store:
     let now = Utc::now().timestamp();
     let db = store::db()?;
     let pool = with_db(|c| store::get_match(c, match_id)).flatten().map(|m| m.pool).unwrap_or_default();
+    let prefer_marvel = super::doomsday::spoiler::prefer_marvel();
     let row = {
         let conn = db.lock();
         let since = now - no_repeat_days() * 86_400;
         let mut rng = Rng::fresh();
         let used = store::movies_since(&conn, since);
-        let which = bank.pick_in(pool, &used, hindi_share(), modern_share(), &mut rng)?;
+        let which = bank.pick_for_round(pool, &used, hindi_share(), modern_share(), prefer_marvel, &mut rng)?;
         let film = bank.movie(which)?;
         let key = film.key();
         // Not only a film nobody has had lately, but a clue nobody has seen:

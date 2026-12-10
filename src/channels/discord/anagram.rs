@@ -466,7 +466,7 @@ pub enum Typed {
 /// Reads a message against the round that is up. Wrong guesses and chatter come
 /// back the same way — [`Typed::Nothing`] — because the channel is a social one
 /// and only a right answer is ever answered.
-pub fn read_message(text: &str, letters: &str, bank: &Bank) -> Typed {
+pub fn read_message(text: &str, puzzle: &str, letters: &str, bank: &Bank) -> Typed {
     let trimmed = text.trim();
     if trimmed.eq_ignore_ascii_case(HINT_WORD) {
         return Typed::Hint;
@@ -475,7 +475,7 @@ pub fn read_message(text: &str, letters: &str, bank: &Bank) -> Typed {
         return Typed::Skip;
     }
     match words::tidy(trimmed) {
-        Some(word) if bank.accepts(letters, &word) => Typed::Answer(word),
+        Some(word) if bank.accepts_for_puzzle(puzzle, letters, &word) => Typed::Answer(word),
         _ => Typed::Nothing,
     }
 }
@@ -706,9 +706,13 @@ fn live_of(row: &store::Row, now: i64) -> Live {
 }
 
 fn card_embed(row: &store::Row, now: i64) -> CreateEmbed {
+    let mut description = card_text(&live_of(row, now));
+    if words::bank().is_some_and(|bank| bank.is_marvel_puzzle(&row.word)) {
+        description.push_str("\n-# Marvel week · names count too");
+    }
     CreateEmbed::new()
         .title(card_title(row.id))
-        .description(card_text(&live_of(row, now)))
+        .description(description)
         .colour(COLOUR)
         .footer(CreateEmbedFooter::new(CARD_FOOTER))
 }
@@ -800,7 +804,7 @@ async fn post_round(ctx: &Context, channel: u64) -> Option<store::Row> {
         let conn = db.lock();
         let used = store::letters_since(&conn, now - no_repeat_days() * 86_400);
         let mut rng = Rng::fresh();
-        let (word, scramble) = bank.pick_scrambled(&used, &mut rng)?;
+        let (word, scramble) = bank.pick_scrambled(&used, &mut rng, super::doomsday::spoiler::prefer_marvel())?;
         let points = points_for_length(word.chars().count(), length_points());
         match store::add_round(&conn, &word, &words::key(&word), &scramble, points, channel, now) {
             Ok(row) => row,
@@ -1189,7 +1193,7 @@ pub async fn on_message(ctx: &Context, msg: &Message) {
     }
     let Some(bank) = words::bank() else { return };
     let Some(row) = live_row().filter(|r| r.status == Status::Open) else { return };
-    match read_message(&msg.content, &row.letters, bank) {
+    match read_message(&msg.content, &row.word, &row.letters, bank) {
         Typed::Hint => hint_asked(ctx, msg, &row, channel).await,
         Typed::Skip => skip_asked(ctx, msg, &row, channel).await,
         Typed::Answer(word) => answered(ctx, msg, &row, &word).await,
@@ -1556,20 +1560,29 @@ mod tests {
     fn only_a_word_that_uses_every_letter_is_even_looked_at() {
         let bank = fixture();
         let letters = words::key("beast");
-        assert_eq!(read_message("bates", &letters, &bank), Typed::Answer("bates".into()));
-        assert_eq!(read_message("  BEAST! ", &letters, &bank), Typed::Answer("beast".into()), "case and punctuation are forgiven");
+        assert_eq!(read_message("bates", "beast", &letters, &bank), Typed::Answer("bates".into()));
+        assert_eq!(read_message("  BEAST! ", "beast", &letters, &bank), Typed::Answer("beast".into()), "case and punctuation are forgiven");
         // Wrong letters, too few, too many, not a word, not one word.
         for quiet in ["least", "beat", "beasts", "abest", "is it beast", "lol", "", "🎉"] {
-            assert_eq!(read_message(quiet, &letters, &bank), Typed::Nothing, "{:?} must be ignored in silence", quiet);
+            assert_eq!(read_message(quiet, "beast", &letters, &bank), Typed::Nothing, "{:?} must be ignored in silence", quiet);
         }
         // A word from another round's letters is chatter here.
-        assert_eq!(read_message("silent", &letters, &bank), Typed::Nothing);
-        assert_eq!(read_message("silent", &words::key("listen"), &bank), Typed::Answer("silent".into()));
+        assert_eq!(read_message("silent", "beast", &letters, &bank), Typed::Nothing);
+        assert_eq!(read_message("silent", "listen", &words::key("listen"), &bank), Typed::Answer("silent".into()));
         // And the two words that steer a round, however they are typed.
-        assert_eq!(read_message("!hint", &letters, &bank), Typed::Hint);
-        assert_eq!(read_message(" !HINT ", &letters, &bank), Typed::Hint);
-        assert_eq!(read_message("!skip", &letters, &bank), Typed::Skip);
-        assert_eq!(read_message("!skipping ahead", &letters, &bank), Typed::Nothing);
+        assert_eq!(read_message("!hint", "beast", &letters, &bank), Typed::Hint);
+        assert_eq!(read_message(" !HINT ", "beast", &letters, &bank), Typed::Hint);
+        assert_eq!(read_message("!skip", "beast", &letters, &bank), Typed::Skip);
+        assert_eq!(read_message("!skipping ahead", "beast", &letters, &bank), Typed::Nothing);
+    }
+
+    #[test]
+    fn doomsday_marvel_anagram_takes_the_name_in_chat() {
+        let bank = fixture();
+        let letters = words::key("wakanda");
+        assert_eq!(read_message("  Wakanda! ", "wakanda", &letters, &bank), Typed::Answer("wakanda".into()));
+        assert_eq!(read_message("!hint", "wakanda", &letters, &bank), Typed::Hint);
+        assert_eq!(read_message("Wakanda", "wakanda", &words::key("beast"), &bank), Typed::Nothing);
     }
 
     #[test]
@@ -1579,8 +1592,8 @@ mod tests {
         let row = put(&conn, "beast", "tsabe", 1, 1_000);
         let letters = row.letters.clone();
         // Two people type at once; both messages read as answers.
-        assert_eq!(read_message("bates", &letters, &bank), Typed::Answer("bates".into()));
-        assert_eq!(read_message("beast", &letters, &bank), Typed::Answer("beast".into()));
+        assert_eq!(read_message("bates", "beast", &letters, &bank), Typed::Answer("bates".into()));
+        assert_eq!(read_message("beast", "beast", &letters, &bank), Typed::Answer("beast".into()));
         assert!(store::claim(&conn, row.id, 11, "bates", 1_030).unwrap());
         assert!(!store::claim(&conn, row.id, 22, "beast", 1_030).unwrap(), "the second one wins nothing");
         let after = store::get(&conn, row.id).unwrap();
@@ -1655,7 +1668,7 @@ mod tests {
         assert_eq!(used.len(), 3);
         let mut rng = Rng::seeded(11);
         for _ in 0..10 {
-            let (word, scramble) = bank.pick_scrambled(&used, &mut rng).expect("a round");
+            let (word, scramble) = bank.pick_scrambled(&used, &mut rng, false).expect("a round");
             assert_eq!(word, "teaching", "the only letters not used this month");
             assert_ne!(scramble, "teaching");
         }

@@ -272,6 +272,15 @@ pub fn ended_text(row: &store::Row, others: &[String]) -> String {
 /// What a hint says in the channel. It never names the thing, only its first
 /// letter - the second drawing is on the card itself.
 pub fn hint_text(row: &store::Row, by: u64, worth: i64) -> String {
+    if let Some(prompt) = marvel_prompt(row) {
+        return format!(
+            "💡 <@{by}> asked for a hint. Starts with **{}**. {}\n-# Round #{} is worth {} · `!skip` moves on.",
+            row.first_letter(),
+            prompt.hint,
+            row.id,
+            plural(worth, "point", "points")
+        );
+    }
     format!(
         "💡 <@{}> asked for the hint: round #{} gets a second drawing of the same thing, and it starts with **{}**. It is now worth **{}** — `!skip` moves on if it's still hopeless.",
         by,
@@ -334,10 +343,15 @@ pub fn mine_text(live: Option<&store::Row>, today: &[store::Tally], month: &[sto
     match live {
         Some(row) => {
             let worth = worth_after_hint(row.points, row.hinted());
-            lines.push(format!("**Round #{}** · worth **{}** · the drawing is below.", row.id, plural(worth, "point", "points")));
-            match row.hint_by {
-                Some(by) => lines.push(format!("💡 <@{}> had the hint: it starts with **{}**, and there are two drawings.", by, row.first_letter())),
-                None => lines.push("-# `!hint` in the channel adds a second drawing and gives away the first letter, once a round.".to_string()),
+            if let Some(prompt) = marvel_prompt(row) {
+                lines.push(format!("**Round #{}** · Marvel week · worth **{}**", row.id, plural(worth, "point", "points")));
+                lines.push(marvel_clues(row, prompt));
+            } else {
+                lines.push(format!("**Round #{}** · worth **{}** · the drawing is below.", row.id, plural(worth, "point", "points")));
+                match row.hint_by {
+                    Some(by) => lines.push(format!("💡 <@{}> had the hint: it starts with **{}**, and there are two drawings.", by, row.first_letter())),
+                    None => lines.push("-# `!hint` in the channel adds a second drawing and gives away the first letter, once a round.".to_string()),
+                }
             }
         }
         None => lines.push("No round is up right now — the next one is on its way.".to_string()),
@@ -648,13 +662,17 @@ fn live_of(row: &store::Row, now: i64) -> Live {
     }
 }
 
-fn card_embed(row: &store::Row, drawings: usize, now: i64) -> CreateEmbed {
-    CreateEmbed::new()
-        .title(card_title(row.id))
-        .description(card_text(&live_of(row, now)))
-        .colour(COLOUR)
-        .image(format!("attachment://{}", guess_draw::file_name(row.id, drawings)))
-        .footer(CreateEmbedFooter::new(CARD_FOOTER))
+fn marvel_prompt(row: &store::Row) -> Option<&'static bank::Prompt> {
+    let bank = bank::bank()?;
+    bank.word(bank.find(&row.word_key)?)?.prompt
+}
+
+fn marvel_clues(row: &store::Row, prompt: &bank::Prompt) -> String {
+    let mut clues = prompt.clue.to_string();
+    if row.hinted() {
+        clues.push_str(&format!("\n💡 Starts with **{}**. {}", row.first_letter(), prompt.hint));
+    }
+    clues
 }
 
 /// The picture for a round as it stands, with its file name.
@@ -665,10 +683,30 @@ async fn card_picture(row: &store::Row) -> Option<(CreateAttachment, usize)> {
     Some((CreateAttachment::bytes(png.to_vec(), guess_draw::file_name(row.id, drawings)), drawings))
 }
 
-/// Builds the message for a live round, picture and all.
-async fn card_message(row: &store::Row, now: i64) -> Option<CreateMessage> {
+async fn card_parts(row: &store::Row, now: i64) -> Option<(CreateEmbed, Option<CreateAttachment>)> {
+    let embed = CreateEmbed::new().title(card_title(row.id)).colour(COLOUR);
+    if let Some(prompt) = marvel_prompt(row) {
+        let worth = worth_after_hint(row.points, row.hinted());
+        let description = format!("# Marvel week\n{}\n-# Worth **{}** · type your guess", marvel_clues(row, prompt), plural(worth, "point", "points"));
+        let embed = embed.description(description).footer(CreateEmbedFooter::new("!hint for another clue · !skip once a hint is out"));
+        return Some((embed, None));
+    }
     let (picture, drawings) = card_picture(row).await?;
-    Some(CreateMessage::new().embed(card_embed(row, drawings, now)).allowed_mentions(CreateAllowedMentions::new()).add_file(picture))
+    let embed = embed
+        .description(card_text(&live_of(row, now)))
+        .image(format!("attachment://{}", guess_draw::file_name(row.id, drawings)))
+        .footer(CreateEmbedFooter::new(CARD_FOOTER));
+    Some((embed, Some(picture)))
+}
+
+/// Builds the message for a live round, with an attachment for doodle rounds.
+async fn card_message(row: &store::Row, now: i64) -> Option<CreateMessage> {
+    let (embed, picture) = card_parts(row, now).await?;
+    let message = CreateMessage::new().embed(embed).allowed_mentions(CreateAllowedMentions::new());
+    Some(match picture {
+        Some(picture) => message.add_file(picture),
+        None => message,
+    })
 }
 
 /// Posts a card and remembers it. `replace` takes the old card away;
@@ -754,12 +792,16 @@ async fn post_round(ctx: &Context, channel: u64) -> Option<store::Row> {
         let conn = db.lock();
         let since = now - no_repeat_days() * 86_400;
         let mut rng = Rng::fresh();
-        let word = bank.pick(&store::words_since(&conn, since), &mut rng)?;
+        let word = bank.pick(&store::words_since(&conn, since), &mut rng, super::doomsday::spoiler::prefer_marvel())?;
         let entry = bank.word(word)?;
         let key = entry.key();
         // Not only a word nobody has had lately, but a drawing of it nobody has
         // seen: the same picture twice is a round somebody simply remembers.
-        let doodle = bank.pick_doodle(word, &store::doodles_since(&conn, &key, since), &mut rng)? as i64;
+        let doodle = if entry.prompt.is_some() {
+            0
+        } else {
+            bank.pick_doodle(word, &store::doodles_since(&conn, &key, since), &mut rng)? as i64
+        };
         match store::add_round(&conn, &entry.word, &key, doodle, round_points(), channel, now) {
             Ok(row) => row,
             Err(err) => {
@@ -781,10 +823,15 @@ async fn post_round(ctx: &Context, channel: u64) -> Option<store::Row> {
 /// words and the drawing, so the old attachment goes with them.
 async fn edit_card(ctx: &Context, row: &store::Row, now: i64) {
     let Some((channel, message)) = SHARED.lock().card else { return };
-    let Some((picture, drawings)) = card_picture(row).await else { return };
+    let Some((embed, picture)) = card_parts(row, now).await else { return };
+    let attachments = EditAttachments::new();
+    let attachments = match picture {
+        Some(picture) => attachments.add(picture),
+        None => attachments,
+    };
     let edit = EditMessage::new()
-        .embed(card_embed(row, drawings, now))
-        .attachments(EditAttachments::new().add(picture))
+        .embed(embed)
+        .attachments(attachments)
         .allowed_mentions(CreateAllowedMentions::new());
     if let Err(err) = call(ChannelId::new(channel).edit_message(&ctx.http, MessageId::new(message), edit)).await {
         if is_gone(&err) {
@@ -1234,7 +1281,7 @@ pub async fn mine_command(ctx: &Context, command: &CommandInteraction) {
     let (today, month) = boards_now();
     let text = mine_text(live.as_ref(), &today, &month, command.user.id.get(), live_channel());
     let mut message = CreateInteractionResponseMessage::new().content(text).allowed_mentions(CreateAllowedMentions::new());
-    if let Some((picture, _)) = match live.as_ref().filter(|r| r.status == Status::Open) {
+    if let Some((picture, _)) = match live.as_ref().filter(|r| r.status == Status::Open && marvel_prompt(r).is_none()) {
         Some(row) => card_picture(row).await,
         None => None,
     } {
@@ -1551,7 +1598,7 @@ mod tests {
         assert_eq!(used.len(), 4);
         let mut rng = Rng::seeded(11);
         for _ in 0..10 {
-            let word = bank.pick(&used, &mut rng).expect("a word");
+            let word = bank.pick(&used, &mut rng, false).expect("a word");
             assert_eq!(bank.word(word).map(|w| w.word.as_str()), Some("ice cream"), "the only word not drawn lately");
         }
         // And within a word, a drawing that has already been up is held back -

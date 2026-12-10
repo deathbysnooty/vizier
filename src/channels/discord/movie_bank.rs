@@ -438,6 +438,9 @@ pub struct Movie {
     /// and not another kind.
     #[serde(default)]
     pub animated: bool,
+    /// Featured during Doomsday's Marvel week.
+    #[serde(default)]
+    marvel: bool,
     /// What the answer is in, when the industry does not say it: anime is
     /// neither Hindi nor English, and a card claiming otherwise misleads.
     #[serde(default)]
@@ -662,6 +665,26 @@ impl Bank {
         let same_industry = || order.iter().copied().find(|i| fresh(i) && self.movies[*i].industry == industry);
         let any_fresh = || order.iter().copied().find(fresh);
         exact.or_else(same_industry).or_else(any_fresh).or_else(|| order.first().copied())
+    }
+
+    /// A fresh featured film when requested, or the regular pick for this pool.
+    pub fn pick_for_round(&self, pool: Pool, used: &HashSet<String>, hindi: u64, modern: u64, prefer_marvel: bool, rng: &mut Rng) -> Option<usize> {
+        if prefer_marvel {
+            let featured = self.marvel_candidates(pool, used);
+            if let Some(index) = featured.get(rng.below(featured.len())) {
+                return Some(*index);
+            }
+        }
+        self.pick_in(pool, used, hindi, modern, rng)
+    }
+
+    fn marvel_candidates(&self, pool: Pool, used: &HashSet<String>) -> Vec<usize> {
+        self.movies
+            .iter()
+            .enumerate()
+            .filter(|(_, movie)| movie.marvel && pool.holds(movie) && !used.contains(&movie.key()))
+            .map(|(index, _)| index)
+            .collect()
     }
 
     /// How many titles a pool holds, for the buttons: a corner with nothing in
@@ -1162,6 +1185,38 @@ pub mod tests {
         if let Some(empty) = empty {
             assert!(bank.pick_in(empty, &HashSet::new(), 50, 65, &mut rng).is_some(), "an empty corner left no film");
         }
+    }
+
+    #[test]
+    fn doomsday_marvel_films_play_without_stills_and_respect_the_pool() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("moviebank");
+        let bank = load(&dir).expect("shipped film bank");
+        let fresh = HashSet::new();
+        let featured = bank.marvel_candidates(Pool::Mix, &fresh);
+        assert!(featured.len() >= 40);
+        for &index in &featured {
+            let movie = bank.movie(index).expect("featured film");
+            assert_eq!(movie.kind, Kind::Film);
+            assert_eq!(movie.kinds(), [Clue::Tags, Clue::Hint], "{}", movie.title);
+            assert_eq!(bank.find(&movie.key()), Some(index), "{}", movie.title);
+            assert!(bank.wins(index, &movie.title));
+        }
+
+        let mut rng = Rng::seeded(42);
+        let mut pick = |pool, used: &HashSet<String>, prefer_marvel| {
+            let index = bank.pick_for_round(pool, used, 100, 100, prefer_marvel, &mut rng).expect("a film");
+            bank.movie(index).expect("film chosen")
+        };
+        assert!(!pick(Pool::Mix, &fresh, false).marvel);
+        assert!(pick(Pool::Mix, &fresh, true).marvel);
+        let english = pick(Pool::EnglishFilms, &fresh, true);
+        assert!(english.marvel && Pool::EnglishFilms.holds(english));
+        let animation = pick(Pool::Animation, &fresh, true);
+        assert!(animation.marvel && animation.animated);
+        assert!(Pool::HindiFilms.holds(pick(Pool::HindiFilms, &fresh, true)));
+
+        let recents = featured.iter().map(|&index| bank.movies[index].key()).collect();
+        assert!(!pick(Pool::Mix, &recents, true).marvel);
     }
 
     /// The shipped bank when it is there - it is data, kept beside the code
