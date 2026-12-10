@@ -2492,6 +2492,9 @@ impl EventHandler for Handler {
 
         // Reply modal submitted: send it back the way it came.
         if let Interaction::Modal(ref modal) = interaction {
+            if modal.data.custom_id == doomsday::stones::ANSWER_FORM {
+                return doomsday::stones::on_modal(&ctx, modal).await;
+            }
             if modal.data.custom_id.starts_with("dd:squad:form:") {
                 return doomsday::entry::on_modal(&ctx, modal).await;
             }

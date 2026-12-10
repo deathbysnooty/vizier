@@ -9,15 +9,25 @@ use rand::seq::{IndexedRandom, IteratorRandom, SliceRandom};
 use rand::{Rng, RngExt};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serenity::all::{
-    ChannelId, ChannelType, ComponentInteraction, Context, CreateActionRow, CreateAllowedMentions,
-    CreateAttachment, CreateButton, CreateMessage, EditInteractionResponse, EditMessage, Guild,
-    GuildChannel, GuildId, Message, MessageId, Nonce, PermissionOverwriteType, Permissions, UserId,
+    ActionRowComponent, ButtonStyle, ChannelId, ChannelType, ComponentInteraction, Context,
+    CreateActionRow, CreateAllowedMentions, CreateAttachment, CreateButton, CreateInputText,
+    CreateInteractionResponse, CreateInteractionResponseMessage, CreateMessage, CreateModal,
+    EditInteractionResponse, EditMessage, Guild, GuildChannel, GuildId, InputTextStyle, Message,
+    MessageId, ModalInteraction, Nonce, PermissionOverwriteType, Permissions, UserId,
 };
 
 use super::super::{allowed_channels, control, frog_answer, house, msglog, points, stats, weekly};
 use super::{Joker, Phase, Stone, art, cards, entry, raid, score, squad, squads_enabled};
 
 const PREFIX: &str = "dd:stone:";
+/// The "Answer" button on drops and Clashes, and the box it opens (owner,
+/// 11 Dec: answer in a box instead of replying to the post).
+const ANSWER: &str = "dd:stone:answer";
+pub const ANSWER_FORM: &str = "dd:stone:answerform";
+
+fn answer_button() -> CreateButton {
+    CreateButton::new(ANSWER).label("Answer").emoji('✍').style(ButtonStyle::Success)
+}
 const DROP_SECONDS: i64 = 5 * 60;
 const CLASH_SECONDS: i64 = 3 * 60;
 const SETTLE_SECONDS: i64 = 2;
@@ -1306,13 +1316,13 @@ fn resolve_after(ctx: &Context, seconds: i64) {
 async fn post_round(ctx: &Context, round: &Round) -> Option<Message> {
     let mut builder = CreateMessage::new()
         .allowed_mentions(CreateAllowedMentions::new())
-        .components(vec![CreateActionRow::Buttons(vec![entry::event_button()])]);
+        .components(vec![CreateActionRow::Buttons(vec![answer_button(), entry::event_button()])]);
     let riddle = question(&round.riddle);
     if let (Some(clash), Some(stone)) = (round.clash, round.stone) {
         let how_to_reply = if squads_enabled() && clash.has_squads() {
             "You or a squadmate can reply for your side."
         } else {
-            "Both of you, reply to this post."
+            "Both of you, tap ✍️ Answer or reply to this post."
         };
         let restart = if round.restart_of.is_some() {
             builder = builder
@@ -1344,7 +1354,7 @@ async fn post_round(ctx: &Context, round: &Round) -> Option<Message> {
             ));
     } else if let Some(stone) = round.stone {
         builder = builder.content(format!(
-            "💎 **{} drop!**\n**{riddle}**\nType your answer here. First right answer in 5 min takes it.",
+            "💎 **{} drop!**\n**{riddle}**\nTap ✍️ **Answer** or type it here. First right answer in 5 min takes it.",
             stone.name(),
         ));
         let riddle = riddle.to_owned();
@@ -1357,7 +1367,7 @@ async fn post_round(ctx: &Context, round: &Round) -> Option<Message> {
         }
     } else {
         builder = builder.content(format!(
-            "⚔️ **Clash token drop!**\n**{riddle}**\nFirst right answer here in 5 min wins a challenge against any Stone holder.",
+            "⚔️ **Clash token drop!**\n**{riddle}**\nTap ✍️ **Answer** or type it here. First right answer in 5 min wins a challenge against any Stone holder.",
         ));
     }
     let now = Utc::now().timestamp();
@@ -1614,6 +1624,51 @@ pub async fn on_message(ctx: &Context, msg: &Message) {
     }
 }
 
+/// The answer box was sent: it counts exactly like a reply to the post, timed
+/// by when Discord received it.
+pub async fn on_modal(ctx: &Context, modal: &ModalInteraction) {
+    let text = modal
+        .data
+        .components
+        .iter()
+        .flat_map(|row| &row.components)
+        .find_map(|input| match input {
+            ActionRowComponent::InputText(field) if field.custom_id == "answer" => field.value.clone(),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let text = text.trim();
+    let now = Utc::now();
+    let reply = if text.is_empty() || modal.guild_id.is_none() || super::phase(now.timestamp()) != Phase::Running {
+        "This riddle is closed."
+    } else if let Some(post) = modal.message.as_ref().map(|m| m.id.get()) {
+        let answer = Answer {
+            channel: modal.channel_id.get(),
+            // The interaction's id is newer than the post, like a reply would be.
+            message: modal.id.get(),
+            reply: Some(post),
+            user: modal.user.id.get(),
+            text,
+            sent_at_ms: modal.id.created_at().timestamp_millis(),
+            now_ms: now.timestamp_millis(),
+        };
+        if with_db(|conn| receive_answer(conn, answer, squads_enabled())) == Some(true) {
+            resolve_after(ctx, SETTLE_SECONDS);
+            "✅ Correct! Locked in. The result posts in a few seconds."
+        } else {
+            "❌ Not it, or someone got there first. Try again!"
+        }
+    } else {
+        "This riddle is closed."
+    };
+    let response = CreateInteractionResponse::Message(
+        CreateInteractionResponseMessage::new().content(reply).ephemeral(true),
+    );
+    if let Err(err) = modal.create_response(&ctx.http, response).await {
+        tracing::warn!(%err, "doomsday stones: could not answer the answer box");
+    }
+}
+
 async fn start_from_button(
     ctx: &Context,
     c: &ComponentInteraction,
@@ -1668,6 +1723,17 @@ async fn start_from_button(
 pub async fn on_component(ctx: &Context, c: &ComponentInteraction) -> bool {
     if !c.data.custom_id.starts_with(PREFIX) {
         return false;
+    }
+    if c.data.custom_id == ANSWER {
+        let field = CreateInputText::new(InputTextStyle::Short, "Your answer", "answer")
+            .required(true)
+            .max_length(160);
+        let modal = CreateModal::new(ANSWER_FORM, "✍️ Answer the riddle")
+            .components(vec![CreateActionRow::InputText(field)]);
+        if let Err(err) = c.create_response(&ctx.http, CreateInteractionResponse::Modal(modal)).await {
+            tracing::warn!(%err, "doomsday stones: could not open the answer box");
+        }
+        return true;
     }
     let grab = c.data.custom_id.strip_prefix(cards::GRAB_PREFIX).map(|id| {
         id.parse::<i64>().ok().filter(|id| *id > 0).map_or_else(
