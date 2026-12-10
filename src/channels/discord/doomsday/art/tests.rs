@@ -6,7 +6,7 @@ use super::canvas::{INK, PAPER, circle, line, mix, poly, rect};
 use super::{
     Joker, Person, RULE_PAGES, SquadBadge, Stone, banner, card_back, card_reveal, finale,
     member_card, member_inventory, raid, raid_result, rules, snap, spoiler_notice, squads_open,
-    standings, stone_claimed, stone_clash, stone_drop, takeover,
+    stone_claimed, stone_clash, stone_drop, takeover,
 };
 
 struct Preview {
@@ -212,10 +212,10 @@ fn samples(mut render: impl FnMut(Preview)) {
     });
     capture("14-takeover", (1200, 500), &|| takeover("#midnight-chai"));
     capture("15-spoiler", (1000, 400), &|| spoiler_notice(&c));
-    capture("16-standings", (1200, 1407), &|| standings(&solo, &squads, &holders));
-    capture("17-finale", (1200, 1500), &|| finale(&solo, &squads, &titles));
-    capture("18-standings-solo", (1200, 1055), &|| standings(&solo[..1], &[], &[]));
-    capture("19-finale-empty", (1200, 1500), &|| finale(&[], &[], &[]));
+    capture("16-standings", (1200, 1407), &|| finale::standings(&solo, Some(&squads), &holders));
+    capture("17-finale", (1200, 1500), &|| finale::finale(&solo, Some(&squads), &titles));
+    capture("18-standings-solo", (1200, 894), &|| finale::standings(&solo[..1], None, &[]));
+    capture("19-finale-empty", (1200, 1500), &|| finale::finale(&[], None, &[]));
     capture("20-release-banner", (1200, 500), &|| {
         banner("RELEASE DAY", "SPOILER SHIELD UP", [228, 170, 86])
     });
@@ -227,13 +227,21 @@ fn samples(mut render: impl FnMut(Preview)) {
         "23-rules-stones",
         "24-rules-raids",
         "25-rules-jokers",
-        "26-rules-squads",
+        "26-rules-final",
         "27-rules-points",
     ]
     .into_iter()
     .enumerate()
     {
-        capture(name, (1200, 1200), &|| rules(i + 1));
+        capture(name, (1200, 1200), &|| rules::rules(i + 1, false));
+    }
+    for (page, name) in [
+        (1, "22-rules-launch-squads-on"),
+        (2, "23-rules-stones-squads-on"),
+        (5, "26-rules-squads"),
+        (6, "27-rules-points-squads-on"),
+    ] {
+        capture(name, (1200, 1200), &|| rules::rules(page, true));
     }
     capture("28-joker-back", (1000, 1000), &|| card_back(120));
     for (joker, name) in Joker::ALL.into_iter().zip([

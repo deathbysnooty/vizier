@@ -61,6 +61,15 @@ pub fn id_of(conn: &Connection, user: u64) -> rusqlite::Result<Option<i64>> {
     .optional()
 }
 
+/// Squad membership used for new gameplay and score credit in the current mode.
+pub(super) fn playing_id(
+    conn: &Connection,
+    user: u64,
+    squads_enabled: bool,
+) -> rusqlite::Result<Option<i64>> {
+    if squads_enabled { id_of(conn, user) } else { Ok(None) }
+}
+
 pub fn roster(conn: &Connection, id: i64) -> rusqlite::Result<Vec<u64>> {
     let mut stmt = conn.prepare(
         "SELECT user_id FROM dd_squad_member WHERE squad_id=?1 ORDER BY joined_ts,user_id",

@@ -115,7 +115,7 @@ pub fn squad_size() -> usize {
 }
 
 pub fn squads_open(now: i64) -> bool {
-    now >= squads_at() && matches!(phase(now), Phase::Running | Phase::Final)
+    squads_enabled() && now >= squads_at() && matches!(phase(now), Phase::Running | Phase::Final)
 }
 
 pub fn squad_renames_close_at() -> i64 {

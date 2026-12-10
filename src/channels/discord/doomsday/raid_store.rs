@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, fmt::Write as _};
 
 use rusqlite::{Connection, OptionalExtension, Result, Row, Transaction, TransactionBehavior, params};
 
-use super::super::{art, score, squad};
+use super::super::{art, entry, score, squad};
 
 const HIT_COOLDOWN_MS: i64 = 4_000;
 const COMBO_WINDOW_MS: i64 = 10_000;
@@ -236,7 +236,7 @@ fn has_combo(conn: &Connection, press: &Press<'_>, squad_id: Option<i64>) -> Res
     )
 }
 
-pub(super) fn hit(conn: &Connection, press: Press<'_>) -> Result<HitResult> {
+pub(super) fn hit(conn: &Connection, press: Press<'_>, squads_enabled: bool) -> Result<HitResult> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let now = press.now_ms.div_euclid(1_000);
     let Some(raid) = get(&tx, press.raid_id)? else {
@@ -271,7 +271,7 @@ pub(super) fn hit(conn: &Connection, press: Press<'_>) -> Result<HitResult> {
         _ => (),
     }
 
-    let squad_id = squad::id_of(&tx, press.user_id)?;
+    let squad_id = squad::playing_id(&tx, press.user_id, squads_enabled)?;
     let base_damage = match (press.action, press.boosted) {
         (Action::Hit, _) => 20,
         (Action::Power, false) => 100,
@@ -308,35 +308,28 @@ pub(super) fn hit(conn: &Connection, press: Press<'_>) -> Result<HitResult> {
          WHERE id = ?1",
         params![raid.id, damage, press.message_id as i64, now],
     )?;
-    if damage == raid.hp {
+    if squads_enabled && damage == raid.hp {
         capture_liberation_squads(&tx, raid.id)?;
     }
     tx.commit()?;
     Ok(HitResult::Applied { damage, combo })
 }
 
-fn hitters(conn: &Connection, raid_id: i64, limit: i64) -> Result<Vec<Hitter>> {
+pub(super) fn top(conn: &Connection, raid_id: i64, squads_enabled: bool) -> Result<Vec<Hitter>> {
     let mut stmt = conn.prepare(
         "SELECT user_id, name, damage FROM dd_raid_hitters
-         WHERE raid_id = ?1 ORDER BY damage DESC, user_id LIMIT ?2",
+         WHERE raid_id = ?1 ORDER BY damage DESC, user_id LIMIT 5",
     )?;
-    let rows = stmt.query_map(params![raid_id, limit], |row| {
+    let rows = stmt.query_map([raid_id], |row| {
         let user_id = row.get::<_, i64>(0)? as u64;
         Ok(Hitter {
             user_id,
             name: row.get(1)?,
-            squad: squad::of(conn, user_id)?.map(|squad| art::SquadBadge {
-                name: squad.name,
-                colour: squad.colour,
-            }),
+            squad: entry::member_badge(conn, user_id, squads_enabled)?,
             damage: row.get(2)?,
         })
     })?;
     rows.collect()
-}
-
-pub(super) fn top(conn: &Connection, raid_id: i64) -> Result<Vec<Hitter>> {
-    hitters(conn, raid_id, 5)
 }
 
 fn capture_liberation_squads(conn: &Connection, raid_id: i64) -> Result<()> {
@@ -460,7 +453,7 @@ pub(super) fn final_bonus_squad(conn: &Connection, raid_id: i64) -> Result<Optio
     .optional()
 }
 
-pub(super) fn settle(conn: &Connection, raid_id: i64, liberated: bool) -> Result<()> {
+pub(super) fn settle(conn: &Connection, raid_id: i64, liberated: bool, squads_enabled: bool) -> Result<()> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let Some(raid) = get(&tx, raid_id)? else {
         return Ok(());
@@ -471,7 +464,7 @@ pub(super) fn settle(conn: &Connection, raid_id: i64, liberated: bool) -> Result
     if !raid.settled {
         if raid.final_battle {
             award_damage(&tx, &raid, ts)?;
-            if matches!(raid.state, RaidState::Won | RaidState::Lost) {
+            if squads_enabled && matches!(raid.state, RaidState::Won | RaidState::Lost) {
                 award_final_bonus(&tx, raid_id, ts)?;
             }
         } else if matches!(raid.state, RaidState::Won | RaidState::Lost) {
@@ -518,6 +511,14 @@ mod tests {
     const MESSAGE_ID: u64 = 300;
     const START: i64 = 1_000;
     const END: i64 = START + 360;
+
+    fn hit(conn: &Connection, press: Press<'_>) -> Result<HitResult> {
+        super::hit(conn, press, true)
+    }
+
+    fn settle(conn: &Connection, raid: i64, liberated: bool) -> Result<()> {
+        super::settle(conn, raid, liberated, true)
+    }
 
     fn planned_raid(slot: i64, hp: i64, final_battle: bool) -> NewRaid {
         NewRaid {
@@ -746,9 +747,28 @@ mod tests {
                 applied(20, false)
             );
         }
-        let top = top(&conn, raid).unwrap();
+        let top = top(&conn, raid, false).unwrap();
         assert_eq!(top.len(), 5);
         assert!(top.iter().all(|hitter| hitter.squad.is_none()));
+    }
+
+    #[test]
+    fn disabling_squads_mid_final_skips_combos_and_the_bonus() {
+        let mut conn = memory();
+        let squad = squad::create(&mut conn, 1, "Chai Crew", START).unwrap();
+        join_squad(&mut conn, 1, 2, START);
+        let raid = reserve(&conn, planned_raid(START, 1_000, true)).unwrap().unwrap().id;
+
+        assert_eq!(hit(&conn, press(raid, 1, 0, Action::Hit)).unwrap(), applied(20, false));
+        let solo_press = press(raid, 2, 1_000, Action::Hit);
+        assert_eq!(super::hit(&conn, solo_press, false).unwrap(), applied(20, false));
+        assert!(top(&conn, raid, false).unwrap().iter().all(|hitter| hitter.squad.is_none()));
+        close_open(&conn, raid, END, false).unwrap();
+        super::settle(&conn, raid, false, false).unwrap();
+
+        assert_eq!(score::top_members(&conn, Some(score::Kind::Final), 5).unwrap(), [(1, 40), (2, 40)]);
+        assert_eq!(final_bonus_squad(&conn, raid).unwrap(), None);
+        assert_eq!(score::squad_totals(&conn).unwrap(), [(squad, 40)]);
     }
 
     #[test]

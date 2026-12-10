@@ -8,7 +8,7 @@ use serenity::all::{
     CreateSelectMenuKind, EditInteractionResponse, InputTextStyle, ModalInteraction,
 };
 
-use super::super::{db, squad_renames_close_at, squad_size, squads_at, squads_open};
+use super::super::{db, squad_renames_close_at, squad_size, squads_at, squads_enabled, squads_open};
 use super::{button, event_button, navigation, squad};
 
 const PREFIX: &str = "dd:squad:";
@@ -137,6 +137,9 @@ fn form(action: &str, title: &str, name: Option<&str>) -> CreateInteractionRespo
 }
 
 fn no_access(now: i64) -> Panel {
+    if !squads_enabled() {
+        return Panel::text("This action is unavailable. Open /doomsday to keep playing.", now);
+    }
     Panel::text(
         format!(
             "Squads open <t:{}:f> and close when Doomsday ends.",

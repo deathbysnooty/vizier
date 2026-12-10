@@ -14,7 +14,7 @@ use serenity::all::{
 use serenity::http::HttpError;
 
 use super::super::{admin_ids, allowed_channels, control, house, msglog, stats};
-use super::{art, db, enabled, marvel_week, release_at, spoiler_days, entry, squad};
+use super::{art, db, enabled, entry, marvel_week, release_at, spoiler_days, squads_enabled};
 
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS dd_spoiler_notice (
@@ -257,7 +257,7 @@ async fn notice(msg: &Message, day: i64) -> Option<CreateAttachment> {
         return None;
     }
     let name = msg.member.as_ref().and_then(|m| m.nick.clone()).unwrap_or_else(|| msg.author.display_name().to_string());
-    let squad = squad::of(&store.lock(), user).ok().flatten().map(entry::badge);
+    let squad = entry::member_badge(&store.lock(), user, squads_enabled()).ok().flatten();
     let person = art::Person { name, avatar: None, squad };
     let png = tokio::task::spawn_blocking(move || art::spoiler_notice(&person)).await.ok().flatten();
     if png.is_none() {

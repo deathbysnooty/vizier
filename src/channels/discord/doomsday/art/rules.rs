@@ -17,19 +17,20 @@ const LILAC: Rgb = [200, 151, 255];
 const GOLD: Rgb = [255, 195, 99];
 const TEAL: Rgb = [111, 226, 199];
 
-pub(super) fn rules(page: usize) -> Option<Vec<u8>> {
-    let (accent, title, body): (Rgb, &str, fn(&mut Canvas)) = match page {
+pub(super) fn rules(page: usize, squads_enabled: bool) -> Option<Vec<u8>> {
+    let (accent, title, body): (Rgb, &str, fn(&mut Canvas, bool)) = match page {
         1 => (GREEN, "DOOMSDAY", cover),
         2 => (BLUE, "THE STONES", stones),
         3 => (RED, "DOOM'S RAIDS", raids),
         4 => (LILAC, "MYSTERY CARDS", mystery),
-        5 => (GOLD, "SQUADS & FINAL", squads),
+        5 if squads_enabled => (GOLD, "SQUADS & FINAL", squads),
+        5 => (GOLD, "FINAL BATTLE & TITLES", final_battle),
         6 => (TEAL, "POINTS TABLE", points),
         _ => return None,
     };
     let mut c = Canvas::new(1200, 1200, accent)?;
     speed_lines(&mut c.px, (757.0, 420.0), mix(INK, accent, 0.34));
-    body(&mut c);
+    body(&mut c, squads_enabled);
     c.text(
         "MLCI  /  HOW TO PLAY",
         65.0,
@@ -46,19 +47,17 @@ pub(super) fn rules(page: usize) -> Option<Vec<u8>> {
         31.0,
         PAPER,
     );
-    c.title(
-        title,
-        61.0,
-        192.0,
-        1081.0,
-        if page == 1 { 135.0 } else { 118.0 },
-        accent,
-    );
+    let title_size = match (page, squads_enabled) {
+        (1, _) => 135.0,
+        (5, false) => 102.0,
+        _ => 118.0,
+    };
+    c.title(title, 61.0, 192.0, 1081.0, title_size, accent);
     frame(&mut c.px, accent);
     c.finish()
 }
 
-fn cover(c: &mut Canvas) {
+fn cover(c: &mut Canvas, squads_enabled: bool) {
     // A shattered portal behind the same original armoured tyrant as the raid.
     glow(&mut c.px, 709.0, 540.0, 458.0, GREEN, 185);
     circle(&mut c.px, 729.0, 532.0, 279.0, mix(INK, GREEN, 0.30));
@@ -89,7 +88,11 @@ fn cover(c: &mut Canvas) {
 
     panel(&mut c.px, 59.0, 812.0, 1082.0, 113.0, GREEN);
     c.center(
-        "SOLO NOW. SQUADS FROM 19 DEC.",
+        if squads_enabled {
+            "SOLO NOW. SQUADS FROM 19 DEC."
+        } else {
+            "EVERY PLAYER FOR THEMSELVES"
+        },
         600.0,
         884.0,
         1040.0,
@@ -104,7 +107,7 @@ fn cover(c: &mut Canvas) {
     c.text("Results  /  00:00 IST", 640.0, 1075.0, 466.0, 36.0, GREEN);
 }
 
-fn stones(c: &mut Canvas) {
+fn stones(c: &mut Canvas, squads_enabled: bool) {
     glow(&mut c.px, 605.0, 343.0, 406.0, BLUE, 113);
     panel(&mut c.px, 60.0, 224.0, 1080.0, 189.0, mix(INK, BLUE, 0.14));
     for (i, stone) in Stone::ALL.into_iter().enumerate() {
@@ -136,7 +139,11 @@ fn stones(c: &mut Canvas) {
         ),
         (
             "CLASH LIMITS",
-            "A Clash lasts 3 min. Start 3 per IST day. Wait 1 h to retry a holder's Stone. Squadmates are safe.",
+            if squads_enabled {
+                "A Clash lasts 3 min. Start 3 per IST day. Wait 1 h to retry a holder's Stone. Squadmates are safe."
+            } else {
+                "A Clash lasts 3 min. Start 3 per IST day. Wait 1 h to retry a holder's Stone."
+            },
         ),
     ];
     for (i, (label, description)) in sections.into_iter().enumerate() {
@@ -166,7 +173,7 @@ fn stones(c: &mut Canvas) {
     );
 }
 
-fn raids(c: &mut Canvas) {
+fn raids(c: &mut Canvas, _: bool) {
     glow(&mut c.px, 844.0, 386.0, 414.0, RED, 157);
     burst(&mut c.px, 788.0, 420.0, 373.0, 229.0, mix(INK, RED, 0.56));
     raid::doom(&mut c.px, (533.0, 210.0), 0.87, RED, false);
@@ -246,7 +253,7 @@ fn raids(c: &mut Canvas) {
     );
 }
 
-fn mystery(c: &mut Canvas) {
+fn mystery(c: &mut Canvas, _: bool) {
     panel(&mut c.px, 60.0, 224.0, 1080.0, 145.0, mix(INK, LILAC, 0.26));
     c.title("FACE DOWN. FIRST TAP WINS.", 85.0, 290.0, 1005.0, 62.0, LILAC);
     c.text(
@@ -290,7 +297,34 @@ fn mystery(c: &mut Canvas) {
     );
 }
 
-fn squads(c: &mut Canvas) {
+fn final_battle(c: &mut Canvas, _: bool) {
+    glow(&mut c.px, 839.0, 463.0, 408.0, RED, 164);
+    burst(&mut c.px, 829.0, 470.0, 325.0, 229.0, mix(INK, RED, 0.60));
+    raid::doom(&mut c.px, (486.0, 219.0), 0.98, RED, false);
+    for (x, y, radius) in [
+        (589.0, 288.0, 20.0),
+        (1047.0, 265.0, 28.0),
+        (1096.0, 438.0, 20.0),
+    ] {
+        spark(&mut c.px, x, y, radius, GOLD);
+    }
+
+    panel(&mut c.px, 61.0, 260.0, 454.0, 226.0, mix(INK, GOLD, 0.24));
+    c.title("31 DEC", 87.0, 362.0, 404.0, 103.0, GOLD);
+    c.text("23:00 IST", 91.0, 446.0, 400.0, 60.0, PAPER);
+
+    panel(&mut c.px, 61.0, 677.0, 1078.0, 166.0, mix(INK, RED, 0.29));
+    c.title("×2", 84.0, 802.0, 206.0, 110.0, RED);
+    c.text("DAMAGE POINTS", 295.0, 747.0, 805.0, 50.0, PAPER);
+    c.text("Up to 500 points per player.", 298.0, 805.0, 799.0, 39.0, PAPER);
+
+    panel(&mut c.px, 61.0, 863.0, 1078.0, 245.0, mix(INK, GOLD, 0.22));
+    c.text("MIDNIGHT IST", 88.0, 929.0, 1009.0, 46.0, GOLD);
+    c.title("RESULTS & TITLES", 85.0, 1010.0, 1019.0, 79.0, PAPER);
+    c.text("MVP, Doom Slayer, Snapper and more.", 89.0, 1071.0, 1012.0, 37.0, GOLD);
+}
+
+fn squads(c: &mut Canvas, _: bool) {
     glow(&mut c.px, 830.0, 383.0, 357.0, GOLD, 143);
     burst(&mut c.px, 850.0, 392.0, 269.0, 176.0, mix(INK, GOLD, 0.67));
     crew(&mut c.px, (674.0, 397.0), TEAL, 0.91);
@@ -379,40 +413,36 @@ fn crew(px: &mut Pixmap, (x, y): (f32, f32), accent: Rgb, scale: f32) {
     );
 }
 
-fn points(c: &mut Canvas) {
+fn points(c: &mut Canvas, squads_enabled: bool) {
     panel(&mut c.px, 60.0, 219.0, 1080.0, 419.0, mix(INK, TEAL, 0.15));
-    let columns = [
-        [
-            ("Raid damage", "up to 150"),
-            ("Raid outcome", "+60 / +20"),
-            ("Liberate", "+50"),
-            ("Claim Stone", "+50"),
-            ("Steal Stone", "+75"),
-            ("Hold Stone / day", "+15"),
-        ],
-        [
-            ("Good Joker", "+10"),
-            ("Huang trap", "-25"),
-            ("Snap", "+300"),
-            ("Final dmg ×2", "up to 500"),
-            ("Squad win", "+300 squad"),
-            ("", ""),
-        ],
+    let rows = [
+        ("Raid damage", "up to 150"),
+        ("Raid outcome", "+60 / +20"),
+        ("Liberate", "+50"),
+        ("Claim Stone", "+50"),
+        ("Steal Stone", "+75"),
+        ("Hold Stone / day", "+15"),
+        ("Good Joker", "+10"),
+        ("Huang trap", "-25"),
+        ("Snap", "+300"),
+        ("Final dmg ×2", "up to 500"),
+        ("Squad win", "+300 squad"),
     ];
+    let ((left, right), row_step) = if squads_enabled {
+        (rows.split_at(6), 62.0)
+    } else {
+        (rows[..rows.len() - 1].split_at(5), 74.0)
+    };
     line(
         &mut c.px,
         &[(601.0, 242.0), (601.0, 612.0)],
         mix(INK, TEAL, 0.56),
         3.0,
     );
-    for (col, rows) in columns.into_iter().enumerate() {
+    for (col, rows) in [left, right].into_iter().enumerate() {
         let x = 84.0 + col as f32 * 546.0;
-        for (i, (label, amount)) in rows
-            .into_iter()
-            .filter(|(label, _)| !label.is_empty())
-            .enumerate()
-        {
-            let y = 277.0 + i as f32 * 62.0;
+        for (i, &(label, amount)) in rows.iter().enumerate() {
+            let y = 277.0 + i as f32 * row_step;
             let color = if amount.starts_with('-') { RED } else { TEAL };
             c.text(label, x, y, 322.0, 34.0, PAPER);
             c.right(amount, x + 484.0, y, 178.0, 32.0, color);

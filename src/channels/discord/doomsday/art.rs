@@ -357,12 +357,12 @@ pub fn standings(
     squads: &[(SquadBadge, i64)],
     holders: &[(Stone, Option<Person>)],
 ) -> Option<Vec<u8>> {
-    finale::standings(solo, squads, holders)
+    finale::standings(solo, super::squads_enabled().then_some(squads), holders)
 }
 
 /// The finale's solo and squad leaders, in score order, and individual titles.
 pub fn finale(solo: &[(Person, i64)], squads: &[(SquadBadge, i64)], titles: &[(String, Person)]) -> Option<Vec<u8>> {
-    finale::finale(solo, squads, titles)
+    finale::finale(solo, super::squads_enabled().then_some(squads), titles)
 }
 
 #[cfg(test)]
@@ -374,7 +374,7 @@ pub const RULE_PAGES: usize = 6;
 
 /// Rule card `page` (1..=RULE_PAGES) of the "How to play" series.
 pub fn rules(page: usize) -> Option<Vec<u8>> {
-    rules::rules(page)
+    rules::rules(page, super::squads_enabled())
 }
 
 /// A face-down mystery card drop: the card back with a big "?".

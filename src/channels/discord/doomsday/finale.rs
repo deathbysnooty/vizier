@@ -13,7 +13,7 @@ use serenity::all::{
 use serenity::http::HttpError;
 
 use super::score::Kind;
-use super::{art, entry, score, squad};
+use super::{art, entry, score};
 
 const BOARD_SIZE: usize = 5;
 
@@ -113,15 +113,14 @@ async fn publish(
     if channels.is_empty() {
         return Ok(());
     }
+    let squads_enabled = super::squads_enabled();
     let message = match notice {
-        Notice::Opening => CreateMessage::new().content(
-            "**Final Battle is live!** Sab saath mein! Damage scores 2×, up to 500 each. Top squad gets +300 squad points.",
-        ),
+        Notice::Opening => CreateMessage::new().content(opening_copy(squads_enabled)),
         Notice::TenMinutes => {
             CreateMessage::new().content("**Final 10 minutes!** Jaldi, get your last hits in.")
         }
         Notice::Results => {
-            let results = Results::read(&db.lock())?;
+            let results = Results::read(&db.lock(), squads_enabled)?;
             results.message(ctx).await
         }
     }
@@ -148,6 +147,14 @@ async fn publish(
     Ok(())
 }
 
+fn opening_copy(squads_enabled: bool) -> &'static str {
+    if squads_enabled {
+        "**Final Battle is live!** Sab saath mein! Damage scores 2×, up to 500 each. Top squad gets +300 squad points."
+    } else {
+        "**Final Battle is live!** Jaldi, get your hits in. Damage scores 2×, up to 500 each."
+    }
+}
+
 struct Results {
     solo: Vec<(u64, i64)>,
     squads: Vec<(art::SquadBadge, i64)>,
@@ -156,14 +163,18 @@ struct Results {
 }
 
 impl Results {
-    fn read(conn: &Connection) -> rusqlite::Result<Self> {
+    fn read(conn: &Connection, squads_enabled: bool) -> rusqlite::Result<Self> {
         let solo = score::top_members(conn, None, BOARD_SIZE)?;
-        let squads = score::squad_totals(conn)?
-            .into_iter()
-            .filter(|(_, total)| *total > 0)
-            .take(BOARD_SIZE)
-            .map(|(squad, total)| (entry::badge(squad), total))
-            .collect();
+        let squads = if squads_enabled {
+            score::squad_totals(conn)?
+                .into_iter()
+                .filter(|(_, total)| *total > 0)
+                .take(BOARD_SIZE)
+                .map(|(squad, total)| (entry::badge(squad), total))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let titles = titles(conn)?;
         let badges = solo
             .iter()
@@ -171,7 +182,7 @@ impl Results {
             .chain(titles.iter().map(|&(_, id)| id))
             .collect::<BTreeSet<_>>()
             .into_iter()
-            .map(|id| Ok((id, squad::of(conn, id)?.map(entry::badge))))
+            .map(|id| Ok((id, entry::member_badge(conn, id, squads_enabled)?)))
             .collect::<rusqlite::Result<_>>()?;
         Ok(Self {
             solo,
@@ -315,7 +326,7 @@ fn spoiler_criminal(conn: &Connection) -> rusqlite::Result<Option<u64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::channels::discord::{doomsday::memory, month::parse_ist};
+    use crate::channels::discord::{doomsday::{memory, squad}, month::parse_ist};
 
     #[test]
     fn doomsday_finale_countdown_has_exact_ist_boundaries() {
@@ -393,7 +404,7 @@ mod tests {
         score::add(&conn, 2, Some(squad.id), Kind::Damage, 16, 1, "hit-1").unwrap();
         score::add(&conn, 3, Some(squad.id), Kind::Damage, 15, 1, "hit-2").unwrap();
         score::add(&conn, 2, None, Kind::Damage, 2, 0, "solo-hit").unwrap();
-        let results = Results::read(&conn).unwrap();
+        let results = Results::read(&conn, true).unwrap();
         assert_eq!(results.solo, [(1, 25), (2, 18), (3, 15)]);
         assert_eq!(results.squads[0].0.name, "Metro Guardians");
         assert_eq!(results.squads[0].1, 31);
@@ -403,6 +414,14 @@ mod tests {
                 .copy()
                 .contains("**Top Squad** · Metro Guardians · 31 pts")
         );
+
+        let solo_results = Results::read(&conn, false).unwrap();
+        assert_eq!(solo_results.solo, results.solo);
+        assert_eq!(solo_results.titles, results.titles);
+        assert!(solo_results.squads.is_empty());
+        assert!(solo_results.badges.values().all(Option::is_none));
+        assert!(!solo_results.copy().contains("Squad"));
+        assert!(!opening_copy(false).contains("squad"));
     }
 
     #[test]
