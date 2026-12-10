@@ -415,7 +415,7 @@ pub fn sections() -> Vec<Section> {
             about: "The December event. Answer Stone riddles, fight Doom and climb the solo board. Members can also form squads after squads open.",
             settings: vec![
                 setting("VIZIER_DOOMSDAY", "Doomsday", "Run the event. Switching it off returns channels held by Doom.", Kind::Toggle, "off"),
-                setting("VIZIER_DOOMSDAY_START", "Event opens", "Solo play starts at this date and time (YYYY-MM-DD HH:MM in IST).", Kind::Text, "2026-12-12 20:00"),
+                setting("VIZIER_DOOMSDAY_START", "Event opens", "Solo play starts at this date and time (YYYY-MM-DD HH:MM in IST).", Kind::Text, "2026-12-10 19:30"),
                 setting("VIZIER_DOOMSDAY_RELEASE", "Release day", "When the release banner and Spoiler Shield begin (YYYY-MM-DD HH:MM in IST).", Kind::Text, "2026-12-18 00:00"),
                 setting("VIZIER_DOOMSDAY_SQUADS_AT", "Squads open", "When members can form squads (YYYY-MM-DD HH:MM in IST).", Kind::Text, "2026-12-19 20:00"),
                 setting("VIZIER_DOOMSDAY_SQUAD_SIZE", "Squad size", "Maximum members in a squad, including its owner.", number(1, 5, "members"), "5"),

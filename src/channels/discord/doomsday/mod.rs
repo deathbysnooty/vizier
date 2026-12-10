@@ -78,6 +78,13 @@ pub fn db() -> Option<&'static Mutex<Connection>> {
 
 // --- config & timeline (all panel settings, registered in control/catalog.rs) -----
 
+/// Whether squads exist at all. Off by default (owner, 10 Dec: "everyone for
+/// themselves"): no squad buttons, posts, rule text, cards or page sections
+/// while off. Switching it on later brings squads in from VIZIER_DOOMSDAY_SQUADS_AT.
+pub fn squads_enabled() -> bool {
+    control::on("VIZIER_DOOMSDAY_SQUADS", false)
+}
+
 /// Master switch. Off by default: the event starts when a mod switches it on.
 pub fn enabled() -> bool {
     control::on("VIZIER_DOOMSDAY", false)
@@ -93,7 +100,7 @@ fn ist_setting(value: Option<String>, default: &str) -> i64 {
 
 /// When solo play opens.
 pub fn starts_at() -> i64 {
-    ist_setting(control::var("VIZIER_DOOMSDAY_START"), "2026-12-12 20:00")
+    ist_setting(control::var("VIZIER_DOOMSDAY_START"), "2026-12-10 19:30")
 }
 /// When members can start forming squads.
 pub fn squads_at() -> i64 {

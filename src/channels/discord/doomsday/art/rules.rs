@@ -98,8 +98,8 @@ fn cover(c: &mut Canvas) {
     );
     panel(&mut c.px, 59.0, 946.0, 532.0, 162.0, mix(INK, GREEN, 0.20));
     panel(&mut c.px, 606.0, 946.0, 535.0, 162.0, mix(INK, GREEN, 0.20));
-    c.text("12 DEC 2026", 91.0, 1020.0, 466.0, 62.0, PAPER);
-    c.text("Launch  /  20:00 IST", 93.0, 1075.0, 466.0, 36.0, GREEN);
+    c.text("10 DEC 2026", 91.0, 1020.0, 466.0, 62.0, PAPER);
+    c.text("Launch  /  19:30 IST", 93.0, 1075.0, 466.0, 36.0, GREEN);
     c.text("1 JAN 2027", 638.0, 1020.0, 466.0, 62.0, PAPER);
     c.text("Results  /  00:00 IST", 640.0, 1075.0, 466.0, 36.0, GREEN);
 }
