@@ -64,7 +64,7 @@ use serenity::all::{
     CommandOptionType, ComponentInteraction, Context, CreateActionRow, CreateAllowedMentions, CreateButton,
     CreateCommand, CreateCommandOption, CreateEmbed, CreateEmbedFooter, CreateInputText, CreateInteractionResponse,
     CreateInteractionResponseMessage, CreateMessage, CreateModal, CreateThread, EditMessage, GuildId, Http,
-    InputTextStyle, MessageId, ModalInteraction, UserId,
+    InputTextStyle, MessageId, ModalInteraction, UserId, CreateAttachment, CreateInteractionResponseFollowup,
 };
 
 use super::confess_store::{self as store, Confession, Filter, Kind, New, Status};
@@ -438,7 +438,7 @@ pub fn confession_embed(c: &Confession, now: i64) -> CreateEmbed {
     if let Some(ts) = at(if c.decided_ts != 0 { c.decided_ts } else { now }) {
         embed = embed.timestamp(ts);
     }
-    embed
+    with_image(embed, c)
 }
 
 /// A, B, ... Z, AA, AB — a reply's label inside its confession's thread, so one
@@ -491,6 +491,130 @@ pub fn public_embed(c: &Confession, letter: Option<&str>, now: i64) -> CreateEmb
 /// has been, so a second pass can never open a second thread.
 pub fn needs_thread(c: &Confession) -> bool {
     c.kind == Kind::Confession && c.status == Status::Approved && c.posted_message != 0 && c.thread_id == 0
+}
+
+// --- pictures ----------------------------------------------------------------
+//
+// A confession may carry one picture, sent with `/confess image:`. A modal
+// cannot hold a file, so the slash command parks the picture's link for the
+// member for a few minutes and the form that follows picks it up. The bytes are
+// fetched and cleaned (re-encoded, so camera metadata such as a location never
+// travels), kept in the store only until a mod decides, and posted as the bot's
+// own attachment: no link back to the member's upload ever appears.
+
+/// The most a picture may weigh, in bytes.
+pub fn image_max_bytes() -> usize {
+    control::number("VIZIER_CONFESS_IMAGE_MAX_MB", 8).clamp(1, 24) as usize * 1024 * 1024
+}
+
+/// The file name a confession's picture is posted under.
+pub fn image_name(number: i64, ext: &str) -> String {
+    format!("confession-{}.{}", number, ext)
+}
+
+/// Puts the picture on a card, when the confession has one.
+pub fn with_image(embed: CreateEmbed, c: &Confession) -> CreateEmbed {
+    if c.image.is_empty() { embed } else { embed.image(format!("attachment://{}", c.image)) }
+}
+
+/// Attaches the picture a card points at, read from the store. A card with no
+/// `attachment://` image is returned untouched.
+fn attach(post: CreateMessage, card: &CreateEmbed) -> CreateMessage {
+    let Some(name) = serde_json::to_value(card)
+        .ok()
+        .and_then(|v| v["image"]["url"].as_str().and_then(|u| u.strip_prefix("attachment://")).map(str::to_string))
+    else {
+        return post;
+    };
+    let number = name.strip_prefix("confession-").and_then(|r| r.split('.').next()).and_then(|n| n.parse::<i64>().ok());
+    let bytes = number.and_then(|n| store::db().and_then(|db| store::image_bytes(&db.lock(), n)));
+    match bytes {
+        Some((stored, bytes)) if stored == name => post.add_file(CreateAttachment::bytes(bytes, name)),
+        _ => {
+            tracing::warn!("confess: the picture for {} was not found, so the card goes up without it", name);
+            post
+        }
+    }
+}
+
+/// Checks a picture and re-encodes it. Returns the clean bytes and the file
+/// extension. Only PNG, JPEG, WebP and GIF are taken; a GIF is kept as it is
+/// (re-encoding would flatten it) and the rest are decoded and written again,
+/// which drops every bit of metadata.
+pub fn clean_image(raw: &[u8], max_bytes: usize) -> Result<(Vec<u8>, &'static str), String> {
+    use image::ImageFormat;
+    const BAD: &str = "That doesn't look like a picture I can use. Send a PNG, JPEG, WebP or GIF.";
+    if raw.len() > max_bytes {
+        return Err(format!("That picture is too big. The limit is {} MB.", max_bytes / 1024 / 1024));
+    }
+    let format = image::guess_format(raw).map_err(|_| BAD.to_string())?;
+    if !matches!(format, ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Gif) {
+        return Err(BAD.to_string());
+    }
+    let (w, h) = image::ImageReader::with_format(std::io::Cursor::new(raw), format)
+        .into_dimensions()
+        .map_err(|_| BAD.to_string())?;
+    if w == 0 || h == 0 || w > 8000 || h > 8000 || (w as u64) * (h as u64) > 40_000_000 {
+        return Err("That picture is too large in pixels. Shrink it and try again.".to_string());
+    }
+    if format == ImageFormat::Gif {
+        return Ok((raw.to_vec(), "gif"));
+    }
+    let decoded = image::load_from_memory_with_format(raw, format).map_err(|_| BAD.to_string())?;
+    let mut out = Vec::new();
+    if format == ImageFormat::Jpeg {
+        let rgb = image::DynamicImage::ImageRgb8(decoded.to_rgb8());
+        let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90);
+        rgb.write_with_encoder(enc).map_err(|_| BAD.to_string())?;
+        Ok((out, "jpg"))
+    } else {
+        decoded.write_to(&mut std::io::Cursor::new(&mut out), ImageFormat::Png).map_err(|_| BAD.to_string())?;
+        Ok((out, "png"))
+    }
+}
+
+/// A picture a member attached to `/confess`, waiting for their form.
+struct Waiting {
+    at: i64,
+    url: String,
+}
+
+static WAITING: std::sync::LazyLock<Mutex<std::collections::HashMap<u64, Waiting>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// How long a parked picture waits for the form to come back.
+const WAITING_SECONDS: i64 = 900;
+
+fn park_image(user: u64, url: String, now: i64) {
+    let mut map = WAITING.lock();
+    map.retain(|_, w| now - w.at < WAITING_SECONDS);
+    map.insert(user, Waiting { at: now, url });
+}
+
+fn take_image(user: u64, now: i64) -> Option<String> {
+    WAITING.lock().remove(&user).filter(|w| now - w.at < WAITING_SECONDS).map(|w| w.url)
+}
+
+/// Fetches a parked picture. Only Discord's own CDN is ever asked.
+async fn fetch_image(url: &str) -> Result<(Vec<u8>, &'static str), String> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| "The picture's link was not usable.".to_string())?;
+    let host = parsed.host_str().unwrap_or("");
+    if parsed.scheme() != "https" || !(host == "cdn.discordapp.com" || host == "media.discordapp.net") {
+        return Err("The picture's link was not from Discord.".to_string());
+    }
+    let max = image_max_bytes();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(25))
+        .build()
+        .map_err(|_| "Could not fetch the picture.".to_string())?;
+    let resp = client.get(parsed).send().await.map_err(|_| "Could not fetch the picture.".to_string())?;
+    if !resp.status().is_success() || resp.content_length().is_some_and(|n| n as usize > max) {
+        return Err("Could not fetch the picture, or it is too big.".to_string());
+    }
+    let bytes = resp.bytes().await.map_err(|_| "Could not fetch the picture.".to_string())?;
+    tokio::task::spawn_blocking(move || clean_image(&bytes, max))
+        .await
+        .map_err(|_| "Could not read the picture.".to_string())?
 }
 
 // --- posting it, and the thread it lives in ----------------------------------
@@ -805,7 +929,7 @@ pub struct Live<'a> {
 #[async_trait::async_trait]
 impl Poster for Live<'_> {
     async fn say_in_channel(&self, channel: u64, card: CreateEmbed, reply_to: Option<u64>) -> anyhow::Result<u64> {
-        let mut post = CreateMessage::new().embed(card).allowed_mentions(CreateAllowedMentions::new());
+        let mut post = attach(CreateMessage::new(), &card).embed(card).allowed_mentions(CreateAllowedMentions::new());
         if let Some(id) = reply_to {
             post = post.reference_message((ChannelId::new(channel), MessageId::new(id)));
         }
@@ -813,7 +937,7 @@ impl Poster for Live<'_> {
     }
 
     async fn say_in_thread(&self, thread: u64, card: CreateEmbed) -> anyhow::Result<u64> {
-        let post = CreateMessage::new().embed(card).allowed_mentions(CreateAllowedMentions::new());
+        let post = attach(CreateMessage::new(), &card).embed(card).allowed_mentions(CreateAllowedMentions::new());
         Ok(ChannelId::new(thread).send_message(self.http, post).await?.id.get())
     }
 
@@ -829,7 +953,7 @@ impl Poster for Live<'_> {
     }
 
     async fn post_card(&self, channel: u64, card: CreateEmbed, number: i64) -> anyhow::Result<u64> {
-        let post = CreateMessage::new()
+        let post = attach(CreateMessage::new(), &card)
             .embed(card)
             .components(vec![card_buttons(number)])
             .allowed_mentions(CreateAllowedMentions::new());
@@ -1079,7 +1203,7 @@ pub fn review_embed(c: &Confession, who: &Submitter, now: i64) -> CreateEmbed {
             embed = embed.field("Answers", format!("Confession #{}", n), true);
         }
     }
-    embed
+    with_image(embed, c)
 }
 
 pub fn review_buttons(number: i64) -> CreateActionRow {
@@ -1298,7 +1422,7 @@ pub async fn settle_with(
                             // count: its own letter IS that count.
                             reply_letter(store::approved_replies_to(&conn, target).max(1))
                         };
-                        let card = reply_embed(target, &letter, &c.body, now);
+                        let card = with_image(reply_embed(target, &letter, &c.body, now), &c);
                         let placed = place_reply(poster, here, &parent, &card, want_thread, minutes).await;
                         out.notes.extend(placed.notes.clone());
                         if let Some(thread) = placed.opened {
@@ -1338,6 +1462,12 @@ pub async fn settle_with(
                 }
             }
         }
+    }
+    // The decision is made and the post (if any) is up: the picture's bytes
+    // have done their job and are not kept.
+    if !c.image.is_empty() {
+        let conn = db.lock();
+        let _ = store::drop_image(&conn, number);
     }
     out.confession = Some(c);
     out
@@ -1530,6 +1660,7 @@ pub async fn on_modal(ctx: &Context, modal: &ModalInteraction) {
     };
     let body_raw = field(modal, FIELD_TEXT);
     let user = modal.user.id.get();
+    let picture_url = take_image(user, Utc::now().timestamp());
     let name = modal.member.as_ref().map(|m| m.display_name().to_string()).unwrap_or_else(|| modal.user.name.clone());
     let limits = limits();
     let roles = modal.member.as_ref().map(|m| m.roles.clone()).unwrap_or_default();
@@ -1538,7 +1669,7 @@ pub async fn on_modal(ctx: &Context, modal: &ModalInteraction) {
     // The guards, and the row in the store — written down before Discord is
     // asked for anything, so a submission that got this far is findable
     // afterwards whatever happens next.
-    let (stored, clean) = match submit(
+    let (mut stored, clean) = match submit(
         db,
         &limits,
         user,
@@ -1558,6 +1689,35 @@ pub async fn on_modal(ctx: &Context, modal: &ModalInteraction) {
     };
     let _ = modal.create_response(&ctx.http, whisper(sent_words(&stored, &clean))).await;
 
+    // The picture, fetched after the answer so the form never times out. If it
+    // fails the confession still goes for review, as words only, and the member
+    // is told so in private.
+    let mut review_file: Option<(String, Vec<u8>)> = None;
+    if let Some(url) = picture_url {
+        match fetch_image(&url).await {
+            Ok((bytes, ext)) => {
+                let file = image_name(stored.number, ext);
+                let saved = {
+                    let conn = db.lock();
+                    store::set_image(&conn, stored.number, &file, &bytes)
+                };
+                match saved {
+                    Ok(()) => {
+                        stored.image = file.clone();
+                        review_file = Some((file, bytes));
+                    }
+                    Err(err) => tracing::error!("confess: the picture for #{} was not kept: {}", stored.number, err),
+                }
+            }
+            Err(why) => {
+                let note = format!("Your confession went to the mods, but the picture was left off: {}", why);
+                let _ = modal
+                    .create_followup(&ctx.http, CreateInteractionResponseFollowup::new().content(note).ephemeral(true))
+                    .await;
+            }
+        }
+    }
+
     let Some(review) = review_channel() else {
         tracing::error!("confess: #{} has nowhere to be reviewed - no review channel is set", stored.number);
         return;
@@ -1575,10 +1735,13 @@ pub async fn on_modal(ctx: &Context, modal: &ModalInteraction) {
         rejected,
         is_mod: by_mod,
     };
-    let post = CreateMessage::new()
+    let mut post = CreateMessage::new()
         .embed(review_embed(&stored, &who, Utc::now().timestamp()))
         .components(vec![review_buttons(stored.number)])
         .allowed_mentions(CreateAllowedMentions::new());
+    if let Some((file, bytes)) = review_file {
+        post = post.add_file(CreateAttachment::bytes(bytes, file));
+    }
     match ChannelId::new(review).send_message(&ctx.http, post).await {
         Ok(message) => {
             let conn = db.lock();
@@ -1763,6 +1926,10 @@ pub fn confess_builder() -> CreateCommand {
                 .required(false)
                 .min_int_value(1),
         )
+        .add_option(
+            CreateCommandOption::new(CommandOptionType::Attachment, "image", "a picture to go with it - the mods see it before anyone else")
+                .required(false),
+        )
 }
 
 pub async fn confess_command(ctx: &Context, command: &CommandInteraction) {
@@ -1776,6 +1943,32 @@ pub async fn confess_command(ctx: &Context, command: &CommandInteraction) {
             _ => None,
         })
         .filter(|n| *n > 0);
+    // A picture, when one was attached: checked now so a wrong file is refused
+    // before the form, and parked for the form to pick up.
+    let user = command.user.id.get();
+    let now = Utc::now().timestamp();
+    WAITING.lock().remove(&user);
+    let attached = command.data.options.iter().find(|o| o.name == "image").and_then(|o| match o.value {
+        CommandDataOptionValue::Attachment(id) => command.data.resolved.attachments.get(&id),
+        _ => None,
+    });
+    if let Some(file) = attached {
+        let kind = file.content_type.as_deref().unwrap_or("");
+        let okay = matches!(kind, "image/png" | "image/jpeg" | "image/webp" | "image/gif");
+        if !okay || file.size as usize > image_max_bytes() {
+            let _ = command
+                .create_response(
+                    &ctx.http,
+                    whisper(format!(
+                        "That file can't be used. Send a PNG, JPEG, WebP or GIF under {} MB.",
+                        image_max_bytes() / 1024 / 1024
+                    )),
+                )
+                .await;
+            return;
+        }
+        park_image(user, file.url.clone(), now);
+    }
     let form = match wanted {
         Some(n) => Form::ReplyAsking(Some(n)),
         None => Form::New,
@@ -3593,5 +3786,59 @@ mod emoji_tests {
         assert_eq!(posted, said, "every emoji, in the card in the channel");
         let reply = serde_json::to_value(reply_embed(459, "A", said, 1000)).unwrap();
         assert_eq!(reply["description"], said, "and in a reply inside the thread");
+    }
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+
+    fn png() -> Vec<u8> {
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(8, 6, image::Rgb([200, 30, 30])));
+        let mut out = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+        out
+    }
+
+    #[test]
+    fn a_real_picture_is_cleaned_and_a_text_file_is_refused() {
+        let (bytes, ext) = clean_image(&png(), 1 << 20).unwrap();
+        assert_eq!(ext, "png");
+        assert!(image::load_from_memory(&bytes).is_ok());
+        assert!(clean_image(b"not a picture at all", 1 << 20).is_err());
+    }
+
+    #[test]
+    fn a_picture_over_the_size_limit_is_refused() {
+        let err = clean_image(&png(), 10).unwrap_err();
+        assert!(err.contains("too big"));
+    }
+
+    #[test]
+    fn a_confession_with_a_picture_points_its_card_at_the_attachment() {
+        let c = Confession { number: 460, body: "hello there friend".into(), image: image_name(460, "png"), ..Confession::default() };
+        let card = serde_json::to_value(confession_embed(&c, 0)).unwrap();
+        assert_eq!(card["image"]["url"], "attachment://confession-460.png");
+        let plain = Confession { number: 461, body: "hello there friend".into(), ..Confession::default() };
+        let card = serde_json::to_value(confession_embed(&plain, 0)).unwrap();
+        assert!(card["image"].is_null());
+    }
+
+    #[test]
+    fn the_picture_is_kept_until_decided_then_let_go() {
+        let conn = store::open_memory().unwrap();
+        let mut conn2 = store::open_memory().unwrap();
+        let c = store::add(
+            &mut conn2,
+            &store::New { kind: Kind::Confession, answers: None, body: "a body long enough".into(), user_id: 1, user_name: "x".into(), by_mod: false, created_ts: 1 },
+            459,
+        )
+        .unwrap();
+        store::set_image(&conn2, c.number, "confession-459.png", &[1, 2, 3]).unwrap();
+        assert_eq!(store::get(&conn2, 459).unwrap().unwrap().image, "confession-459.png");
+        assert!(store::image_bytes(&conn2, 459).is_some());
+        store::drop_image(&conn2, 459).unwrap();
+        assert!(store::image_bytes(&conn2, 459).is_none());
+        drop(conn);
     }
 }

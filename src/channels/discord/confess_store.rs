@@ -41,12 +41,15 @@ pub(crate) const SCHEMA: &str = "
         review_message INTEGER NOT NULL DEFAULT 0,
         posted_channel INTEGER NOT NULL DEFAULT 0,
         posted_message INTEGER NOT NULL DEFAULT 0,
-        thread_id INTEGER NOT NULL DEFAULT 0);
+        thread_id INTEGER NOT NULL DEFAULT 0,
+        image TEXT NOT NULL DEFAULT '');
     CREATE INDEX IF NOT EXISTS confessions_by_user ON confessions (user_id, created_ts);
     CREATE INDEX IF NOT EXISTS confessions_by_status ON confessions (status, created_ts);
     CREATE TABLE IF NOT EXISTS buttons (
         channel_id INTEGER PRIMARY KEY, message_id INTEGER NOT NULL,
         number INTEGER NOT NULL DEFAULT 0, posted_ts INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS confession_images (
+        number INTEGER PRIMARY KEY, name TEXT NOT NULL, bytes BLOB NOT NULL);
 ";
 
 static DB: OnceLock<Mutex<Connection>> = OnceLock::new();
@@ -140,6 +143,10 @@ pub struct Confession {
     /// happens. 0 until one is opened — and the number is how the bot knows not
     /// to open a second one.
     pub thread_id: u64,
+    /// The file name of the picture sent with it (`confession-<n>.png`), or
+    /// empty when there is none. The bytes wait in `confession_images` only
+    /// until the decision is made.
+    pub image: String,
 }
 
 impl Default for Confession {
@@ -161,6 +168,7 @@ impl Default for Confession {
             posted_channel: 0,
             posted_message: 0,
             thread_id: 0,
+            image: String::new(),
         }
     }
 }
@@ -186,7 +194,10 @@ pub struct New {
 }
 
 fn prepare(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(SCHEMA)
+    conn.execute_batch(SCHEMA)?;
+    // Older stores have no `image` column; adding it twice is an error we ignore.
+    let _ = conn.execute("ALTER TABLE confessions ADD COLUMN image TEXT NOT NULL DEFAULT ''", []);
+    Ok(())
 }
 
 /// Opens (or makes) `<workspace>/.runtime/confessions.db`. Once per process.
@@ -219,7 +230,7 @@ pub fn open_memory() -> rusqlite::Result<Connection> {
 // --- the submissions ---------------------------------------------------------
 
 const COLUMNS: &str = "number, kind, answers, body, user_id, user_name, by_mod, created_ts, status, decided_by, \
-                       decided_ts, reason, review_message, posted_channel, posted_message, thread_id";
+                       decided_ts, reason, review_message, posted_channel, posted_message, thread_id, image";
 
 pub fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Confession> {
     let kind: String = row.get(1)?;
@@ -241,6 +252,7 @@ pub fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Confession> {
         posted_channel: row.get::<_, i64>(13)? as u64,
         posted_message: row.get::<_, i64>(14)? as u64,
         thread_id: row.get::<_, i64>(15)? as u64,
+        image: row.get(16)?,
     })
 }
 
@@ -285,6 +297,28 @@ pub fn add(conn: &mut Connection, new: &New, seed: i64) -> rusqlite::Result<Conf
         created_ts: new.created_ts,
         ..Confession::default()
     })
+}
+
+/// Keeps a picture with its submission until a mod decides.
+pub fn set_image(conn: &Connection, number: i64, name: &str, bytes: &[u8]) -> rusqlite::Result<()> {
+    conn.execute("INSERT OR REPLACE INTO confession_images (number, name, bytes) VALUES (?1, ?2, ?3)", params![number, name, bytes])?;
+    conn.execute("UPDATE confessions SET image = ?2 WHERE number = ?1", params![number, name])?;
+    Ok(())
+}
+
+/// The waiting picture for a submission, as (file name, bytes).
+pub fn image_bytes(conn: &Connection, number: i64) -> Option<(String, Vec<u8>)> {
+    conn.query_row("SELECT name, bytes FROM confession_images WHERE number = ?1", params![number], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()
+        .ok()
+        .flatten()
+}
+
+/// Lets go of the picture's bytes once the decision is made. The name stays on
+/// the row, so the record still says a picture was sent.
+pub fn drop_image(conn: &Connection, number: i64) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM confession_images WHERE number = ?1", params![number])?;
+    Ok(())
 }
 
 /// One submission by its number.

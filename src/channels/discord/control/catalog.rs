@@ -2622,6 +2622,15 @@ pub fn sections() -> Vec<Section> {
                     "1500",
                 ),
                 setting(
+                    "VIZIER_CONFESS_IMAGE_MAX_MB",
+                    "Biggest confession picture",
+                    "A confession can carry one picture, sent with /confess image:. The mods see it in review first. \
+                     The bot re-saves it (which strips camera details such as location) and posts it itself, so \
+                     nothing links back to the sender. Pictures bigger than this are refused.",
+                    number(1, 24, "MB"),
+                    "8",
+                ),
+                setting(
                     "VIZIER_CONFESS_COOLDOWN_MINUTES",
                     "Wait between confessions",
                     "How long one member must wait after sending something before they may send another. The reply \
