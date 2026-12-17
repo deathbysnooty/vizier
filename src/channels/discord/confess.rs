@@ -81,6 +81,10 @@ pub const ID_NEW: &str = "confess:new";
 /// the confession it sits on, so pressing it answers THAT one and nobody has to
 /// type a number they should never have had to know.
 pub const ID_REPLY: &str = "confess:reply:";
+/// The "Submit with picture" button: a form cannot hold a file, so it points
+/// the member at `/confess image:`.
+pub const ID_PIC: &str = "confess:pic";
+pub const PIC_SAID: &str = "To send a confession with a picture, type **/confess** and attach your picture in the **image** box (PNG, JPEG, WebP or GIF). The form opens right after. Only the mods see it before it is approved, and nothing links back to you.";
 pub const MODAL_NEW: &str = "confessform:new";
 /// The reply form WITH a number box, for `/confess number:` — somewhere there
 /// is no card to read the number off.
@@ -113,7 +117,7 @@ pub fn owns_component(id: &str) -> bool {
     // A bare "confess:reply" is a card this bot posted before the number was
     // baked into the button. It still works: the number is read off the card
     // the press came from instead.
-    id == ID_NEW || id == "confess:reply" || id.starts_with(ID_REPLY) || id.starts_with(ID_APPROVE) || id.starts_with(ID_REJECT)
+    id == ID_NEW || id == ID_PIC || id == "confess:reply" || id.starts_with(ID_REPLY) || id.starts_with(ID_APPROVE) || id.starts_with(ID_REJECT)
 }
 
 /// Whether a modal's custom id belongs to this feature.
@@ -1006,6 +1010,7 @@ pub fn buttons_for(number: i64, which: OnCard) -> CreateActionRow {
     match which {
         OnCard::Both => CreateActionRow::Buttons(vec![
             CreateButton::new(ID_NEW).label("Submit a confession").style(ButtonStyle::Primary),
+            CreateButton::new(ID_PIC).label("Submit with picture").style(ButtonStyle::Primary),
             reply,
         ]),
         OnCard::ReplyOnly => CreateActionRow::Buttons(vec![reply]),
@@ -1515,6 +1520,10 @@ fn db_or_whine() -> Option<&'static Mutex<Connection>> {
 pub async fn on_component(ctx: &Context, component: &ComponentInteraction) {
     let id = component.data.custom_id.clone();
 
+    if id == ID_PIC {
+        let _ = component.create_response(&ctx.http, whisper(PIC_SAID)).await;
+        return;
+    }
     // The two submit buttons, through the same gate `/confess` goes through.
     if id == ID_NEW || id == "confess:reply" || id.starts_with(ID_REPLY) {
         let form = if id == ID_NEW {
@@ -2551,7 +2560,7 @@ mod tests {
     #[test]
     fn the_cards_carry_exactly_the_two_buttons() {
         let CreateActionRow::Buttons(row) = card_buttons(462) else { panic!("a row of buttons") };
-        assert_eq!(row.len(), 2, "two buttons and nothing else");
+        assert_eq!(row.len(), 3, "submit, submit with picture, reply");
         let shown = serde_json::to_string(&row).unwrap();
         assert!(shown.contains("Submit a confession"), "{shown}");
         // The reply button says, and carries, which confession it answers.
@@ -3039,7 +3048,7 @@ mod tests {
         assert_eq!(ids(&older), vec!["confess:reply:412"], "an older card can still be answered");
         assert_eq!(
             ids(&newest),
-            vec!["confess:new".to_string(), "confess:reply:500".to_string()],
+            vec!["confess:new".to_string(), "confess:pic".to_string(), "confess:reply:500".to_string()],
             "the newest card is also the way to start one"
         );
     }
@@ -3523,7 +3532,7 @@ mod tests {
         // The reply button on that card says which confession it answers, so
         // the form it opens has nothing to type but the reply itself.
         let CreateActionRow::Buttons(row) = card_buttons(459) else { panic!("a row") };
-        let pressed = serde_json::to_value(&row).unwrap()[1]["custom_id"].as_str().unwrap().to_string();
+        let pressed = serde_json::to_value(&row).unwrap()[2]["custom_id"].as_str().unwrap().to_string();
         assert_eq!(pressed, "confess:reply:459");
         let target: i64 = pressed.strip_prefix(ID_REPLY).unwrap().parse().unwrap();
         let form = open_form(Form::ReplyTo(target), 12, &limits, true, true).expect("the form opens");
