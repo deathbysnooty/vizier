@@ -1670,6 +1670,7 @@ pub async fn on_modal(ctx: &Context, modal: &ModalInteraction) {
     let body_raw = field(modal, FIELD_TEXT);
     let user = modal.user.id.get();
     let picture_url = take_image(user, Utc::now().timestamp());
+    tracing::info!("confess: form from {} came back with a picture waiting: {}", user, picture_url.is_some());
     let name = modal.member.as_ref().map(|m| m.display_name().to_string()).unwrap_or_else(|| modal.user.name.clone());
     let limits = limits();
     let roles = modal.member.as_ref().map(|m| m.roles.clone()).unwrap_or_default();
@@ -1719,6 +1720,7 @@ pub async fn on_modal(ctx: &Context, modal: &ModalInteraction) {
                 }
             }
             Err(why) => {
+                tracing::warn!("confess: the picture for #{} was not used: {}", stored.number, why);
                 let note = format!("Your confession went to the mods, but the picture was left off: {}", why);
                 let _ = modal
                     .create_followup(&ctx.http, CreateInteractionResponseFollowup::new().content(note).ephemeral(true))
@@ -1961,6 +1963,12 @@ pub async fn confess_command(ctx: &Context, command: &CommandInteraction) {
         CommandDataOptionValue::Attachment(id) => command.data.resolved.attachments.get(&id),
         _ => None,
     });
+    tracing::info!(
+        "confess: /confess from {} options={:?} picture={:?}",
+        user,
+        command.data.options.iter().map(|o| o.name.clone()).collect::<Vec<_>>(),
+        attached.map(|f| (f.content_type.clone(), f.size))
+    );
     if let Some(file) = attached {
         let kind = file.content_type.as_deref().unwrap_or("");
         let okay = matches!(kind, "image/png" | "image/jpeg" | "image/webp" | "image/gif");
