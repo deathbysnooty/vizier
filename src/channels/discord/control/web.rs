@@ -385,6 +385,7 @@ mod msglog;
 mod posts;
 mod profiles;
 mod rules;
+mod art;
 mod santa;
 mod modcases;
 mod scorers;
@@ -1279,6 +1280,7 @@ pub fn router(panel: Panel) -> Router {
         .merge(puzzle::routes())
         .merge(duel::routes())
         .merge(santa::routes())
+        .merge(art::routes())
         .nest("/api", api)
         .fallback(|| async { (StatusCode::NOT_FOUND, "Not found") })
         .layer(axum::extract::DefaultBodyLimit::max(256 * 1024))

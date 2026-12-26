@@ -1,11 +1,13 @@
 // The canvas holds a transparent ink layer. The paper sits behind it while
-// drawing and is added to the PNG when the gift is saved.
+// drawing and is added to the PNG when it is saved.
 (() => {
   "use strict";
 
   const byId = id => document.getElementById(id);
+  const art = document.body.dataset.canvas === "art";
   const canvas = byId("drawing");
   const ink = canvas.getContext("2d");
+  const shapePreview = byId("shape-preview")?.getContext("2d");
   const floatingOverlay = byId("floating-overlay");
   const floatingPreview = floatingOverlay.getContext("2d");
   const floatingTools = byId("floating-tools");
@@ -30,7 +32,9 @@
   const gif = byId("gif");
   const gallery = byId("gallery");
   // On/off buttons that behave like checkboxes (.checked plus a "change" event).
-  for (const el of [textBold, textOutline, gallery]) {
+  const shapeFill = byId("shape-fill");
+  for (const el of [textBold, textOutline, shapeFill, gallery]) {
+    if (!(el instanceof HTMLButtonElement)) continue;
     Object.defineProperty(el, "checked", {
       get: () => el.getAttribute("aria-pressed") === "true",
       set: on => el.setAttribute("aria-pressed", String(Boolean(on))),
@@ -44,7 +48,7 @@
   const palette = byId("palette");
   const status = byId("status");
   const url = location.pathname;
-  let draftKey = `santa-draft:${url}`;
+  let draftKey = `${art ? "art" : "santa"}-draft:${url}`;
   const historyLimit = 31;
   const itemLimit = 20;
   const itemLimitMessage = "You can edit 20 photos and text items at a time. Place them to add more.";
@@ -65,6 +69,11 @@
     monospace: 'Consolas, "Liberation Mono", monospace',
   };
   const lineHeight = 1.2;
+  const toolButtons = Array.from(document.querySelectorAll("[data-tool]"));
+  if (!toolButtons.length) toolButtons.push(byId("brush"), byId("erase"));
+  const lineStyles = Array.from(document.querySelectorAll("[data-line-style]"));
+  const lineTools = new Set(["line", "arrow", "double-arrow", "curve"]);
+  const shapeTools = new Set(["rectangle", "rounded-box", "circle", "triangle", "diamond", "star", "heart", "speech-bubble"]);
   const history = [];
   const items = [];
   const floatingPointers = new Map();
@@ -75,7 +84,9 @@
   let floatingFrame = null;
   let index = -1;
   let paper = white;
-  let erasing = false;
+  let tool = "brush";
+  let lineStyle = "solid";
+  let shapeDrag = null;
   let pointer = null;
   let previous;
   let due = "";
@@ -116,7 +127,7 @@
     textAdd.hidden = loaded && !editable;
     textEdit.hidden = selectedItem?.type !== "text";
     textEdit.disabled = editingText;
-    byId("gif-box").hidden = loaded && !editable && !gif.value;
+    if (!art) byId("gif-box").hidden = loaded && !editable && !gif.value;
     if (!editable) itemNotice.hidden = true;
     floatingOverlay.hidden = floatingTools.hidden = !showItems;
     floatingOverlay.setAttribute("aria-disabled", String(locked));
@@ -124,6 +135,7 @@
     floatingBack.disabled = editingText || itemNeighbor(-1) < 0;
     floatingDelete.disabled = floatingBehind.disabled = editingText || !selectedItem;
     floatingBehind.setAttribute("aria-pressed", String(selectedItem?.behind === true));
+    if (locked || showItems) cancelShape();
     if (locked || !showItems) cancelFloatingGesture();
     if (showItems) scheduleFloatingPreview();
   }
@@ -133,9 +145,10 @@
       textDraft.color = newColor;
     } else {
       brushColor = newColor;
-      setEraser(false);
+      if (tool === "erase") selectTool("brush");
     }
     syncPalette(newColor);
+    if (shapeDrag) refreshShape();
   }
 
   function syncPalette(value) {
@@ -145,10 +158,12 @@
     }
   }
 
-  function setEraser(yes) {
-    erasing = yes;
-    byId("brush").setAttribute("aria-pressed", String(!yes));
-    byId("erase").setAttribute("aria-pressed", String(yes));
+  function selectTool(selected) {
+    if (selected !== tool) cancelShape();
+    tool = selected;
+    for (const button of toolButtons) {
+      button.setAttribute("aria-pressed", String((button.dataset.tool || button.id) === tool));
+    }
   }
 
   for (const [name, hex] of colours) {
@@ -179,7 +194,7 @@
 
   function stroke(start, end) {
     const size = Number(byId("size").value);
-    ink.globalCompositeOperation = erasing ? "destination-out" : "source-over";
+    ink.globalCompositeOperation = tool === "erase" ? "destination-out" : "source-over";
     ink.fillStyle = color.value;
     ink.strokeStyle = color.value;
     ink.lineWidth = size;
@@ -197,16 +212,306 @@
     ink.globalCompositeOperation = "source-over";
   }
 
+  function isGeometry() {
+    return tool !== "brush" && tool !== "erase";
+  }
+
+  function geometryEnds(start, end, tap, shift) {
+    const size = Number(byId("size").value);
+    const margin = size / 2 + 2;
+    const right = canvas.width - margin;
+    const bottom = canvas.height - margin;
+    if (tap) {
+      const halfWidth = 125;
+      const halfHeight = lineTools.has(tool) ? 0 : shift ? halfWidth : 90;
+      let verticalRoom = halfHeight;
+      if (tool === "arrow" || tool === "double-arrow") verticalRoom = Math.min(87.5, Math.max(24, size * 3)) * 0.55;
+      if (tool === "curve") verticalRoom = halfWidth / 2;
+      const x = clamp(start.x, margin + halfWidth, right - halfWidth);
+      const y = clamp(start.y, margin + verticalRoom, bottom - verticalRoom);
+      return [[x - halfWidth, y - halfHeight], [x + halfWidth, y + halfHeight]];
+    }
+    const x = clamp(start.x, margin, right);
+    const y = clamp(start.y, margin, bottom);
+    let dx = clamp(end.x, margin, right) - x;
+    let dy = clamp(end.y, margin, bottom) - y;
+    if (!shift) return [[x, y], [x + dx, y + dy]];
+
+    let distance;
+    if (lineTools.has(tool)) {
+      distance = Math.hypot(dx, dy);
+      const step = Math.PI / 4;
+      const angle = Math.round(Math.atan2(dy, dx) / step) * step;
+      dx = Math.round(Math.cos(angle) * 1e6) / 1e6;
+      dy = Math.round(Math.sin(angle) * 1e6) / 1e6;
+    } else {
+      distance = Math.max(Math.abs(dx), Math.abs(dy));
+      dx = Math.sign(dx) || (x < canvas.width / 2 ? 1 : -1);
+      dy = Math.sign(dy) || (y < canvas.height / 2 ? 1 : -1);
+    }
+    if (dx) distance = Math.min(distance, (dx > 0 ? right - x : margin - x) / dx);
+    if (dy) distance = Math.min(distance, (dy > 0 ? bottom - y : margin - y) / dy);
+    return [[x, y], [x + dx * distance, y + dy * distance]];
+  }
+
+  function pathThrough(surface, [first, ...rest], closed = false) {
+    surface.moveTo(...first);
+    for (const vertex of rest) surface.lineTo(...vertex);
+    if (closed) surface.closePath();
+  }
+
+  function arrowHead(surface, from, to) {
+    const dx = to[0] - from[0];
+    const dy = to[1] - from[1];
+    const length = Math.hypot(dx, dy);
+    if (!length) return;
+    const head = Math.min(length * 0.35, Math.max(24, surface.lineWidth * 3));
+    const x = dx * head / length;
+    const y = dy * head / length;
+    surface.save();
+    surface.setLineDash([]);
+    surface.beginPath();
+    pathThrough(surface, [
+      [to[0] - x - y * 0.55, to[1] - y + x * 0.55],
+      to,
+      [to[0] - x + y * 0.55, to[1] - y - x * 0.55],
+    ]);
+    surface.stroke();
+    surface.restore();
+  }
+
+  function ellipse(surface, x, y, width, height) {
+    surface.moveTo(x + width / 2, y);
+    surface.ellipse(x, y, width / 2, height / 2, 0, 0, 2 * Math.PI);
+    surface.closePath();
+  }
+
+  function drawShape(surface, x, y, width, height) {
+    const right = x + width;
+    const bottom = y + height;
+    const cx = x + width / 2;
+    const cy = y + height / 2;
+    const radius = Math.min(width, height) / 5;
+    surface.beginPath();
+    switch (tool) {
+      case "rectangle":
+        surface.rect(x, y, width, height);
+        break;
+      case "rounded-box":
+        surface.roundRect(x, y, width, height, radius);
+        break;
+      case "circle":
+        ellipse(surface, cx, cy, width, height);
+        break;
+      case "triangle":
+        pathThrough(surface, [[cx, y], [right, bottom], [x, bottom]], true);
+        break;
+      case "diamond":
+        pathThrough(surface, [[cx, y], [right, cy], [cx, bottom], [x, cy]], true);
+        break;
+      case "star": {
+        const vertices = Array.from({ length: 10 }, (_, index) => {
+          const angle = index * Math.PI / 5 - Math.PI / 2;
+          const length = index % 2 ? 0.43 : 1;
+          return [cx + Math.cos(angle) * width / 2 * length, cy + Math.sin(angle) * height / 2 * length];
+        });
+        pathThrough(surface, vertices, true);
+        break;
+      }
+      case "heart":
+        surface.moveTo(cx, y + height * 0.27);
+        surface.bezierCurveTo(x, y - height * 0.37, x - width * 0.33, cy, cx, bottom);
+        surface.bezierCurveTo(right + width * 0.33, cy, right, y - height * 0.37, cx, y + height * 0.27);
+        surface.closePath();
+        break;
+      case "speech-bubble": {
+        const base = y + height * 0.75;
+        surface.moveTo(x + radius, y);
+        surface.arcTo(right, y, right, base, radius);
+        surface.arcTo(right, base, x, base, radius);
+        surface.lineTo(cx, base);
+        surface.lineTo(x + width * 0.24, bottom);
+        surface.lineTo(x + width * 0.31, base);
+        surface.arcTo(x, base, x, y, radius);
+        surface.arcTo(x, y, right, y, radius);
+        surface.closePath();
+        break;
+      }
+    }
+    if (shapeFill?.checked) {
+      surface.save();
+      surface.globalAlpha = 0.22;
+      surface.fill();
+      surface.restore();
+    }
+    surface.stroke();
+  }
+
+  function drawDiagram(surface, x, y, width, height) {
+    // Diagram coordinates are fractions of the dragged box; stroke widths stay in canvas pixels.
+    const position = ([px, py]) => [x + px * width, y + py * height];
+    const line = (...points) => pathThrough(surface, points.map(position));
+    const box = (px, py, w, h) => surface.rect(x + px * width, y + py * height, w * width, h * height);
+    const oval = (px, py, w, h) => ellipse(surface, x + px * width, y + py * height, w * width, h * height);
+    const heads = [];
+    const arrow = (from, to) => {
+      line(from, to);
+      heads.push([position(from), position(to)]);
+    };
+    surface.beginPath();
+    switch (tool) {
+      case "grid":
+      case "table": {
+        box(0, 0, 1, 1);
+        const count = tool === "grid" ? 5 : 3;
+        for (let column = 1; column < count; column++) line([column / count, 0], [column / count, 1]);
+        for (let row = 1; row < 5; row++) line([0, row / 5], [1, row / 5]);
+        if (tool === "table") line([0, 0.24], [1, 0.24]);
+        break;
+      }
+      case "graph-axes":
+        arrow([0, 0.65], [1, 0.65]);
+        arrow([0.35, 1], [0.35, 0]);
+        for (const tick of [0.15, 0.55, 0.75]) {
+          line([tick, 0.61], [tick, 0.69]);
+          line([0.31, 1 - tick], [0.39, 1 - tick]);
+        }
+        break;
+      case "flowchart":
+        box(0.23, 0, 0.54, 0.2);
+        pathThrough(surface, [[0.5, 0.32], [0.85, 0.5], [0.5, 0.68], [0.15, 0.5]].map(position), true);
+        box(0.23, 0.8, 0.54, 0.2);
+        arrow([0.5, 0.2], [0.5, 0.32]);
+        arrow([0.5, 0.68], [0.5, 0.8]);
+        break;
+      case "mind-map":
+        oval(0.5, 0.5, 0.32, 0.32);
+        for (const side of [-1, 1]) {
+          for (const level of [-1, 1]) {
+            line([0.5 + side * 0.125, 0.5 + level * 0.1], [0.5 + side * 0.25, 0.5 + level * 0.33]);
+            oval(0.5 + side * 0.375, 0.5 + level * 0.33, 0.25, 0.32);
+          }
+        }
+        break;
+      case "venn":
+        oval(0.31, 0.5, 0.62, 1);
+        oval(0.69, 0.5, 0.62, 1);
+        break;
+      case "timeline":
+        arrow([0, 0.5], [1, 0.5]);
+        for (const [index, tick] of [0.12, 0.34, 0.56, 0.78].entries()) {
+          const level = index % 2 ? 0.95 : 0.05;
+          line([tick, 0.5], [tick, level]);
+          oval(tick, 0.5, 0.07, 0.13);
+        }
+        break;
+    }
+    surface.stroke();
+    for (const [from, to] of heads) arrowHead(surface, from, to);
+  }
+
+  function drawGeometry(surface) {
+    const { ends: [from, to], control } = shapeDrag;
+    const size = Number(byId("size").value);
+    surface.save();
+    surface.strokeStyle = surface.fillStyle = color.value;
+    surface.lineWidth = size;
+    surface.lineCap = "round";
+    surface.lineJoin = "round";
+    if (lineStyle === "dashed") surface.setLineDash([size * 2.5, size * 1.7]);
+    if (lineStyle === "dotted") surface.setLineDash([0, size * 2]);
+    if (lineTools.has(tool)) {
+      surface.beginPath();
+      surface.moveTo(...from);
+      if (control) surface.quadraticCurveTo(...control, ...to);
+      else surface.lineTo(...to);
+      surface.stroke();
+      if (tool === "arrow" || tool === "double-arrow") arrowHead(surface, from, to);
+      if (tool === "double-arrow") arrowHead(surface, to, from);
+    } else {
+      const x = Math.min(from[0], to[0]);
+      const y = Math.min(from[1], to[1]);
+      const width = Math.max(1, Math.abs(to[0] - from[0]));
+      const height = Math.max(1, Math.abs(to[1] - from[1]));
+      if (shapeTools.has(tool)) drawShape(surface, x, y, width, height);
+      else drawDiagram(surface, x, y, width, height);
+    }
+    surface.restore();
+  }
+
+  function refreshShape() {
+    if (!shapePreview) return;
+    shapePreview.clearRect(0, 0, canvas.width, canvas.height);
+    if (shapeDrag) drawGeometry(shapePreview);
+  }
+
+  function cancelShape() {
+    if (!shapeDrag) return;
+    shapeDrag = null;
+    const captured = pointer;
+    pointer = null;
+    if (captured !== null && canvas.hasPointerCapture(captured)) canvas.releasePointerCapture(captured);
+    refreshShape();
+  }
+
+  function curveControl(dx, dy) {
+    const [[x1, y1], [x2, y2]] = shapeDrag.ends;
+    return [clamp((x1 + x2) / 2 + dx, 0, canvas.width), clamp((y1 + y2) / 2 + dy, 0, canvas.height)];
+  }
+
+  function defaultCurve() {
+    const [[x1, y1], [x2, y2]] = shapeDrag.ends;
+    return curveControl((y2 - y1) * 0.5, (x1 - x2) * 0.5);
+  }
+
+  function updateShape(event) {
+    const end = point(event);
+    const { start, bendFrom } = shapeDrag;
+    const anchor = bendFrom || start;
+    const dx = end.x - anchor.x;
+    const dy = end.y - anchor.y;
+    const tap = Math.hypot(dx, dy) <= 4 * boardUnit();
+    if (bendFrom) {
+      shapeDrag.control = tap ? defaultCurve() : curveControl(dx * 2, dy * 2);
+    } else {
+      shapeDrag.ends = geometryEnds(start, end, tap, event.shiftKey);
+      shapeDrag.control = tool === "curve" && tap ? defaultCurve() : null;
+    }
+    refreshShape();
+    return tap;
+  }
+
+  document.addEventListener("pointerdown", event => {
+    if (shapeDrag && pointer !== null && event.pointerType === "touch" && !event.isPrimary) cancelShape();
+  }, true);
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape" && shapeDrag) {
+      event.preventDefault();
+      cancelShape();
+    }
+  });
+
   canvas.addEventListener("pointerdown", event => {
     if (!editable || busy || textDraft || items.length || pointer !== null || event.button !== 0) return;
+    if (isGeometry() && event.pointerType === "touch" && !event.isPrimary) return;
     event.preventDefault();
     pointer = event.pointerId;
     canvas.setPointerCapture(pointer);
+    if (isGeometry()) {
+      if (shapeDrag) shapeDrag.bendFrom = point(event);
+      else shapeDrag = { start: point(event) };
+      updateShape(event);
+      return;
+    }
     previous = point(event);
     stroke(previous, previous);
   });
   canvas.addEventListener("pointermove", event => {
     if (pointer !== event.pointerId) return;
+    if (shapeDrag) {
+      updateShape(event);
+      return;
+    }
     const samples = event.getCoalescedEvents?.();
     for (const sample of samples?.length ? samples : [event]) {
       const next = point(sample);
@@ -216,6 +521,23 @@
   });
   function finishStroke(event) {
     if (pointer !== event.pointerId) return;
+    if (shapeDrag) {
+      if (event.type !== "pointerup") {
+        cancelShape();
+        return;
+      }
+      const tap = updateShape(event);
+      pointer = null;
+      if (tool === "curve" && !shapeDrag.bendFrom && !tap) {
+        shapeDrag.control = defaultCurve();
+        refreshShape();
+        return;
+      }
+      drawGeometry(ink);
+      cancelShape();
+      remember();
+      return;
+    }
     if (event.type === "pointerup") stroke(previous, point(event));
     pointer = null;
     remember();
@@ -270,11 +592,25 @@
     }
   }
 
-  byId("brush").addEventListener("click", () => setEraser(false));
-  byId("erase").addEventListener("click", () => setEraser(true));
+  for (const button of toolButtons) {
+    button.addEventListener("click", () => selectTool(button.dataset.tool || button.id));
+  }
+  for (const button of lineStyles) {
+    button.addEventListener("click", () => {
+      lineStyle = button.dataset.lineStyle;
+      for (const choice of lineStyles) choice.setAttribute("aria-pressed", String(choice === button));
+      if (shapeDrag) refreshShape();
+    });
+  }
+  for (const control of [shapeFill, byId("size")]) {
+    control?.addEventListener("change", () => {
+      if (shapeDrag) refreshShape();
+    });
+  }
   color.addEventListener("input", () => choose(color.value));
   byId("fill").addEventListener("click", () => {
     if (pointer !== null || color.value === paper) return;
+    cancelShape();
     setPaper(color.value);
     remember();
   });
@@ -282,6 +618,7 @@
   byId("redo").addEventListener("click", () => moveHistory(1));
   byId("clear").addEventListener("click", () => {
     if (pointer !== null || !window.confirm("Clear the whole drawing?")) return;
+    cancelShape();
     ink.clearRect(0, 0, canvas.width, canvas.height);
     setPaper(white);
     remember();
@@ -812,14 +1149,8 @@
 
   function writeDraft() {
     if (!draftPending && pointer === null) return;
-    const draft = {
-      paper,
-      note: note.value,
-      gif: gif.value,
-      showOk: gallery.checked,
-      baseUpdated,
-      at: Date.now(),
-    };
+    const draft = { paper, baseUpdated, at: Date.now() };
+    if (!art) Object.assign(draft, { note: note.value, gif: gif.value, showOk: gallery.checked });
     try {
       draft.image = canvas.toDataURL("image/png");
       localStorage.setItem(draftKey, JSON.stringify(draft));
@@ -829,7 +1160,9 @@
         localStorage.setItem(draftKey, JSON.stringify(draft));
       } catch {
         if (!draftWarning) {
-          message("This browser couldn't keep a draft. Save your gift to keep this drawing.", "bad");
+          const warning = art ? "This browser couldn't keep a draft. Save and post to keep your drawing."
+            : "This browser couldn't keep a draft. Save your gift to keep this drawing.";
+          message(warning, "bad");
           draftWarning = true;
         }
         return;
@@ -849,12 +1182,14 @@
     return null;
   }
 
-  note.addEventListener("input", queueDraft);
-  gif.addEventListener("input", () => {
-    gif.setCustomValidity("");
-    queueDraft();
-  });
-  gallery.addEventListener("change", queueDraft);
+  if (!art) {
+    note.addEventListener("input", queueDraft);
+    gif.addEventListener("input", () => {
+      gif.setCustomValidity("");
+      queueDraft();
+    });
+    gallery.addEventListener("change", queueDraft);
+  }
   window.addEventListener("pagehide", writeDraft);
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") writeDraft();
@@ -879,9 +1214,40 @@
     return null;
   }
 
+  async function responseData(response) {
+    if (response.headers.get("Content-Type")?.startsWith("text/plain")) {
+      return { error: await response.text() };
+    }
+    return response.json().catch(() => null);
+  }
+
+  function artPosted(data) {
+    editable = false;
+    clearTimeout(draftTimer);
+    draftPending = false;
+    try {
+      localStorage.removeItem(draftKey);
+    } catch {
+      // A successful Discord post does not depend on browser storage.
+    }
+    message(data.message || "Your drawing was posted.", "good");
+    const link = document.createElement("a");
+    link.href = data.message_url;
+    link.textContent = "Open Discord message";
+    status.append(" ", link);
+  }
+
+  function showArtDestination(data) {
+    if (!/^\d+$/.test(data.guild) || !/^\d+$/.test(data.art_channel)) return;
+    const link = document.createElement("a");
+    link.href = `https://discord.com/channels/${data.guild}/${data.art_channel}`;
+    link.textContent = "the art channel";
+    byId("art-destination").replaceWith(link);
+  }
+
   byId("save").addEventListener("click", async () => {
     if (!editable || busy || pointer !== null) return;
-    const gifLink = readGif();
+    const gifLink = art ? "" : readGif();
     if (gifLink === null) {
       gif.setCustomValidity(gifError);
       gif.reportValidity();
@@ -890,7 +1256,8 @@
     if (!applyTextEditor()) return;
     busy = true;
     updateControls();
-    message("Saving your gift…");
+    message(art ? "Posting your drawing…" : "Saving your gift…");
+    const saveError = art ? "Your drawing couldn't be posted. Try again." : "Your gift couldn't be saved. Try again.";
     try {
       placeItems();
       const flat = document.createElement("canvas");
@@ -903,22 +1270,29 @@
       const png = await pngBlob(flat);
       if (!png) throw new Error("The picture couldn't be made. Try saving again.");
       const form = new FormData();
-      form.append("png", png, "gift.png");
-      form.append("note", note.value);
-      form.append("gif", gifLink);
-      form.append("show_ok", String(gallery.checked));
-      form.append("spliced", String(spliced));
+      form.append("png", png, art ? "art.png" : "gift.png");
+      if (!art) {
+        form.append("note", note.value);
+        form.append("gif", gifLink);
+        form.append("show_ok", String(gallery.checked));
+        form.append("spliced", String(spliced));
+      }
       if (practice) {
         message("Practice page: nothing is saved here. Your real link comes after the draw.", "good");
         return;
       }
-      const res = await fetch(`${url}/gift`, { ...requestOptions, method: "POST", body: form });
-      if (res.status === 404 || res.status === 409) editable = false;
-      const isPlain = res.headers.get("Content-Type")?.startsWith("text/plain");
-      const data = isPlain ? { error: await res.text() } : await res.json().catch(() => null);
+      const res = await fetch(`${url}/${art ? "post" : "gift"}`, { ...requestOptions, method: "POST", body: form });
+      if (res.status === 404 || res.status === (art ? 410 : 409)) editable = false;
+      const data = await responseData(res);
       if (!res.ok) {
-        const fallback = res.status === 404 ? "This gift link is no longer open." : "Your gift couldn't be saved. Try again.";
+        let fallback = saveError;
+        if (res.status === 404) fallback = art ? "This drawing link is no longer open." : "This gift link is no longer open.";
         throw new Error(data?.error || fallback);
+      }
+      if (art) {
+        if (!data?.message_url) throw new Error(saveError);
+        artPosted(data);
+        return;
       }
       baseUpdated = data.updated_at;
       gif.value = gifLink ? new URL(gifLink).href : "";
@@ -926,7 +1300,7 @@
       writeDraft();
       message(data.message, "good");
     } catch (err) {
-      message(err.message || "Your gift couldn't be saved. Try again.", "bad");
+      message(err.message || saveError, "bad");
     } finally {
       busy = false;
       updateControls();
@@ -937,24 +1311,35 @@
     try {
       const res = await fetch(`${url}/state`, requestOptions);
       if (!res.ok) {
-        byId("studio").hidden = true;
-        message(res.status === 404 ? "This gift link is no longer open." : "The drawing page couldn't be loaded. Try reloading.", "bad");
+        if (!art) byId("studio").hidden = true;
+        const error = art ? (await responseData(res))?.error : null;
+        const closed = art ? "This drawing link is no longer open." : "This gift link is no longer open.";
+        message(error || (res.status === 404 ? closed : "The drawing page couldn't be loaded. Try reloading."), "bad");
         return;
       }
       const data = await res.json();
-      spliced = data.spliced;
-      practice = data.practice === true;
-      if (spliced) draftKey += ":spliced";
-      byId("title").textContent = `For ${data.name}`;
-      byId("likes").textContent = `They like: ${data.likes}`;
-      byId("likes").hidden = !data.likes;
-      due = data.due;
-      byId("due").textContent = `Due ${due}`;
-      byId("due").hidden = false;
-      note.placeholder = `To ${data.name} from your Secret Santa`;
-      baseUpdated = data.gift?.updated_at || 0;
       editable = data.editable;
-      gif.value = data.gift?.gif || "";
+      if (art) showArtDestination(data);
+      if (art && data.message_url) {
+        loaded = true;
+        artPosted(data);
+        updateControls();
+        return;
+      }
+      if (!art) {
+        spliced = data.spliced;
+        practice = data.practice === true;
+        if (spliced) draftKey += ":spliced";
+        byId("title").textContent = `For ${data.name}`;
+        byId("likes").textContent = `They like: ${data.likes}`;
+        byId("likes").hidden = !data.likes;
+        due = data.due;
+        byId("due").textContent = `Due ${due}`;
+        byId("due").hidden = false;
+        note.placeholder = `To ${data.name} from your Secret Santa`;
+        baseUpdated = data.gift?.updated_at || 0;
+        gif.value = data.gift?.gif || "";
+      }
 
       const draft = editable && readDraft();
       let restored = false;
@@ -963,16 +1348,18 @@
           const image = await loadImage(draft.image);
           ink.drawImage(image, 0, 0);
           setPaper(draft.paper);
-          note.value = draft.note || "";
-          if (typeof draft.gif === "string") gif.value = draft.gif;
-          gallery.checked = draft.showOk !== false;
+          if (!art) {
+            note.value = draft.note || "";
+            if (typeof draft.gif === "string") gif.value = draft.gif;
+            gallery.checked = draft.showOk !== false;
+          }
           restored = true;
           message("Draft restored from this browser.", "good");
         } catch {
           // A damaged draft can still fall back to the server copy.
         }
       }
-      if (!restored && data.gift) {
+      if (!restored && !art && data.gift) {
         const saved = await fetch(`${url}/gift`, requestOptions);
         if (!saved.ok) throw new Error("Your saved drawing couldn't be loaded. Try reloading.");
         const image = await loadImage(await saved.blob());
@@ -983,7 +1370,7 @@
       } else if (!restored) {
         message("");
       }
-      if (!editable) message(data.closed || "Drawings are closed.");
+      if (!editable) message(data.closed || data.message || "Drawings are closed.");
       loaded = true;
       remember(false);
       byId("studio").hidden = false;

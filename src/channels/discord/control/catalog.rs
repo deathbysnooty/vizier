@@ -2486,6 +2486,26 @@ pub fn sections() -> Vec<Section> {
             commands: vec![],
         },
         Section {
+            id: "art",
+            title: "Art",
+            icon: "🎨",
+            about: "Members draw on a private canvas. The bot posts the picture in the art channel and shares a link where they used /art when it can.",
+            settings: vec![
+                toggle("VIZIER_ART", "Art", "Allow members to open canvases and post their drawings."),
+                setting(
+                    "VIZIER_ART_CHANNEL", "Art channel",
+                    "Where drawings are posted. Leave empty or enter 0 to use the default art channel.",
+                    Kind::Channel, "1516534303968858312",
+                ),
+            ],
+            commands: vec![command(
+                "art",
+                EVERYONE,
+                "/art",
+                "Opens a private canvas link for 24 hours. Save and post shares your drawing with your name in the art channel.",
+            )],
+        },
+        Section {
             id: "confessions",
             title: "Confessions",
             icon: "🤫",

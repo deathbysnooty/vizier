@@ -27,6 +27,7 @@ use parking_lot::Mutex;
 pub const NAMES: &[&str] = &[
     "app.css",
     "app.js",
+    "art.html",
     "chess-watch.html",
     "chess-watch.js",
     "chess.html",

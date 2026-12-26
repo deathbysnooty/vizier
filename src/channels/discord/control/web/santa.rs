@@ -35,6 +35,7 @@ use super::{ApiError, ApiResult, Caller, Panel, ok};
 const PAGE_HTML: &str = include_str!("../ui/santa.html");
 const PAGE_JS: &str = include_str!("../ui/santa.js");
 const MAX_PNG: usize = 3 * 1024 * 1024;
+pub(super) const MAX_UPLOAD: usize = MAX_PNG + 16 * 1024;
 const MAX_SIDE: u32 = 1_000;
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const REVEALED: &str = "The reveal has started. Drawings are closed.";
@@ -54,18 +55,10 @@ pub fn routes() -> Router<Panel> {
             "/santa/{token}/gift",
             get(public_gift)
                 .post(save)
-                .layer(DefaultBodyLimit::max(MAX_PNG + 16 * 1024)),
+                .layer(DefaultBodyLimit::max(MAX_UPLOAD)),
         )
         .route_layer(middleware::from_fn(rate_limit))
-        .route(
-            "/assets/santa.js",
-            get(|| async {
-                super::asset(
-                    "text/javascript; charset=utf-8",
-                    ui::file("santa.js", PAGE_JS),
-                )
-            }),
-        )
+        .route("/assets/santa.js", get(canvas_script))
 }
 
 /// Mounted below /api and wrapped in the usual admin check by the caller.
@@ -82,13 +75,17 @@ pub fn admin_routes() -> Router<Panel> {
 }
 
 async fn rate_limit(req: Request, next: Next) -> Response {
+    canvas_rate_limit(req, next, "santa").await
+}
+
+pub(super) async fn canvas_rate_limit(req: Request, next: Next, budget: &str) -> Response {
     let peer = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0);
     let ip = super::client_ip(req.headers(), peer);
-    // Keep the Sudoku and Santa budgets separate while using the same limiter.
-    if !super::sudoku::allow(&format!("santa:{ip}"), Instant::now()) {
+    // Keep each canvas and Sudoku on separate budgets in the same limiter.
+    if !super::sudoku::allow(&format!("{budget}:{ip}"), Instant::now()) {
         return private(
             (
                 StatusCode::TOO_MANY_REQUESTS,
@@ -100,7 +97,7 @@ async fn rate_limit(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-fn private(mut res: Response) -> Response {
+pub(super) fn private(mut res: Response) -> Response {
     let h = res.headers_mut();
     h.insert(
         header::CACHE_CONTROL,
@@ -117,7 +114,7 @@ fn private(mut res: Response) -> Response {
     res
 }
 
-fn unknown() -> Response {
+pub(super) fn unknown() -> Response {
     private((StatusCode::NOT_FOUND, "Not found").into_response())
 }
 
@@ -142,7 +139,7 @@ fn store_db() -> Result<&'static parking_lot::Mutex<store::Store>, ApiError> {
     })
 }
 
-fn valid_token(token: &str) -> bool {
+pub(super) fn valid_token(token: &str) -> bool {
     // Thirty-two random bytes in unpadded URL-safe base64.
     token.len() == 43
         && token
@@ -154,7 +151,7 @@ fn valid_token(token: &str) -> bool {
 /// the tools on a phone before the draw. Nothing is stored; the page itself
 /// refuses to send a save.
 async fn practice_page() -> Response {
-    canvas_page()
+    canvas_page("santa.html", PAGE_HTML)
 }
 
 async fn practice_state() -> Response {
@@ -179,14 +176,21 @@ async fn page(Path(token): Path<String>) -> Response {
         return unknown();
     };
     match db.lock().pair_for_token(&token) {
-        Ok(Some(_)) => canvas_page(),
+        Ok(Some(_)) => canvas_page("santa.html", PAGE_HTML),
         Ok(None) => unknown(),
         Err(err) => public_error(err),
     }
 }
 
-fn canvas_page() -> Response {
-    let mut res = Response::new(super::text_body(ui::file("santa.html", PAGE_HTML)));
+pub(super) async fn canvas_script() -> Response {
+    super::asset(
+        "text/javascript; charset=utf-8",
+        ui::file("santa.js", PAGE_JS),
+    )
+}
+
+pub(super) fn canvas_page(name: &str, embedded: &'static str) -> Response {
+    let mut res = Response::new(super::text_body(ui::file(name, embedded)));
     res.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
@@ -299,7 +303,7 @@ struct Upload {
     spliced: bool,
 }
 
-fn upload_error(err: axum_extra::extract::multipart::MultipartError) -> Box<Response> {
+pub(super) fn upload_error(err: axum_extra::extract::multipart::MultipartError) -> Box<Response> {
     if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
         Box::new(response(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -310,7 +314,7 @@ fn upload_error(err: axum_extra::extract::multipart::MultipartError) -> Box<Resp
     }
 }
 
-fn bad_upload() -> Box<Response> {
+pub(super) fn bad_upload() -> Box<Response> {
     Box::new(response(
         StatusCode::BAD_REQUEST,
         "That upload couldn't be read. Try saving again.",
@@ -406,7 +410,7 @@ async fn upload(req: Request) -> Result<Upload, Box<Response>> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum InvalidPng {
+pub(super) enum InvalidPng {
     TooBig,
     WrongFormat,
     Dimensions,
@@ -414,7 +418,7 @@ enum InvalidPng {
 }
 
 impl InvalidPng {
-    fn response(self) -> Response {
+    pub(super) fn response(self) -> Response {
         let (status, words) = match self {
             Self::TooBig => (
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -436,7 +440,7 @@ impl InvalidPng {
 
 /// Decode with pixel and allocation limits, then encode only the visible
 /// pixels. The delivered PNG carries no metadata from the uploaded file.
-fn clean_png(bytes: &[u8]) -> Result<Vec<u8>, InvalidPng> {
+pub(super) fn clean_png(bytes: &[u8]) -> Result<Vec<u8>, InvalidPng> {
     if bytes.len() > MAX_PNG {
         return Err(InvalidPng::TooBig);
     }

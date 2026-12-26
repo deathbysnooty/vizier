@@ -699,13 +699,17 @@ pub const NEWS: &[News] = &[News {
     id: DOOMSDAY_NEWS_ID,
     title: "🛡️ Doomsday is coming",
     body: "Doom is coming for MLCI. Hunt Stones in chat and hit back in raids. Stone drops and Clashes mix Marvel with classic riddles, Bollywood, Indian shows, sports, India and world trivia, and internet culture. Every player for themselves. Tap **Doomsday** for dates, your card and the rules.",
+}, News {
+    id: "art-2026-12",
+    title: "🎨 Draw something with /art",
+    body: "Use **`/art`** in any server channel or thread. Open your private canvas and tap **Save and post** to share your drawing in {art}. If you started elsewhere, the bot shares a link there when it can. Your canvas link works for 24 hours.",
 }];
 
 const SANTA_NEWS_ID: &str = "secret-santa-2026";
 
 /// Puts the live channel mentions into a note: `{sudoku}`, `{chess}`,
 /// `{anagram}`, `{guess}`, `{npat}`, `{duel}`, `{movie}`, `{geo}`, `{santa}`
-/// and `{scoreboard}` become `<#id>`, or a plain name when that channel isn't
+/// `{art}` and `{scoreboard}` become `<#id>`, or a plain name when that channel isn't
 /// set, so a note never shows a broken link. The Santa note also uses the live
 /// exchange dates.
 pub fn fill_channels(body: &str) -> String {
@@ -721,6 +725,7 @@ pub fn fill_channels(body: &str) -> String {
         .replace("{duel}", &mention("VIZIER_DUEL_CHANNEL", "the Letter Duel channel"))
         .replace("{movie}", &mention("VIZIER_MOVIE_CHANNEL", "the guess-the-movie channel"))
         .replace("{geo}", &mention("VIZIER_GEO_CHANNEL", "the geo channel"))
+        .replace("{art}", &format!("<#{}>", super::art::channel_id()))
         .replace("{scoreboard}", &mention("VIZIER_SCOREBOARD_CHANNEL", "the game updates channel"));
     if filled.contains("{santa}") {
         use super::santa;

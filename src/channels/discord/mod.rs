@@ -80,6 +80,8 @@ mod signup_store;
 // Secret Santa: one exchange, from the sign-up card to the Christmas reveal.
 mod santa;
 mod santa_store;
+mod art;
+mod art_store;
 // Anonymous confessions: the panel, the review queue, and the numbered posts.
 pub(crate) mod confess;
 pub(crate) mod love_bank;
@@ -320,6 +322,9 @@ impl VizierChannel for DiscordChannelReader {
         }
         if let Err(err) = santa_store::open(&self.deps.config.workspace) {
             tracing::error!(%err, "santa: store could not be opened");
+        }
+        if let Err(err) = art_store::open(&self.deps.config.workspace) {
+            tracing::error!(%err, "art: store could not be opened");
         }
         if let Err(err) = modcmd_store::open(&self.deps.config.workspace) {
             tracing::error!(%err, "mod cases: store could not be opened");
@@ -1618,6 +1623,7 @@ fn global_command_builders(cup_running: bool, month_running: bool) -> Vec<Create
     commands.push(admin_command(confess::whosent_builder()));
     // Everyone's: the door that does not depend on a card existing.
     commands.push(confess::confess_builder());
+    commands.push(art::builder());
     // Keep themed-month commands off the menu after the event ends.
     if month_running {
         commands.push(egg::livepoints_builder());
@@ -2970,6 +2976,10 @@ impl EventHandler for Handler {
             }
             if command.data.name == "confess" {
                 confess::confess_command(&ctx, &command).await;
+                return;
+            }
+            if command.data.name == "art" {
+                art::command(&ctx, &command).await;
                 return;
             }
             if command.data.name == "livepoints" {
@@ -4329,6 +4339,7 @@ mod paused_commands_tests {
                 eprintln!("Cup running: {cup_running}, month running: {month_running}: {slash} slash, {user} user menus, {message} message menus");
                 assert!(slash <= 100 && user <= 5 && message <= 5);
                 assert!(names.contains(&(1, "doomsday".to_owned())));
+                assert!(names.contains(&(1, "art".to_owned())));
                 for name in ["livepoints", "mycards", "craving"] {
                     assert_eq!(names.contains(&(1, name.to_owned())), month_running, "{name}");
                 }

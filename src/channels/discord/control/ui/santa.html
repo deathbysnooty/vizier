@@ -66,7 +66,8 @@
     }
     canvas[aria-disabled="true"] { cursor: default; }
     #drawing[aria-disabled="true"] { touch-action: pan-y; }
-    #floating-overlay { position: absolute; inset: 0; background: transparent; touch-action: none; }
+    #floating-overlay, #shape-preview { position: absolute; inset: 0; background: transparent; }
+    #shape-preview { pointer-events: none; }
     #floating-overlay[aria-disabled="false"] { cursor: move; }
     #floating-overlay[aria-disabled="true"] { touch-action: pan-y; }
     fieldset { border: 0; padding: 0; margin: 0; min-inline-size: 0; }
@@ -87,6 +88,8 @@
     button[aria-pressed="true"] { background: var(--evergreen); border-color: var(--evergreen); color: #fff; }
     :focus-visible { outline: 2px solid var(--red); outline-offset: 3px; }
     .tools { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+    .tool-group legend { font-size: .875rem; font-weight: 650; margin-bottom: 4px; }
+    #curve-hint { margin: -5px 0 10px; }
     .swatches {
       display: grid;
       grid-template-columns: repeat(8, minmax(0, 1fr));
@@ -181,6 +184,7 @@
       <div class="board">
         <div class="drawing-surface">
           <canvas id="drawing" width="1000" height="1000" aria-label="Your drawing canvas" aria-disabled="true"></canvas>
+          <canvas id="shape-preview" width="1000" height="1000" aria-hidden="true"></canvas>
           <canvas id="floating-overlay" width="1000" height="1000" aria-label="Position photos and text" hidden></canvas>
         </div>
       </div>
@@ -220,8 +224,8 @@
           </form>
           <fieldset id="drawing-tools">
             <div class="tools">
-              <button type="button" id="brush" aria-pressed="true">Brush</button>
-              <button type="button" id="erase" aria-pressed="false">Eraser</button>
+              <button type="button" id="brush" data-tool="brush" aria-pressed="true">Brush</button>
+              <button type="button" id="erase" data-tool="erase" aria-pressed="false">Eraser</button>
               <select id="size" aria-label="Brush size">
                 <option value="5">Fine</option>
                 <option value="13" selected>Medium</option>
@@ -243,6 +247,50 @@
               <label class="picture">Add photos <input id="picture" type="file" accept="image/*" aria-label="Add photos" multiple></label>
               <button type="button" id="text-add">Add text</button>
             </div>
+            <fieldset class="tool-group">
+              <legend>Lines</legend>
+              <div class="tools">
+                <button type="button" data-tool="line" aria-pressed="false">Line</button>
+                <button type="button" data-tool="arrow" aria-pressed="false">Arrow</button>
+                <button type="button" data-tool="double-arrow" aria-pressed="false">Double arrow</button>
+                <button type="button" data-tool="curve" aria-pressed="false" aria-describedby="curve-hint">Curve</button>
+              </div>
+              <p id="curve-hint" class="hint">Curve uses two drags. Draw the ends, then drag again to bend and place it.</p>
+            </fieldset>
+            <fieldset class="tool-group">
+              <legend>Shapes</legend>
+              <div class="tools">
+                <button type="button" data-tool="rectangle" aria-pressed="false">Rectangle</button>
+                <button type="button" data-tool="rounded-box" aria-pressed="false">Rounded box</button>
+                <button type="button" data-tool="circle" aria-pressed="false">Circle</button>
+                <button type="button" data-tool="triangle" aria-pressed="false">Triangle</button>
+                <button type="button" data-tool="diamond" aria-pressed="false">Diamond</button>
+                <button type="button" data-tool="star" aria-pressed="false">Star</button>
+                <button type="button" data-tool="heart" aria-pressed="false">Heart</button>
+                <button type="button" data-tool="speech-bubble" aria-pressed="false">Speech bubble</button>
+              </div>
+            </fieldset>
+            <fieldset class="tool-group">
+              <legend>Diagrams</legend>
+              <div class="tools">
+                <button type="button" data-tool="grid" aria-pressed="false">Grid</button>
+                <button type="button" data-tool="graph-axes" aria-pressed="false">Graph axes</button>
+                <button type="button" data-tool="table" aria-pressed="false">Table</button>
+                <button type="button" data-tool="flowchart" aria-pressed="false">Flowchart</button>
+                <button type="button" data-tool="mind-map" aria-pressed="false">Mind map</button>
+                <button type="button" data-tool="venn" aria-pressed="false">Venn</button>
+                <button type="button" data-tool="timeline" aria-pressed="false">Timeline</button>
+              </div>
+            </fieldset>
+            <fieldset class="tool-group">
+              <legend>Options</legend>
+              <div class="tools" role="group" aria-label="Line style">
+                <button type="button" data-line-style="solid" aria-pressed="true">Solid</button>
+                <button type="button" data-line-style="dashed" aria-pressed="false">Dashed</button>
+                <button type="button" data-line-style="dotted" aria-pressed="false">Dotted</button>
+                <button type="button" id="shape-fill" class="toggle" aria-pressed="false">Fill shape</button>
+              </div>
+            </fieldset>
           </fieldset>
           <p id="item-notice" class="hint" role="status" hidden></p>
           <div class="note-box">
